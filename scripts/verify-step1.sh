@@ -110,14 +110,15 @@ if grep -q "handleHomeButtonSinglePressUp\|handleHomeButtonSinglePressDown" "$TW
 else
   pass "no guessed home selector hooked"
 fi
-if grep -q "ADQuitTop" "$TW"; then
-  if grep -q "if (gPTT && ADShouldEngage())" "$TW" && grep -q "origQuitTop(self, _cmd, event)" "$TW"; then
-    pass "quitTopApplication suppression is PTT-gated with passthrough"
-  else
-    fail "quitTopApplication suppression is not safely gated"
-  fi
+if grep -q "quitTopApplication" "$TW"; then
+  fail "return-to-home action must not be hooked"
 else
-  pass "return-to-home action not hooked (safe fallback)"
+  pass "return-to-home action not hooked"
+fi
+if grep -q "(gArmed || gPTT) && ADShouldEngage()" "$TW"; then
+  pass "Siri predicates gated to armed hold"
+else
+  fail "Siri predicates not gated to armed hold"
 fi
 
 section "Gate 11: App binary has no tweak-only notification/network leftovers"

@@ -36,11 +36,12 @@ PAIRS PASS
 
 [1;36m=== Gate 10: tweak filter + safety audit ===[0m
   [1;32mOK[0m    filter = SpringBoard only
-  [1;32mOK[0m    Tweak.xm = 177 lines (<180)
+  [1;32mOK[0m    Tweak.xm = 167 lines (<180)
   [1;32mOK[0m    down/up passthrough present
   [1;32mOK[0m    OFF checked in both handlers
   [1;32mOK[0m    no guessed home selector hooked
-  [1;32mOK[0m    quitTopApplication suppression is PTT-gated with passthrough
+  [1;32mOK[0m    return-to-home action not hooked
+  [1;32mOK[0m    Siri predicates gated to armed hold
 
 [1;36m=== Gate 11: App binary has no tweak-only notification/network leftovers ===[0m
   [1;32mOK[0m    no legacy hub symbols

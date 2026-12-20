@@ -1,13 +1,9 @@
 // VoiceMic Step-1 SpringBoard tweak (iOS 6.1.3, armv7).
-// Probe-verified real selectors (see .evidence/step1/probe-ios6.1.3.log):
-//   SpringBoard -menuButtonDown: / -menuButtonUp: (GSEventRef)
-//   SpringBoard -quitTopApplication: (the actual return-to-home action)
-//   +[SBAssistantController shouldEnterAssistant]
-//   +[SBVoiceControlAlert shouldEnterVoiceControl]
-//   SBVoiceControlController -handleHomeButtonHeld (calls the VC predicate)
-// Safety: OFF wins first. menu down/up ALWAYS reach the original first, on every
-// path. Suppression is action-level only, gated to "our app front + PTT active";
-// quitTopApplication is suppressed only inside the one up call that ends PTT.
+// Probe-verified selectors (probe-ios6.1.3.log): SpringBoard -menuButtonDown: /
+// -menuButtonUp:, +[SBAssistantController shouldEnterAssistant],
+// +[SBVoiceControlAlert shouldEnterVoiceControl], -[SBVoiceControlController handleHomeButtonHeld].
+// Safety: OFF wins first; menu down/up ALWAYS reach the original first. Siri/VoiceControl
+// predicates return NO only during an armed hold in our app; return-to-home is NOT hooked.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -103,25 +99,20 @@ static void ADScheduleHold(NSUInteger gen) {
 #pragma mark - hooks
 static void (*origMenuDown)(id, SEL, void *);
 static void (*origMenuUp)(id, SEL, void *);
-static void (*origQuitTop)(id, SEL, void *);
 static BOOL (*origShouldAssistant)(id, SEL);
 static BOOL (*origShouldVoiceControl)(id, SEL);
 
 static BOOL ADShouldAssistant(id self, SEL _cmd) {
-    if (ADShouldEngage()) { ADLogLine("Siri predicate -> NO"); return NO; }
+    if ((gArmed || gPTT) && ADShouldEngage()) {
+        ADLogLine("Siri predicate -> NO"); return NO;
+    }
     return origShouldAssistant ? origShouldAssistant(self, _cmd) : NO;
 }
 static BOOL ADShouldVoiceControl(id self, SEL _cmd) {
-    if (ADShouldEngage()) { ADLogLine("VoiceControl predicate -> NO"); return NO; }
-    return origShouldVoiceControl ? origShouldVoiceControl(self, _cmd) : NO;
-}
-static void ADQuitTop(id self, SEL _cmd, void *event) {
-    // Only the up call that ends our PTT is suppressed; all other paths pass.
-    if (gPTT && ADShouldEngage()) {
-        ADLogLine("suppressed quitTopApplication during PTT release");
-        return;
+    if ((gArmed || gPTT) && ADShouldEngage()) {
+        ADLogLine("VoiceControl predicate -> NO"); return NO;
     }
-    if (origQuitTop) origQuitTop(self, _cmd, event);
+    return origShouldVoiceControl ? origShouldVoiceControl(self, _cmd) : NO;
 }
 static void ADMenuDown(id self, SEL _cmd, void *event) {
     if (origMenuDown) origMenuDown(self, _cmd, event);   // ALWAYS first
@@ -148,13 +139,12 @@ static void ADMenuUp(id self, SEL _cmd, void *event) {
 __attribute__((constructor)) static void VoiceMicTweakInit(void) {
     gLogFd = open(AD_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
     ADLogLine("=== VoiceMic tweak loaded pid=%d ===", (int)getpid());
+
     Class sb = objc_getClass("SpringBoard");
     if (sb) {
         MSHookMessageEx(sb, @selector(menuButtonDown:), (IMP)ADMenuDown, (IMP *)&origMenuDown);
         MSHookMessageEx(sb, @selector(menuButtonUp:), (IMP)ADMenuUp, (IMP *)&origMenuUp);
-        MSHookMessageEx(sb, NSSelectorFromString(@"quitTopApplication:"),
-                        (IMP)ADQuitTop, (IMP *)&origQuitTop);
-        ADLogLine("hooked down=%p up=%p quit=%p", origMenuDown, origMenuUp, origQuitTop);
+        ADLogLine("hooked down=%p up=%p", origMenuDown, origMenuUp);
     }
     Class ac = objc_getClass("SBAssistantController");
     if (ac) {

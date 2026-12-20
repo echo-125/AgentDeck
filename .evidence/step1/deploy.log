@@ -28,16 +28,16 @@ Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
 === Clear old logs + sbreload ===
 Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
 Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
-  old PID: 1026
+  old PID: 478
 Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
-  new PID: 1286
+  new PID: 757
 
 === Install layout assertions ===
 Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
-  lrwxr-xr-x 1 root   admin    38 Dec 21 01:14 /Applications/VoiceMicPoC.app -> /var/mobile/LegacyApps/VoiceMicPoC.app
-  drwxr-xr-x 2 mobile mobile 1054 Dec 21 01:14 /var/mobile/LegacyApps/VoiceMicPoC.app
-  -rwxr-xr-x 1 root wheel 35328 Dec 21 01:07 /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.dylib
-  -rw-r--r-- 1 root wheel    93 Dec 21 01:07 /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.plist
+  lrwxr-xr-x 1 root   admin    38 Dec 21 01:35 /Applications/VoiceMicPoC.app -> /var/mobile/LegacyApps/VoiceMicPoC.app
+  drwxr-xr-x 2 mobile mobile 1054 Dec 21 01:35 /var/mobile/LegacyApps/VoiceMicPoC.app
+  -rwxr-xr-x 1 root wheel 35312 Dec 21 01:35 /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.dylib
+  -rw-r--r-- 1 root wheel    93 Dec 21 01:35 /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.plist
 
 === Launch app ===
 Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
