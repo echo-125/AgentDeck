@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>SysInfoCrashReporterKey</key>
+	<string>2d06a43c851fb2a61ff11353c56c84aeb4658e0c</string>
+	<key>bug_type</key>
+	<string>110</string>
+	<key>description</key>
+	<string>Incident Identifier: FAE02566-8472-4910-80F9-5EF8686BDD0C
+CrashReporter Key:   2d06a43c851fb2a61ff11353c56c84aeb4658e0c
+Hardware Model:      iPhone4,1
+Date/Time:       2026-12-21 01:25:15.974 +0800
+OS Version:      iOS 6.1.3 (10B329)
+
+Debugger message: WDT timeout
+10s ago: 2600m10004003 2600u0 2600m0 2600u0 2400m10004003 2400u0 2400m0 2400u0 2200m10004003 2200u0 2200m0 2200u0 2000m10004003 2000u0 2000m0 2000u0 1800m10000004 1800c611 1800u0 1800m0 1800u0 1797d611 1600m10004003 1600u0 1600m0 1600u0 1400m10004003 1400u0 1400m0 1400u0 1200m10004003 1200u0 1200m0 1200u0 1000m10004003 1000u0 1000m0 1000u0 800m10004003 800u0 800m0 800u0 600m10000004 600c676 600g2 600u0 600m0 600u0 597d676 400m10004003 400g2 400u0 400m0 400u0 200m10004003 200g2 200u0 200m0 200u0 0m10004003 0g2 0u0 0m0 0u0 
+OS version: 10B329
+Kernel version: Darwin Kernel Version 13.0.0: Wed Feb 13 21:37:19 PST 2013; root:xnu-2107.7.55.2.2~1/RELEASE_ARM_S5L8940X
+iBoot version: iBoot-1537.9.55
+secure boot?: NO
+Paniclog version: 1
+Kernel slide:     0x000000001f400000
+Kernel text base: 0x9f401000
+Epoch Time:        sec       usec
+  Boot    : 0x6b2809d5 0x00000000
+  Sleep   : 0x00000000 0x00000000
+  Wake    : 0x00000000 0x00000000
+  Calendar: 0x6b280f58 0x000838ce
+
+Task 0x800c6c20: 17599 pages, 114 threads: pid 0: kernel_task
+	thread 0x800e5990
+		kernel backtrace: 9f6d6b14
+		  lr: 0x9f4884d1  fp: 0x9f6d6b44
+		  lr: 0x9f488e1d  fp: 0x9f6d6b70
+		  lr: 0x9f7d00f7  fp: 0x9f6d6fc4
+		  lr: 0x9ff069af  fp: 0x9f6d6ff0
+		  lr: 0x9f6656af  fp: 0x9f6d6ff8
+		  lr: 0x9f484b74  fp: 0x940c3f9c
+		  lr: 0x9f4256db  fp: 0x940c3fa8
+		  lr: 0x9f48655c  fp: 0x00000000
+
+Task 0x800c6968: 410 pages, 3 threads: pid 1: launchd
+Task 0x800c5e88: 1181 pages, 9 threads: pid 27: UserEventAgent
+Task 0x800c6140: 211 pages, 4 threads: pid 28: syslogd
+Task 0x800c5bd0: 841 pages, 4 threads: pid 29: wifid
+Task 0x800c50f0: 646 pages, 3 threads: pid 33: timed
+Task 0x800c4b80: 331 pages, 3 threads: pid 35: powerd
+Task 0x800c35c0: 819 pages, 2 threads: pid 43: lockdownd
+Task 0x800c3050: 802 pages, 2 threads: pid 45: installd
+Task 0x800c2d98: 670 pages, 2 threads: pid 47: deleted
+Task 0x800c22b8: 1568 pages, 16 threads: pid 51: mediaserverd
+Task 0x811ecc20: 754 pages, 4 threads: pid 53: mDNSResponder
+Task 0x811ec6b0: 1996 pages, 13 threads: pid 55: locationd
+Task 0x811ec140: 899 pages, 3 threads: pid 57: imagent
+Task 0x811ebe88: 565 pages, 2 threads: pid 58: iaptransportd
+Task 0x811eb918: 333 pages, 21 threads: pid 60: fseventsd
+Task 0x811eb660: 1222 pages, 2 threads: pid 61: fairplayd.N94
+Task 0x811eb0f0: 539 pa</string>
+	<key>os_version</key>
+	<string>iOS 6.1.3 (10B329)</string>
+	<key>system_ID</key>
+	<string></string>
+</dict>
+</plist>
