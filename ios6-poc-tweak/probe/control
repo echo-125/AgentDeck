@@ -1,0 +1,9 @@
+Package: com.he2000.agentdeck.step1probe
+Name: ADStep1Probe
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: Read-only SpringBoard method-table probe for AgentDeck Step 1
+Maintainer: he2000
+Author: he2000
+Section: Tweaks
+Depends: firmware (>= 6.0), mobilesubstrate

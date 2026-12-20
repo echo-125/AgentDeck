@@ -1,0 +1,13 @@
+# Build artifacts
+.theos/
+packages/
+*.deb
+*.dSYM/
+verify.*/
+
+# Local evidence (screenshots and logs are kept for the hand-off, but raw binary dumps are not)
+.evidence/step1/SpringBoard.bin
+
+# Windows
+Thumbs.db
+desktop.ini

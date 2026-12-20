@@ -1,0 +1,15 @@
+#!/bin/sh
+LEGACY_APP=/var/mobile/LegacyApps/VoiceMicPoC.app
+LINK=/Applications/VoiceMicPoC.app
+mkdir -p /var/mobile/LegacyApps
+chmod 0755 /var/mobile/LegacyApps
+if [ -d "$LEGACY_APP" ]; then
+    find "$LEGACY_APP" -type d -exec /bin/chmod 0755 {} + >/dev/null 2>&1 || true
+    find "$LEGACY_APP" -type f -exec /bin/chmod 0644 {} + >/dev/null 2>&1 || true
+    /bin/chmod 0755 "$LEGACY_APP/VoiceMicPoC" >/dev/null 2>&1 || true
+    /bin/chown -R mobile:mobile "$LEGACY_APP" >/dev/null 2>&1 || true
+fi
+if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then rm -rf "$LINK"; fi
+ln -sfn "$LEGACY_APP" "$LINK"
+su mobile -c /usr/bin/uicache >/dev/null 2>&1 || /usr/bin/uicache >/dev/null 2>&1 || true
+exit 0

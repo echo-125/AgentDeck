@@ -1,0 +1,58 @@
+
+=== Device probe ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+Darwin iPhone 13.0.0 Darwin Kernel Version 13.0.0: Wed Feb 13 21:37:19 PST 2013; root:xnu-2107.7.55.2.2~1/RELEASE_ARM_S5L8940X iPhone4,1 arm N94AP Darwin
+
+=== Crash baseline ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  baseline files: 87
+
+=== Remove legacy v0 tweak (archived in git) ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+dpkg: warning: ignoring request to remove com.he2000.agentdeck.tweak which isn't installed
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+
+=== Upload + install ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  Unpacking com.he2000.voicemic (0.1.0) over (0.1.0) ...
+  Unpacking com.he2000.voicemic.tweak (0.1.0) over (0.1.0) ...
+  Unpacking com.he2000.voicemic.cli (0.1.0) over (0.1.0) ...
+  Setting up com.he2000.voicemic (0.1.0) ...
+  Setting up com.he2000.voicemic.tweak (0.1.0) ...
+  Setting up com.he2000.voicemic.cli (0.1.0) ...
+
+=== Clean icon caches + uicache ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+
+=== Clear old logs + sbreload ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  old PID: 1026
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  new PID: 1286
+
+=== Install layout assertions ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  lrwxr-xr-x 1 root   admin    38 Dec 21 01:14 /Applications/VoiceMicPoC.app -> /var/mobile/LegacyApps/VoiceMicPoC.app
+  drwxr-xr-x 2 mobile mobile 1054 Dec 21 01:14 /var/mobile/LegacyApps/VoiceMicPoC.app
+  -rwxr-xr-x 1 root wheel 35328 Dec 21 01:07 /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.dylib
+  -rw-r--r-- 1 root wheel    93 Dec 21 01:07 /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.plist
+
+=== Launch app ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  app PID: 
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+
+=== Fetch screenshot + logs ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+
+=== Crash delta + safe mode ===
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  zero new SpringBoard/VoiceMic crashes
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+  lrwxr-xr-x 1 root mobile 42 Dec  8 02:57 /var/mobile/Library/Logs/CrashReporter/LatestCrash-SpringBoard.plist -> SpringBoard_2026-12-08-025700_iPhone.plist
+
+Deployment finished. App screenshot: /mnt/d/workspace/agent/AgentDeck/.evidence/step1/device-step1.png

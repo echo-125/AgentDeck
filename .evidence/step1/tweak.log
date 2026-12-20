@@ -1,0 +1,5 @@
+Warning: Permanently added '192.168.1.101' (RSA) to the list of known hosts.
+=== VoiceMic tweak loaded pid=1286 ===
+hooked down=0xa9219 up=0xa9521 quit=0xaccd9
+hooked +shouldEnterAssistant
+hooked +shouldEnterVoiceControl

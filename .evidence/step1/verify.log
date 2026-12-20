@@ -1,0 +1,48 @@
+
+[1;36m=== Gate 1: armv7 + PIE + EXECUTE ===[0m
+  [1;32mOK[0m       MH_MAGIC      ARM         V7  0x00     EXECUTE    25       2820   NOUNDEFS DYLDLINK TWOLEVEL PIE
+
+[1;36m=== Gate 2: minimum iOS 6.0 / SDK 6.1 ===[0m
+  [1;32mOK[0m    min 6.0 / sdk 6.1
+
+[1;36m=== Gate 3: forbidden iOS 7+ symbols ===[0m
+  [1;32mOK[0m    NSURLSession = 0
+  [1;32mOK[0m    UIVisualEffectView = 0
+  [1;32mOK[0m    NSLayoutConstraint = 0
+  [1;32mOK[0m    UIAlertController = 0
+  [1;32mOK[0m    MPRemoteCommandCenter = 0
+
+[1;36m=== Gate 4: SHA-1 embedded signature ===[0m
+  [1;32mOK[0m    sha1 embedded
+
+[1;36m=== Gate 5: gzip debs ===[0m
+  [1;32mOK[0m    com.he2000.voicemic_0.1.0_iphoneos-arm.deb gzip
+  [1;32mOK[0m    com.he2000.voicemic.tweak_0.1.0_iphoneos-arm.deb gzip
+
+[1;36m=== Gate 6: Info.plist status bar + icon rules ===[0m
+plist ok
+  [1;32mOK[0m    UIStatusBarHidden=NO, no UIPrerenderedIcon/CFBundleIcons
+
+[1;36m=== Gate 7: icon sizes, no alpha, @2x pairing ===[0m
+ICONS PASS
+  [1;32mOK[0m    4 opaque icons exact size
+
+[1;36m=== Gate 8: every fixed bitmap has exact @1x/@2x pair ===[0m
+PAIRS PASS
+  [1;32mOK[0m    all @2x are exactly 2x
+
+[1;36m=== Gate 9: no runtime rounded corners / masksToBounds ===[0m
+  [1;32mOK[0m    bitmaps only
+
+[1;36m=== Gate 10: tweak filter + safety audit ===[0m
+  [1;32mOK[0m    filter = SpringBoard only
+  [1;32mOK[0m    Tweak.xm = 177 lines (<180)
+  [1;32mOK[0m    down/up passthrough present
+  [1;32mOK[0m    OFF checked in both handlers
+  [1;32mOK[0m    no guessed home selector hooked
+  [1;32mOK[0m    quitTopApplication suppression is PTT-gated with passthrough
+
+[1;36m=== Gate 11: App binary has no tweak-only notification/network leftovers ===[0m
+  [1;32mOK[0m    no legacy hub symbols
+
+ALL STATIC GATES PASSED

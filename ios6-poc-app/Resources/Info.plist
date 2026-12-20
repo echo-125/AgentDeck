@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleDisplayName</key><string>VoiceMic</string>
+    <key>CFBundleExecutable</key><string>VoiceMicPoC</string>
+    <key>CFBundleIconFiles</key>
+    <array>
+        <string>Icon.png</string>
+        <string>Icon@2x.png</string>
+        <string>Icon-Small.png</string>
+        <string>Icon-Small@2x.png</string>
+    </array>
+    <key>CFBundleIconFile</key><string>Icon.png</string>
+    <key>CFBundleIdentifier</key><string>com.he2000.voicemic</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>VoiceMicPoC</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleSignature</key><string>????</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+    <key>CFBundleVersion</key><string>0.1.0</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>com.he2000.voicemic</string>
+        <key>CFBundleURLSchemes</key><array><string>voicemic</string></array>
+    </dict></array>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>MinimumOSVersion</key><string>6.0</string>
+    <key>UIDeviceFamily</key><array><integer>1</integer></array>
+    <key>UIRequiredDeviceCapabilities</key><array><string>armv7</string></array>
+    <!-- 保留系统状态栏：内容从 y=20 开始 -->
+    <key>UIStatusBarHidden</key><false/>
+    <key>UIStatusBarStyle</key><string>UIStatusBarStyleBlackOpaque</string>
+    <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+    <key>UIApplicationExitsOnSuspend</key><false/>
+</dict>
+</plist>

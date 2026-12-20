@@ -1,0 +1,9 @@
+Package: com.he2000.voicemic
+Name: VoiceMic PoC
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: Step-1 iPhone 4s / iOS 6.1.3 voice-input PoC (Home key PTT + local record/playback)
+Maintainer: he2000
+Author: he2000
+Section: Utilities
+Depends: firmware (>= 6.0), mobilesubstrate

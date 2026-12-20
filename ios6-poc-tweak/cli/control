@@ -1,0 +1,9 @@
+Package: com.he2000.voicemic.cli
+Name: VoiceMic Notify CLI
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: Darwin notification helper for VoiceMic PoC automated checks
+Maintainer: he2000
+Author: he2000
+Section: Utilities
+Depends: firmware (>= 6.0)

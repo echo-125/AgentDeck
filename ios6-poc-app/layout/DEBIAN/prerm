@@ -1,0 +1,5 @@
+#!/bin/sh
+LINK=/Applications/VoiceMicPoC.app
+if [ -L "$LINK" ]; then rm -f "$LINK"; fi
+su mobile -c /usr/bin/uicache >/dev/null 2>&1 || /usr/bin/uicache >/dev/null 2>&1 || true
+exit 0

@@ -1,0 +1,9 @@
+Package: com.he2000.voicemic.tweak
+Name: VoiceMic HomeKey Tweak
+Version: 0.1.0
+Architecture: iphoneos-arm
+Description: Step-1 Home-key PTT bridge for VoiceMicPoC (SpringBoard only)
+Maintainer: he2000
+Author: he2000
+Section: Tweaks
+Depends: firmware (>= 6.0), mobilesubstrate

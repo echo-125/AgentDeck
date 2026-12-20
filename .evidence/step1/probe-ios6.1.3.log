@@ -1,0 +1,1003 @@
+=== AgentDeck Step1 Probe loaded pid=8583 ===
+=== dump begin ===
+===== CLASS SpringBoard (SpringBoard) super=UIApplication =====
+--- INSTANCE methods: 259 ---
+- languageChanged v8@0:4
+- _reloadDemoAndDebuggingDefaultsAndCapabilities v8@0:4
+- _createLogFile v8@0:4
+- _isDim c8@0:4
+- _keyboardOrCaseLatchWantsToAttemptUnlock: v12@0:4i8
+- _shouldSwallowKeyEvent: c12@0:4^{__GSEvent=}8
+- loadDebuggingAndDemoPrefs v8@0:4
+- setWantsOrientationEvents: v12@0:4c8
+- updateOrientationAndAccelerometerSettings v8@0:4
+- _updateRingerState:withVisuals:updatePreferenceRegister: v20@0:4i8c12c16
+- _startBulletinBoardServer v8@0:4
+- _lockdownActivationChanged: v12@0:4@8
+- _performDeferredLaunchWork v8@0:4
+- launchedAfterLanguageRestart c8@0:4
+- updateCapabilitiesAndIconVisibility v8@0:4
+- smsPrefsChanged v8@0:4
+- updateStackshotSettings v8@0:4
+- updateNativeOrientation v8@0:4
+- _iapServerConnectionDiedNotification: v12@0:4@8
+- _nowPlayingAppDidChangeNotification: v12@0:4@8
+- _proximityChanged: v12@0:4@8
+- _effectiveSettingsDidChange v8@0:4
+- setupMidnightTimer v8@0:4
+- autoLockPrefsChanged v8@0:4
+- clearLaunchedAfterLanguageRestart v8@0:4
+- setBacklightFactor: v12@0:4f8
+- frontDisplayDidChange v8@0:4
+- _relaunchSpringBoardNow v8@0:4
+- _settingLanguageStringForNewLanguage @8@0:4
+- relaunchSpringBoard v8@0:4
+- checkPasscodeCompliance v8@0:4
+- debuggingAndDemoPrefsWereChanged v8@0:4
+- _testPhoneAlerts v8@0:4
+- lockScreenCameraSupported c8@0:4
+- clearMenuButtonTimer v8@0:4
+- handleMenuDoubleTap v8@0:4
+- _handleMenuButtonEvent v8@0:4
+- _setMenuButtonTimer: v12@0:4@8
+- cancelMenuButtonRequests v8@0:4
+- _powerDownCancel:withCompletion: v16@0:4@8@?12
+- _menuHoldTime d8@0:4
+- _menuButtonWasHeld v8@0:4
+- shouldRunFieldTestScript c8@0:4
+- runFieldTestScript v8@0:4
+- _setLockButtonTimer: v12@0:4@8
+- _giveUpOnMenuDoubleTap v8@0:4
+- isMenuDoubleTapAllowed c8@0:4
+- _startSeekWithDirection: v12@0:4@8
+- goToSpotlight: v12@0:4c8
+- lockButtonWasHeld v8@0:4
+- caseIsEnabledAndLatched c8@0:4
+- hideSpringBoardStatusBar v8@0:4
+- _rebootNow v8@0:4
+- _powerDownNow v8@0:4
+- powerDown v8@0:4
+- _iapExtendedModeReset v8@0:4
+- _setDeferredHeadsetButtonDownEvent: v12@0:4^{__GSEvent=}8
+- simpleRemoteDestinationApp @8@0:4
+- _performDelayedHeadsetClickTimeout v8@0:4
+- _launchMusicPlayerSuspendedAndStartMusic v8@0:4
+- pinPolicyChanged v8@0:4
+- endLaunchTest v8@0:4
+- isMetaHostingEnabled c8@0:4
+- applicationOpenURL:withApplication:sender:publicURLsOnly:animating:needsPermission:additionalActivationFlags: v36@0:4@8@12@16c20c24c28@32
+- handleOpenURL:fromApplication: v16@0:4@8@12
+- _URLIsHandledBySpringBoard: c12@0:4@8
+- _requestPermissionToOpenURL:withApplication:sender: c20@0:4@8@12@16
+- _applicationOpenURL:withApplication:sender:publicURLsOnly:animating:additionalActivationFlags: v32@0:4@8@12@16c20c24@28
+- showAlertForUnhandledURL:error: v16@0:4@8i12
+- _openURLCore:display:animating:sender:additionalActivationFlags: v28@0:4@8@12c16@20@24
+- applicationCanOpenURL:publicURLsOnly: c16@0:4@8c12
+- _adjustMidnightTimerAfterSleep v8@0:4
+- _midnightPassed v8@0:4
+- setBacklightFactorToZero v8@0:4
+- cancelSetBacklightFactorToZeroAfterDelay v8@0:4
+- _clearAutoLockTimer v8@0:4
+- animateBacklightToFactor:duration:didFinishTarget:selector: v28@0:4f8d12@20:24
+- autoLock v8@0:4
+- isNowPlayingAppPlaying c8@0:4
+- _awayControllerWantsUserEventNotifications c8@0:4
+- nextLockTimeDuration d8@0:4
+- nextIdleTimeDuration d8@0:4
+- clearIdleTimer v8@0:4
+- setBacklightFactorToZeroAfterDelay v8@0:4
+- _caseLatchWantsToAttemptLock v8@0:4
+- allowCaseLatchLockAndUnlock c8@0:4
+- noteCaseHardwarePresent v8@0:4
+- _updateRejectedInputSettingsForInCallState:isOutgoing:triggeredbyRouteWillChangeToReceiverNotification: v20@0:4c8c12c16
+- updateRejectedInputSettingsTriggeredByRouteChangeToReceiverNotification: v12@0:4c8
+- noteInterfaceOrientationChanged:duration:updateMirroredDisplays:force: v24@0:4i8f12c16c20
+- updateMirroredDisplayOrientation v8@0:4
+- updateNativeOrientationAndMirroredDisplays: v12@0:4c8
+- interfaceOrientationForCurrentDeviceOrientation i8@0:4
+- noteInterfaceOrientationChanged:duration:updateMirroredDisplays: v20@0:4i8f12c16
+- _currentNonFlatDeviceOrientation i8@0:4
+- updateProximitySettings v8@0:4
+- updateRejectedInputSettings v8@0:4
+- proximityEventsEnabled c8@0:4
+- noteSubstantialTransitionOccured v8@0:4
+- _tearDownNow v8@0:4
+- handleSignal: v12@0:4i8
+- writeLogFile v8@0:4
+- isBBServerRunning c8@0:4
+- appleIconViewRemoved v8@0:4
+- restartedForLanguageChangeWhileUnlocked c8@0:4
+- _rotateView:toOrientation: v16@0:4@8i12
+- wipeDeviceNow v8@0:4
+- showEDGEActivationFailureAlert:reason:forMMS: v20@0:4@8@12c16
+- iapIsInExtendedMode c8@0:4
+- canShowLockScreenHUDControls c8@0:4
+- canShowLockScreenCameraGrabber c8@0:4
+- setAppDisabledNowPlayingHUD:bundleIdentifier: v16@0:4c8@12
+- _keyboardAvailabilityChanged v8@0:4
+- extendButtonTimersForWake v8@0:4
+- isPoweringDown c8@0:4
+- powerDownRequested: v12@0:4@8
+- powerDownCanceled: v12@0:4@8
+- relaunchingForSetupLanguageChange c8@0:4
+- _imagesMounted v8@0:4
+- isDisplayIdentifierRestrictionDisabled: c12@0:4@8
+- showSpringBoardStatusBar v8@0:4
+- setMetaHostingEnabled: v12@0:4c8
+- metaHostView @8@0:4
+- metaHostWindow @8@0:4
+- setMenuButtonInterceptApp:forever: v16@0:4@8c12
+- menuButtonInterceptApp @8@0:4
+- menuButtonInterceptAppEnabledForever c8@0:4
+- setAppRegisteredForVolumeEvents:isActive: v16@0:4@8c12
+- appsRegisteredForVolumeEvents @8@0:4
+- setBacklightFactorPending: v12@0:4f8
+- lockAfterCall v8@0:4
+- _userEventsDidIdle v8@0:4
+- _userEventOccurred v8@0:4
+- _userEventPresenceTimerExpired v8@0:4
+- updateRejectedInputSettingsForInCallState:isOutgoing: v16@0:4c8c12
+- noteInterfaceOrientationChanged: v12@0:4i8
+- noteInterfaceOrientationChanged:force: v16@0:4i8c12
+- noteInterfaceOrientationChanged:duration: v16@0:4i8f12
+- noteAlertView:willChangeInterfaceOrientation:duration: v24@0:4@8i12d16
+- addActiveOrientationObserver: v12@0:4@8
+- removeActiveOrientationObserver: v12@0:4@8
+- activeInterfaceOrientationWithoutConsideringAlerts i8@0:4
+- reportStatusBarOrientationAs: v12@0:4i8
+- expectsFaceContact c8@0:4
+- expectsFaceContactInLandscape c8@0:4
+- isMusicPlayerInNowPlayingView c8@0:4
+- nowPlayingApp @8@0:4
+- isMusicPlayerPlaying c8@0:4
+- setNowPlayingInfo:forApplication: v16@0:4@8@12
+- setIdleTimerDisabled:forReason: v16@0:4c8@12
+- idleTimerDisabledReasons @8@0:4
+- formattedDecimalStringForNumber: @12@0:4@8
+- formattedPercentStringForNumber: @12@0:4@8
+- _accessibilityFrontMostApplication @8@0:4
+- _accessibilityTopDisplay @8@0:4
+- _accessibilityRunningApplications @8@0:4
+- _accessibilityShouldAllowAppLaunch c8@0:4
+- _accessibilityShouldAllowIconLaunch c8@0:4
+- _accessibilitySystemGesturesDisabledByAccessibility c8@0:4
+- _accessibilitySetSystemGesturesDisabledByAccessibility: v12@0:4c8
+- _accessibilityIsSystemGestureActive c8@0:4
+- _accessibilityObjectWithinProximity c8@0:4
+- _accessibilityActivationAnimationStartDelay d8@0:4
+- _accessibilityActivationAnimationWillBegin v8@0:4
+- _accessibilityDeactivationAnimationStartDelay d8@0:4
+- _accessibilityDeactivationAnimationWillBegin v8@0:4
+- _isSwitcherShowing c8@0:4
+- underMemoryPressure c8@0:4
+- noteKeybagRefetchTransactionIsActive: v12@0:4c8
+- setNextVoiceRecognitionAudioInputPaths: @12@0:4@8
+- setNextAssistantRecognitionStrings: v12@0:4@8
+- runRotationTest: v12@0:4i8
+- _runScrollSpotlightTest v8@0:4
+- _runScrollIconListTest v8@0:4
+- startLaunchTestNamed:options: v16@0:4@8@12
+- startResumeTestNamed:options: v16@0:4@8@12
+- _retryLaunchTestWithOptions: v12@0:4@8
+- _startScrollSpotlightTest v8@0:4
+- applicationOpenURL:publicURLsOnly: v16@0:4@8c12
+- _localeChanged v8@0:4
+- launchMusicPlayerSuspended v8@0:4
+- profileConnectionDidReceivePasscodePolicyChangedNotification:userInfo: v16@0:4@8@12
+- profileConnectionDidReceiveEffectiveSettingsChangedNotification:userInfo: v16@0:4@8@12
+- statusBarOrientation i8@0:4
+- alertInterfaceOrientation i8@0:4
+- applicationDidFinishLaunching: v12@0:4@8
+- finishedTest:extraResults: v16@0:4@8@12
+- _setStatusBarShowsProgress: v12@0:4c8
+- mediaKeyDown: v12@0:4^{__GSEvent=}8
+- accessoryKeyStateChanged: v12@0:4^{__GSEvent=}8
+- headsetButtonDown: v12@0:4^{__GSEvent=}8
+- headsetButtonUp: v12@0:4^{__GSEvent=}8
+- setProximityEventsEnabled: v12@0:4c8
+- applicationSuspend: v12@0:4^{__GSEvent=}8
+- openURL: c12@0:4@8
+- applicationOpenURL: v12@0:4@8
+- activeInterfaceOrientation i8@0:4
+- userDefaultsDidChange: v12@0:4@8
+- setSystemVolumeHUDEnabled:forAudioCategory: v16@0:4c8@12
+- didReceiveMemoryWarning v8@0:4
+- anotherApplicationFinishedLaunching: v12@0:4^{__GSEvent=}8
+- _applicationOpenURL:event: v16@0:4@8^{__GSEvent=}12
+- applicationSuspended: v12@0:4^{__GSEvent=}8
+- applicationExited: v12@0:4^{__GSEvent=}8
+- applicationSuspendedSettingsUpdated: v12@0:4^{__GSEvent=}8
+- handleKeyEvent: v12@0:4^{__GSEvent=}8
+- ringerChanged: v12@0:4i8
+- volumeChanged: v12@0:4^{__GSEvent=}8
+- mediaKeyUp: v12@0:4^{__GSEvent=}8
+- lockDevice: v12@0:4^{__GSEvent=}8
+- quitTopApplication: v12@0:4^{__GSEvent=}8
+- statusBarReturnActionTap: v12@0:4^{__GSEvent=}8
+- resetIdleTimerAndUndim v8@0:4
+- menuButtonDown: v12@0:4^{__GSEvent=}8
+- menuButtonUp: v12@0:4^{__GSEvent=}8
+- lockButtonDown: v12@0:4^{__GSEvent=}8
+- lockButtonUp: v12@0:4^{__GSEvent=}8
+- headsetAvailabilityChanged: v12@0:4^{__GSEvent=}8
+- clamshellDidOpen: v12@0:4^{__GSEvent=}8
+- clamshellDidClose: v12@0:4^{__GSEvent=}8
+- setExpectsFaceContact:inLandscape: v16@0:4c8c12
+- setIdleTimerDisabled: v12@0:4c8
+- _frontmostApplicationPort I8@0:4
+- setWantsVolumeButtonEvents: v12@0:4c8
+- canOpenURL: c12@0:4@8
+- launchApplicationWithIdentifier:suspended: c16@0:4@8c12
+- _overrideDefaultInterfaceOrientationWithOrientation: v12@0:4i8
+- _removeDefaultInterfaceOrientatationOverride v8@0:4
+- _frontMostAppOrientation i8@0:4
+- _alertWindowShouldRotate c8@0:4
+- statusBar:styleForRequestedStyle:overrides: i20@0:4@8i12i16
+- windowRotationDuration d8@0:4
+- significantTimeChange v8@0:4
+- batteryStatusDidChange: v12@0:4@8
+- setSuspensionAnimationDelay: v16@0:4d8
+- setHardwareKeyboardLayoutName: v12@0:4@8
+- setExpectsFaceContact: v12@0:4c8
+- applicationWillOrderInContext:windowLevel:windowOutput: v20@0:4@8f12i16
+- applicationDidOrderOutContext: v12@0:4@8
+- didDismissActionSheet v8@0:4
+- didDismissMiniAlert v8@0:4
+- willDisplayMiniAlert v8@0:4
+- willDismissMiniAlert v8@0:4
+- setHasMiniAlerts: v12@0:4c8
+- isLocked c8@0:4
+- canShowAlerts c8@0:4
+- displayIDForURLScheme:isPublic: @16@0:4@8c12
+- runTest:options: c16@0:4@8@12
+- _significantTimeChange v8@0:4
+- _alertSheetStackChanged v8@0:4
+- localeChanged v8@0:4
+- undim v8@0:4
+- didIdle v8@0:4
+- systemWillSleep v8@0:4
+- isCameraApp c8@0:4
+- reboot v8@0:4
+- resetIdleTimerAndUndim: v12@0:4c8
+- init @8@0:4
+- tearDown v8@0:4
+--- CLASS methods: 2 ---
++ registerAsSystemApp c8@0:4
++ rendersLocally c8@0:4
+===== CLASS SBUIController (SBUIController) super=NSObject =====
+--- INSTANCE methods: 217 ---
+- animateAppleDown: v12@0:4c8
+- updateBatteryState: v12@0:4@8
+- isSwitcherShowing c8@0:4
+- handleMenuDoubleTap c8@0:4
+- cancelVolumeEvent v8@0:4
+- clickedMenuButton c8@0:4
+- lockFromSource: v12@0:4i8
+- handleVolumeEvent: v12@0:4^{__GSEvent=}8
+- isOnAC c8@0:4
+- activeInterfaceOrientationWillChangeToOrientation: v12@0:4i8
+- activeInterfaceOrientationDidChangeToOrientation:willAnimateWithDuration:fromOrientation: v24@0:4i8d12i20
+- allowAlertWindowRotation c8@0:4
+- updateShouldShowNotificationCenterTabControlOnFirstSwipe v8@0:4
+- cleanupSwitchAppGestureStatusBar v8@0:4
+- clearPendingAppActivatedByGesture v8@0:4
+- _hideNotificationCenterTabControl v8@0:4
+- ACPowerChanged v8@0:4
+- noteStatusBarHeightChanged: v12@0:4@8
+- _applicationActivationStateDidChange: v12@0:4@8
+- cleanUpOnFrontLocked v8@0:4
+- textEffectsWindowRotated: v12@0:4@8
+- _awayControllerActivated: v12@0:4@8
+- _airPlayPasswordAlertWillAppear: v12@0:4@8
+- _deviceLockStateChanged: v12@0:4@8
+- fadeIconsForScatter:duration:delay: v28@0:4c8d12d20
+- finishLaunching v8@0:4
+- systemControllerRouteChanged: v12@0:4@8
+- lockFromSource:disconnectingCallIfNecessary: v16@0:4i8c12
+- _dismissShowcase: v16@0:4d8
+- _unhostSwitcherAppImmediatelyAndHideForSuspend: v12@0:4c8
+- _resumeEventsIfNecessary v8@0:4
+- _clearSwitchAppList v8@0:4
+- cleanupSwitchAppGestureViews v8@0:4
+- stopRestoringIconList v8@0:4
+- scatterIconListAndBar:fade:animateWallpaper: v20@0:4c8c12c16
+- zoomWallpaper:delay:duration: v28@0:4c8d12d20
+- setRootViewHiddenForScatter:duration:delay: v28@0:4c8d12d20
+- setRootViewHiddenForScatter:duration:delay:completion: v32@0:4c8d12d20@?28
+- setRootViewHiddenForScatter:duration:delay:additionalAnimations:completion: v36@0:4c8d12d20@?28@?32
+- _hideKeyboard v8@0:4
+- restoreIconListAnimated:delay: v20@0:4c8d12
+- restoreIconListAnimated:delay:animateWallpaper:keepSwitcher: v28@0:4c8d12c20c24
+- restoreIconListAnimated:animateWallpaper: v16@0:4c8c12
+- restoreIconListAnimated:animateWallpaper:keepSwitcher: v20@0:4c8c12c16
+- _closeOpenFolderIfNecessary v8@0:4
+- launchPendingAppActivatedByGestureIfExists v8@0:4
+- _dismissSheetsAndDetermineAlertStateForMenuClickOrSystemGesture i8@0:4
+- _handleButtonEventToSuspendDisplays:displayWasSuspendedOut: c16@0:4c8^c12
+- _setToggleSwitcherAfterLaunchApp: v12@0:4@8
+- _ignoringEvents c8@0:4
+- _toggleSwitcher v8@0:4
+- _clearAllInstalledSystemGestureViews v8@0:4
+- clearFakeSpringBoardStatusBarAndCorners v8@0:4
+- _releaseSystemGestureOrientationLock v8@0:4
+- _noteAppDidActivate: v12@0:4@8
+- _noteAppDidFailToActivate: v12@0:4@8
+- tearDownIconListAndBar v8@0:4
+- activateSwitcher c8@0:4
+- _canActivateShowcaseIgnoringTouches: c12@0:4c8
+- _showcaseContextForOffset: @12@0:4f8
+- _revealShowcase:revealMode:duration:fromSystemGesture:revealSetupBlock: c32@0:4@8i12d16c24@?28
+- _activateSwitcher:fromSystemGesture: c20@0:4d8c16
+- _activateSwitcher: c16@0:4d8
+- _translateKeyboardWindowByOffset:forShowcase: v16@0:4f8@12
+- _showcaseBlockingViewHit: v12@0:4@8
+- _adjustViewHierarchyForShowcase:withContext: v16@0:4@8@12
+- _prepareShowcaseAndHierarchy:withContext:ghostly:hostApp: v24@0:4@8@12c16@20
+- _ignoreEvents v8@0:4
+- _appSwitcherRevealAnimationDelay f8@0:4
+- _lockOrientationForTransition v8@0:4
+- _releaseTransitionOrientationLock v8@0:4
+- _accessibilityWillBeginAppSwitcherRevealAnimation v8@0:4
+- _revealShowcaseCore:revealMode:duration:fromSystemGesture:revealSetupBlock: v32@0:4@8i12d16c24@?28
+- _dismissShowcase:unhost:completionBlock: v24@0:4d8c16@?20
+- isShowcaseShowing c8@0:4
+- releaseSwitcherOrientationLockUnlessPrintViewIsShowing v8@0:4
+- _portraitViewTransformForSwitcherSize:orientation: {CGAffineTransform=ffffff}20@0:4{CGSize=ff}8i16
+- _adjustAlertViewHierarchyForShowcaseContext: v12@0:4@8
+- _dismissShowcase:unhost: v20@0:4d8c16
+- batteryCapacityAsPercentage i8@0:4
+- setIsConnectedToUnusableFirewireCharger: v12@0:4c8
+- curvedBatteryCapacityAsPercentage i8@0:4
+- _indicateConnectedToPower v8@0:4
+- dismissAssistantAnimated: v12@0:4c8
+- setShowcaseController: v12@0:4@8
+- _installedSystemGestureViewForKey: @12@0:4@8
+- _snapshotUIAndUnhostForSwitcher: @12@0:4@8
+- _suspendGestureBegan v8@0:4
+- _suspendGestureChanged: v12@0:4f8
+- _suspendGestureEndedWithCompletionType: v12@0:4i8
+- _suspendGestureCancelled v8@0:4
+- _switchAppGestureBegan: v12@0:4f8
+- _switchAppGestureChanged: v12@0:4f8
+- _switchAppGestureEndedWithCompletionType:cumulativePercentage: v16@0:4i8f12
+- _switchAppGestureCancelled v8@0:4
+- _switcherGestureBegan v8@0:4
+- _switcherGestureChanged: v12@0:4f8
+- _switcherGestureEndedWithCompletionType:cumulativePercentage: v16@0:4i8f12
+- _switcherGestureCancelled v8@0:4
+- _showNotificationsGestureBeganWithLocation: v16@0:4{CGPoint=ff}8
+- _showNotificationsGestureChangedWithLocation:velocity: v24@0:4{CGPoint=ff}8{CGPoint=ff}16
+- _showNotificationsGestureEndedWithLocation:velocity: v24@0:4{CGPoint=ff}8{CGPoint=ff}16
+- _showNotificationsGestureCancelled v8@0:4
+- _showNotificationsGestureFailed v8@0:4
+- _hideNotificationsGestureBegan: v12@0:4f8
+- _hideNotificationsGestureChanged: v12@0:4f8
+- _hideNotificationsGestureEndedWithCompletionType:velocity: v20@0:4i8{CGPoint=ff}12
+- _hideNotificationsGestureCancelled v8@0:4
+- _dismissBannerGestureEndedWithCompletionType: v12@0:4i8
+- _switchAppGestureViewAnimationComplete v8@0:4
+- _switcherGestureIsBlockedByAppLaunchOrIgnoringEvents c8@0:4
+- _lockOrientationForSystemGesture v8@0:4
+- notifyAppResignActive: v12@0:4@8
+- _suspendGestureCleanUpState v8@0:4
+- scatterIconListAndBar: v12@0:4c8
+- notifyAppResumeActive: v12@0:4@8
+- _systemGestureViewKeyForApp: @12@0:4@8
+- _installSystemGestureView:forKey:forGesture: v20@0:4@8@12I16
+- _addFakeCornersForSuspendGestureIfNeededForApp:cornerAlignment: v16@0:4@8i12
+- restoreIconListAnimated: v12@0:4c8
+- _animateStatusBarForSuspendGesture v8@0:4
+- _suspendGestureShouldFinish c8@0:4
+- _clearInstalledSystemGestureViewForKey: v12@0:4@8
+- createFakeSpringBoardStatusBar v8@0:4
+- setFakeSpringBoardStatusBarVisible: v12@0:4c8
+- _calculateSwitchAppList @8@0:4
+- _makeSwitchAppValidList: @12@0:4@8
+- _getSwitchAppPrefetchApps:initialApp:outLeftwardAppIdentifier:outRightwardAppIdentifier: v24@0:4@8@12^@16^@20
+- _clearGestureViewVendorCacheForAppWithDisplayIdenitifier: v12@0:4@8
+- _makeSwitchAppFilteredList:initialApp: @16@0:4@8@12
+- _clearPendingAppActivatedByGesture: v12@0:4c8
+- showSystemGestureBackdrop v8@0:4
+- prepareSwitchAppGestureStatusBar v8@0:4
+- updateSwitchAppGestureStatusBar v8@0:4
+- programmaticSwitchAppGestureApplyWithPercentage: v12@0:4f8
+- hideSystemGestureBackdrop v8@0:4
+- launchApplicationByGesture: v12@0:4@8
+- _makeSwitchAppGestureFakeStatusBarVisible v8@0:4
+- scheduleApplicationForLaunchByGesture: v12@0:4@8
+- _installSwitchAppGesturePlaceholderViewForEndingApp: v12@0:4@8
+- shouldShowNotificationCenterTabControlOnFirstSwipe c8@0:4
+- isShowingNotificationCenterTabControl c8@0:4
+- showNotificationsTabControlSwipableWidth f8@0:4
+- presentShowcaseViewController:revealMode:completion: c20@0:4@8i12@?16
+- showcase:updateRevealMode:withBlock: v20@0:4@8i12@?16
+- showcaseWantsToBeDismissed:animated: v16@0:4@8c12
+- assumeShowcaseOwnership: v12@0:4@8
+- showcase:didTransferOwnershipToOwner: v16@0:4@8@12
+- showcaseWindowLevel: f12@0:4@8
+- promptUnlockForAppActivation:withCompletion: c16@0:4@8@?12
+- _fakeSpringBoardStatusBar @8@0:4
+- createFakeTopCornersOfStyle: v12@0:4i8
+- setFakeTopCornersVisible: v12@0:4c8
+- setShouldRasterizeAndFreezeContentView: v12@0:4c8
+- isDisplayingWallpaper c8@0:4
+- launchIcon: v12@0:4@8
+- activateApplicationAnimated: v12@0:4@8
+- activateApplicationFromSwitcher: v12@0:4@8
+- activateURLFromBulletinList: v12@0:4@8
+- isRootViewHidden c8@0:4
+- restoreIconListAnimatedIfNeeded:animateWallpaper: v16@0:4c8c12
+- restoreIconListForSuspendGesture v8@0:4
+- finishedUnscattering v8@0:4
+- _toggleSwitcherAfterLaunchApp @8@0:4
+- _showcaseHostedApp @8@0:4
+- dismissShowcaseAnimated:withCompletionBlock: v16@0:4c8@?12
+- openNewsstand v8@0:4
+- showcaseExpectsFaceContact c8@0:4
+- dismissShowcaseForAlert: v12@0:4@8
+- dismissSwitcherWithoutUnhostingApp v8@0:4
+- addPrintTransitionView: v12@0:4@8
+- removePrintTransitionView: v12@0:4@8
+- _contentRotationForOrientation: f12@0:4i8
+- batteryCapacity f8@0:4
+- curvedBatteryCapacity f8@0:4
+- displayBatteryCapacityAsPercentage i8@0:4
+- isBatteryCharging c8@0:4
+- isConnectedToChargeIncapablePowerSource c8@0:4
+- isConnectedToUnusableFirewireCharger c8@0:4
+- isHeadsetDocked c8@0:4
+- isHeadsetBatteryCharging c8@0:4
+- headsetBatteryCapacity C8@0:4
+- systemGestureSnapshotOfSwitcher @8@0:4
+- systemGestureSnapshotWithIOSurfaceSnapshotOfApp:includeStatusBar: @16@0:4@8c12
+- systemGestureSnapshotForApp:includeStatusBar:decodeImage: @20@0:4@8c12c16
+- handleFluidScaleSystemGesture: v12@0:4@8
+- handleFluidHorizontalSystemGesture: v12@0:4@8
+- handleFluidVerticalSystemGesture: v12@0:4@8
+- handleShowNotificationsSystemGesture: v12@0:4@8
+- handleHideNotificationsSystemGesture: v12@0:4@8
+- handleDismissBannerSystemGesture: v12@0:4@8
+- shouldSendTouchesToSystemGestures c8@0:4
+- animationStepperFinishBackwardToStartCompleted: v12@0:4@8
+- cleanupRunningGestureIfNeeded v8@0:4
+- removeAppFromSwitchAppList: v12@0:4@8
+- prefetchAdjacentAppsAndEvictRemotes: v12@0:4@8
+- programmaticSwitchAppGestureMoveToLeft v8@0:4
+- programmaticSwitchAppGestureMoveToRight v8@0:4
+- hasPendingAppActivatedByGesture c8@0:4
+- _switchAppGestureStatusBarMaintained c8@0:4
+- showcaseController @8@0:4
+- rootView @8@0:4
+- dismissSwitcherAnimated: v12@0:4c8
+- window @8@0:4
+- shouldWindowUseOnePartInterfaceRotationAnimation: c12@0:4@8
+- window:shouldAutorotateToInterfaceOrientation: c16@0:4@8i12
+- window:willRotateToInterfaceOrientation:duration: v24@0:4@8i12d16
+- rotatingContentViewForWindow: @12@0:4@8
+- window:willAnimateRotationToInterfaceOrientation:duration: v24@0:4@8i12d16
+- window:didRotateFromInterfaceOrientation: v16@0:4@8i12
+- contentView @8@0:4
+- animationDidStop:finished: v16@0:4@8c12
+- _keyboardWillShow: v12@0:4@8
+- rotatingFooterViewForWindow: @12@0:4@8
+- wallpaperView @8@0:4
+- init @8@0:4
+- dealloc v8@0:4
+--- CLASS methods: 10 ---
++ displayedLevelForLockScreenBatteryLevel: i12@0:4i8
++ _zoomViewWithIOSurfaceSnapshotOfApp:includeStatusBar:includeBanner: @20@0:4@8c12c16
++ _zoomViewForApplication:interfaceOrientation:includeStatusBar:includeBanner:snapshotFrame:canUseIOSurface:decodeImage: @36@0:4@8i12c16c20^{CGRect={CGPoint=ff}{CGSize=ff}}24c28c32
++ _setRoundedCornersOnZoomLayerIfNecessary:forApp:withCornersFrame: v32@0:4@8@12{CGRect={CGPoint=ff}{CGSize=ff}}16
++ snapshotRectForOrientation:statusBarStyle:hidden: {CGRect={CGPoint=ff}{CGSize=ff}}20@0:4i8i12c16
++ zoomViewForContextHostView:application:includeStatusBar:includeBanner: @24@0:4@8@12c16c20
++ zoomViewForApplication:includeStatusBar:includeBanner:includeRoundedCorners:canUseIOSurface:decodeImage: @32@0:4@8c12c16c20c24c28
++ _transformAndFrame:forStatusBarWithOrientation:height:inJailRect: {CGAffineTransform=ffffff}36@0:4^{CGRect={CGPoint=ff}{CGSize=ff}}8i12f16{CGRect={CGPoint=ff}{CGSize=ff}}20
++ sharedInstanceIfExists @8@0:4
++ sharedInstance @8@0:4
+===== CLASS SBAssistantController (SBAssistantController) super=SBUIPluginHost =====
+--- INSTANCE methods: 47 ---
+- revealMode i8@0:4
+- setShowcase: v12@0:4@8
+- revealAmountForMode: f12@0:4i8
+- setRevealMode: v12@0:4i8
+- showcase @8@0:4
+- dismissAssistantForAlertActivation: v12@0:4@8
+- activateIgnoringTouches c8@0:4
+- bottomBarHeight f8@0:4
+- pluginWantsActivationEvent:interval: c16@0:4i8^d12
+- preparePluginForActivationEvent:afterInterval: v20@0:4i8d12
+- pluginWantsInterfaceOrientation: c12@0:4^i8
+- pluginSuppressesNotifications c8@0:4
+- pluginWantsScreenDimInterval: c12@0:4^d8
+- revealModeWillChange: v12@0:4i8
+- _loadPlugin v8@0:4
+- _isPluginLoaded c8@0:4
+- isDismissing c8@0:4
+- _notePluginVisibilityDidChange v8@0:4
+- setUnlockedDevice: v12@0:4c8
+- setDismissing: v12@0:4c8
+- dismissPluginForEvent: v12@0:4i8
+- dismissAssistantWithFadeOfDuration: v16@0:4d8
+- _cleanupContextHosting v8@0:4
+- unlockedDevice c8@0:4
+- _presentPopover:revealMode:completion: v20@0:4@8i12@?16
+- _showcaseRevealModeForPluginRevealMode: i12@0:4i8
+- uiPluginAttemptDeviceUnlock:withPassword:lockViewOwner: c20@0:4@8@12@16
+- uiPlugin:launchApplicationWithBundleID:openURL: c20@0:4@8@12@16
+- uiPlugin:isNowRunning: v16@0:4@8c12
+- homeCentricPopoverWillPresentView:animated: v16@0:4@8c12
+- homeCentricPopoverDidPresentView: v12@0:4@8
+- homeCentricPopoverWillDismissView:animated: v16@0:4@8c12
+- homeCentricPopoverDidDismissView: v12@0:4@8
+- dismissAssistant v8@0:4
+- dismissAssistantWithFade v8@0:4
+- _dismissUIPlugin:animated: v16@0:4@8c12
+- uiPluginWantsActivation:forEvent:revealMode:completion: c24@0:4@8i12i16@?20
+- uiPluginWantsSizeUpdate:revealMode:withBlock: v20@0:4@8i12@?16
+- uiPlugin:openURL: c16@0:4@8@12
+- uiPluginUserEventOccurred: v12@0:4@8
+- uiPlugin:forceUpdateToInterfaceOrientation:animated: v20@0:4@8i12c16
+- uiPlugin:ignoresKeyboardAvoidance: v16@0:4@8c12
+- viewDidAppear v8@0:4
+- viewDidDisappear v8@0:4
+- shouldShowLockStatusBarTime c8@0:4
+- init @8@0:4
+- dealloc v8@0:4
+--- CLASS methods: 7 ---
++ isAssistantVisible c8@0:4
++ _runActivateAssistantTest c8@0:4
++ isAssistantRunningHidden c8@0:4
++ shouldEnterAssistant c8@0:4
++ sharedInstanceIfExists @8@0:4
++ supportedAndEnabled c8@0:4
++ sharedInstance @8@0:4
+===== RUNTIME SCAN: 7563 classes, names containing Assistant/VoiceControl =====
+===== CLASS PFUbiquitySetupAssistant (PFUbiquitySetupAssistant) super=NSObject =====
+--- INSTANCE methods: 15 ---
+- migrationAssistant @8@0:4
+--- CLASS methods: 5 ---
+===== CLASS SBAssistantAwayBottomView (SBAssistantAwayBottomView) super=UIView =====
+--- INSTANCE methods: 5 ---
+--- CLASS methods: 0 ---
+===== CLASS SAUIAssistantUtteranceView (SAUIAssistantUtteranceView) super=SAAceView =====
+--- INSTANCE methods: 7 ---
+--- CLASS methods: 2 ---
++ assistantUtteranceView @8@0:4
++ assistantUtteranceViewWithDictionary:context: @16@0:4@8@12
+===== CLASS PFUbiquityMigrationAssistant (PFUbiquityMigrationAssistant) super=NSObject =====
+--- INSTANCE methods: 11 ---
+--- CLASS methods: 0 ---
+===== CLASS SASetAssistantData (SASetAssistantData) super=SABaseCommand =====
+--- INSTANCE methods: 40 ---
+--- CLASS methods: 2 ---
++ setAssistantData @8@0:4
++ setAssistantDataWithDictionary:context: @16@0:4@8@12
+===== CLASS SACreateAssistant (SACreateAssistant) super=SABaseCommand =====
+--- INSTANCE methods: 10 ---
+--- CLASS methods: 2 ---
++ createAssistant @8@0:4
++ createAssistantWithDictionary:context: @16@0:4@8@12
+===== CLASS SAAssistantNotFound (SAAssistantNotFound) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 2 ---
++ assistantNotFound @8@0:4
++ assistantNotFoundWithDictionary:context: @16@0:4@8@12
+===== CLASS SAAssistantLoaded (SAAssistantLoaded) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 11 ---
+--- CLASS methods: 2 ---
++ assistantLoaded @8@0:4
++ assistantLoadedWithDictionary:context: @16@0:4@8@12
+===== CLASS SAAssistantDestroyed (SAAssistantDestroyed) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 5 ---
+- assistantId @8@0:4
+- setAssistantId: v12@0:4@8
+--- CLASS methods: 2 ---
++ assistantDestroyed @8@0:4
++ assistantDestroyedWithDictionary:context: @16@0:4@8@12
+===== CLASS SALoadAssistant (SALoadAssistant) super=SABaseCommand =====
+--- INSTANCE methods: 14 ---
+- assistantId @8@0:4
+- setAssistantId: v12@0:4@8
+--- CLASS methods: 2 ---
++ loadAssistant @8@0:4
++ loadAssistantWithDictionary:context: @16@0:4@8@12
+===== CLASS SAGetAssistantData (SAGetAssistantData) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 2 ---
++ getAssistantData @8@0:4
++ getAssistantDataWithDictionary:context: @16@0:4@8@12
+===== CLASS UIWebSelectionAssistant (UIWebSelectionAssistant) super=NSObject =====
+--- INSTANCE methods: 26 ---
+--- CLASS methods: 0 ---
+===== CLASS SADestroyAssistant (SADestroyAssistant) super=SABaseCommand =====
+--- INSTANCE methods: 6 ---
+- assistantId @8@0:4
+- setAssistantId: v12@0:4@8
+--- CLASS methods: 2 ---
++ destroyAssistant @8@0:4
++ destroyAssistantWithDictionary:context: @16@0:4@8@12
+===== CLASS SAAssistantCreated (SAAssistantCreated) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 7 ---
+- assistantId @8@0:4
+- setAssistantId: v12@0:4@8
+--- CLASS methods: 2 ---
++ assistantCreated @8@0:4
++ assistantCreatedWithDictionary:context: @16@0:4@8@12
+===== CLASS ACAssistantBasicView (ACAssistantBasicView) super=UIView =====
+--- INSTANCE methods: 5 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantController (ACAssistantController) super=SBUIPluginController =====
+--- INSTANCE methods: 305 ---
+- deviceUnlockSucceeded v8@0:4
+- deviceUnlockFailed v8@0:4
+- assistantViewAnimatedIn: v12@0:4@8
+- assistantViewAnimatedOut: v12@0:4@8
+- snippetControllerIsDevicePasscodeLocked: c12@0:4@8
+- _assistantPreferenceDidChange: v12@0:4@8
+- _clearAssistantView v8@0:4
+- _endBTVoiceSession v8@0:4
+- _dismissAssistant v8@0:4
+- _beginListeningForAssistantActivationGesture v8@0:4
+- _stopListeningForAssistantActivationGesture v8@0:4
+- _micButtonHit: v12@0:4@8
+- _updateRoutePickerButton v8@0:4
+- _dismissAssistantAnimated: v12@0:4c8
+- assistantTableViewCellDidRemoveFromSuperview: v12@0:4@8
+- _handlePresentPasscodeUnlockCommand: v12@0:4@8
+- _handleCloseAssistantCommand: v12@0:4@8
+- _delayedDeactivateAssistant v8@0:4
+- assistantViewAffectsMagicPocket: c12@0:4i8
+- assistantViewWillScrollToPinnedSnippet:fromBelowMagicPocket: v16@0:4@8c12
+- assistantViewRoutePickerTapped: v12@0:4@8
+- assistantViewDeviceLockWillShow:deviceLock: v16@0:4@8@12
+- assistantViewDeviceLockDidHide:deviceLock: v16@0:4@8@12
+- assistantViewDisplayDebugWindow: v12@0:4@8
+- assistantViewAudioLevel: f12@0:4@8
+- assistantView:willDismissSirilandWithAnimationDuration: v20@0:4@8d12
+- assistantViewDidDismissSiriland: v12@0:4@8
+- assistantView:willPushSirilandSnippet:withAnimationDuration: v24@0:4@8@12d16
+- assistantView:willPopFromSirilandSnippet:toSnippet:withAnimationDuration: v28@0:4@8@12@16d20
+- assistantView @8@0:4
+- assistantConnectionRequestFinished: v12@0:4@8
+- assistantConnection:requestFailedWithError:requestClass: v20@0:4@8@12@16
+- assistantConnection:shouldSpeak: v16@0:4@8c12
+- assistantConnectionSpeechRecordingWillBegin: v12@0:4@8
+- assistantConnectionSpeechRecordingDidBegin: v12@0:4@8
+- assistantConnectionSpeechRecordingDidEnd: v12@0:4@8
+- assistantConnection:speechRecordingDidFail: v16@0:4@8@12
+- assistantConnection:didRecognizePhrases:correctionIdentifier: v20@0:4@8@12@16
+- assistantConnection:speechRecognitionDidFail: v16@0:4@8@12
+- assistantConnection:receivedCommand: v16@0:4@8@12
+- assistantConnection:openURL: c16@0:4@8@12
+- assistantConnectionDismissAssistant: v12@0:4@8
+- snippetController:pushSirilandSnippet: v16@0:4@8@12
+- deviceLockViewPasscodeEntered: v12@0:4@8
+- deviceLockViewCancelButtonPressed: v12@0:4@8
+- handledPasscodeUnlockWithCompletion: c12@0:4@?8
+- handledMenuButtonDownEvent c8@0:4
+- handledMenuButtonTap c8@0:4
+- handledWiredMicButtonTap c8@0:4
+--- CLASS methods: 3 ---
+===== CLASS SAUICloseAssistant (SAUICloseAssistant) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 2 ---
++ closeAssistant @8@0:4
++ closeAssistantWithDictionary:context: @16@0:4@8@12
+===== CLASS AXSBAssistantController_super (AXSBAssistantController_super) super=UIAccessibilitySafeCategory =====
+--- INSTANCE methods: 0 ---
+--- CLASS methods: 0 ---
+===== CLASS AXSBAssistantController (AXSBAssistantController) super=AXSBAssistantController_super =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 1 ---
+===== CLASS AASetupAssistantService (AASetupAssistantService) super=NSObject =====
+--- INSTANCE methods: 21 ---
+--- CLASS methods: 2 ---
+===== CLASS SAAssistantNotReady (SAAssistantNotReady) super=SABaseClientBoundCommand =====
+--- INSTANCE methods: 5 ---
+--- CLASS methods: 2 ---
++ assistantNotReady @8@0:4
++ assistantNotReadyWithDictionary:context: @16@0:4@8@12
+===== CLASS SBVoiceControlAlert (SBVoiceControlAlert) super=SBAlert =====
+--- INSTANCE methods: 23 ---
+- initFromMenuButton @8@0:4
+- initFromWiredHeadsetButton @8@0:4
+- handleHeadsetButtonUpFromActivation: v12@0:4c8
+- handleMenuButtonTap c8@0:4
+--- CLASS methods: 11 ---
++ shouldEnterVoiceControl c8@0:4
++ resetVoiceControlIfNecessary: c12@0:4c8
++ bluetoothDeviceRequestedVoiceControl: v12@0:4@8
++ bluetoothDeviceTerminatedVoiceControl: v12@0:4@8
+===== CLASS SBVoiceControlMenuedAlertDisplay (SBVoiceControlMenuedAlertDisplay) super=SBVoiceControlAlertDisplay =====
+--- INSTANCE methods: 1 ---
+- _wasTriggeredByMenu c8@0:4
+--- CLASS methods: 0 ---
+===== CLASS SBVoiceControlAlertDisplay (SBVoiceControlAlertDisplay) super=SBSlidingAlertDisplay =====
+--- INSTANCE methods: 60 ---
+- handleHeadsetButtonUpFromActivation: v12@0:4c8
+- handleButtonUpCancel v8@0:4
+- _wasTriggeredByMenu c8@0:4
+- _userEnteredTextForVoiceClip: v12@0:4@8
+- _exitVoiceTranscriptView v8@0:4
+- _promptUserForVoiceTranscription v8@0:4
+- lockBarUnlocked: v12@0:4@8
+--- CLASS methods: 2 ---
++ bottomLockBarForDisplay: @12@0:4@8
+===== CLASS ACAssistantSirilandView (ACAssistantSirilandView) super=UIView =====
+--- INSTANCE methods: 28 ---
+- assistantWillDismiss v8@0:4
+- backButtonWithTitle: @12@0:4@8
+- layoutBackButtonAndTitle v8@0:4
+- assistantWillActivate v8@0:4
+--- CLASS methods: 2 ---
+===== CLASS ACAssistantRoutePickerButton (ACAssistantRoutePickerButton) super=UIButton =====
+--- INSTANCE methods: 5 ---
+- _pressedImage @8@0:4
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantBBObserver (ACAssistantBBObserver) super=NSObject =====
+--- INSTANCE methods: 12 ---
+- deviceLockStateDidChange: v12@0:4@8
+--- CLASS methods: 0 ---
+===== CLASS SAReminderAssistantPayload (SAReminderAssistantPayload) super=AceObject =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 2 ---
++ assistantPayload @8@0:4
++ assistantPayloadWithDictionary:context: @16@0:4@8@12
+===== CLASS AASetupAssistantCreateRequest (AASetupAssistantCreateRequest) super=AARequest =====
+--- INSTANCE methods: 5 ---
+--- CLASS methods: 1 ---
+===== CLASS AASetupAssistantConfigRequest (AASetupAssistantConfigRequest) super=AAURLConfigurationRequest =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 1 ---
+===== CLASS AASetupAssistantAuthenticateRequest (AASetupAssistantAuthenticateRequest) super=AAAuthenticateRequest =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantDelegateTokenFetchRequest (AASetupAssistantDelegateTokenFetchRequest) super=AARequest =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 1 ---
+===== CLASS NSKVONotifying_ACAssistantController (NSKVONotifying_ACAssistantController) super=ACAssistantController =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantTermsFetchRequest (AASetupAssistantTermsFetchRequest) super=AARequest =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 1 ---
+===== CLASS AASetupAssistantUpdateRequest (AASetupAssistantUpdateRequest) super=AASetupAssistantCreateRequest =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantSetupDelegatesRequest (AASetupAssistantSetupDelegatesRequest) super=AARequest =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 1 ---
+===== CLASS AASetupAssistantConfigResponse (AASetupAssistantConfigResponse) super=AAResponse =====
+--- INSTANCE methods: 18 ---
+- setupAssistantServerEnabled c8@0:4
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantCreateResponse (AASetupAssistantCreateResponse) super=AAResponse =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantUpgradeStatusRequest (AASetupAssistantUpgradeStatusRequest) super=AARequest =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 1 ---
+===== CLASS AVVoiceController (AVVoiceController) super=NSObject =====
+--- INSTANCE methods: 70 ---
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantUpgradeStatusResponse (AASetupAssistantUpgradeStatusResponse) super=AAResponse =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 0 ---
+===== CLASS AASetupAssistantSetupDelegatesResponse (AASetupAssistantSetupDelegatesResponse) super=AAResponse =====
+--- INSTANCE methods: 5 ---
+--- CLASS methods: 0 ---
+===== CLASS SBVoiceControlController (SBVoiceControlController) super=NSObject =====
+--- INSTANCE methods: 17 ---
+- configureVoiceControl v8@0:4
+- preheatForMenuButtonWithFireDate: v12@0:4@8
+- handleHomeButtonHeld c8@0:4
+- handleHeadsetButtonDownWithClickCount: v12@0:4I8
+- handleHeadsetButtonUp c8@0:4
+- handleHeadsetButtonUpNotInCall c8@0:4
+- bluetoothDeviceInitiatedVoiceControl: v12@0:4@8
+- bluetoothDeviceEndedVoiceControl: v12@0:4@8
+- _assistantActivationSettingsDidChange: v12@0:4@8
+- _performDelayedHeadsetActionForAssistant v8@0:4
+- _performDelayedHeadsetActionForVoiceControl v8@0:4
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantGuideDomainModel (ACAssistantGuideDomainModel) super=NSObject =====
+--- INSTANCE methods: 21 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantGuideModel (ACAssistantGuideModel) super=NSObject =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantGuideSectionModel (ACAssistantGuideSectionModel) super=NSObject =====
+--- INSTANCE methods: 6 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantGuideSectionListCell (ACAssistantGuideSectionListCell) super=UITableViewCell =====
+--- INSTANCE methods: 7 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantGuideSectionHeaderCell (ACAssistantGuideSectionHeaderCell) super=UITableViewCell =====
+--- INSTANCE methods: 6 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantGuideSectionListController (ACAssistantGuideSectionListController) super=NSObject =====
+--- INSTANCE methods: 9 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantBasicViewController (ACAssistantBasicViewController) super=AFUISystemSnippetController =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantEducationAlertManager (ACAssistantEducationAlertManager) super=NSObject =====
+--- INSTANCE methods: 19 ---
+- _assistantDidActivate: v12@0:4@8
+- currentAssistantLanguage @8@0:4
+- _waitForUnlockToDisplayAlert v8@0:4
+- _clearUnlockTimer v8@0:4
+- _unlockTimerFired: v12@0:4@8
+- _startUnlockTimer v8@0:4
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantEducationAlertItem (ACAssistantEducationAlertItem) super=SBAlertItem =====
+--- INSTANCE methods: 11 ---
+- _assistantDidActivate: v12@0:4@8
+- performUnlockAction v8@0:4
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantGuideDomainListCell (ACAssistantGuideDomainListCell) super=UITableViewCell =====
+--- INSTANCE methods: 11 ---
+--- CLASS methods: 5 ---
+===== CLASS ACAssistantGuideDomainListController (ACAssistantGuideDomainListController) super=NSObject =====
+--- INSTANCE methods: 10 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantTableViewCell (ACAssistantTableViewCell) super=UITableViewCell =====
+--- INSTANCE methods: 16 ---
+- _assistantView @8@0:4
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantSpaceView (ACAssistantSpaceView) super=UIView =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantSpaceController (ACAssistantSpaceController) super=AFUISystemSnippetController =====
+--- INSTANCE methods: 8 ---
+- assistantSpaceViewIdealHeight: f12@0:4@8
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantTourGuideController (ACAssistantTourGuideController) super=AFUISystemSnippetController =====
+--- INSTANCE methods: 18 ---
+- assistantGuide:isAppInstalled: c16@0:4@8@12
+- assistantGuide:showSectionsForDomainAtIndex: v16@0:4@8I12
+- assistantGuide:appIconForDisplayIdentifier: @16@0:4@8@12
+- _backButtonHit: v12@0:4@8
+- utteranceViewInfoButtonHit: v12@0:4@8
+--- CLASS methods: 2 ---
+===== CLASS ACAssistantUIPluginManager (ACAssistantUIPluginManager) super=NSObject =====
+--- INSTANCE methods: 14 ---
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantTourGuideView (ACAssistantTourGuideView) super=UIView =====
+--- INSTANCE methods: 18 ---
+- backButton @8@0:4
+--- CLASS methods: 3 ---
++ backButtonTitleInsets {UIEdgeInsets=ffff}8@0:4
+===== CLASS ACAssistantInitialQueryInstructionsController (ACAssistantInitialQueryInstructionsController) super=UIViewController =====
+--- INSTANCE methods: 5 ---
+- _doneButtonHit: v12@0:4@8
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantInitialQueryController (ACAssistantInitialQueryController) super=AFUISystemSnippetController =====
+--- INSTANCE methods: 4 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantMicImages (ACAssistantMicImages) super=NSObject =====
+--- INSTANCE methods: 0 ---
+--- CLASS methods: 8 ---
+===== CLASS ACAssistantMicButtonView (ACAssistantMicButtonView) super=UIControl =====
+--- INSTANCE methods: 45 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantPendingAddView (ACAssistantPendingAddView) super=NSObject =====
+--- INSTANCE methods: 6 ---
+- enumerateSnippetControllersAndViewsUsingBlock: v12@0:4@?8
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantShowMessageController (ACAssistantShowMessageController) super=AFUISystemSnippetController =====
+--- INSTANCE methods: 6 ---
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantSpeechElement (ACAssistantSpeechElement) super=NSObject =====
+--- INSTANCE methods: 8 ---
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantNavigationController (ACAssistantNavigationController) super=UINavigationController =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 0 ---
+===== CLASS ACPhoneAssistantView (ACPhoneAssistantView) super=ACAssistantView =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 5 ---
+===== CLASS ACAssistantView (ACAssistantView) super=UIView =====
+--- INSTANCE methods: 93 ---
+- deviceLockView @8@0:4
+- micButton @8@0:4
+- notifySirilandOfPendingDismissal v8@0:4
+- assistantState i8@0:4
+- setShowRoutePickerButton: v12@0:4c8
+- makeDeviceLockFrontMostIfNecessary v8@0:4
+- isDeviceLockKeypadShowing c8@0:4
+- sirilandSnippetControllers @8@0:4
+- setAssistantState: v12@0:4i8
+- setShowDeviceLockKeypad:animated: v16@0:4c8c12
+- cancelSirilandWithCompletion: v12@0:4@?8
+- debugButton @8@0:4
+- pushSirilandSnippetController:withSourceController: v16@0:4@8@12
+- assistantMicButtonGimmeAudioLevel: f12@0:4@8
+- configureAssistantViewWithFrame: v24@0:4{CGRect={CGPoint=ff}{CGSize=ff}}8
+- _debugSiriButtonTapped: v12@0:4@8
+- _showsDebugButton c8@0:4
+- _pickerButtonFrame {CGRect={CGPoint=ff}{CGSize=ff}}8@0:4
+- _debugButtonFrame {CGRect={CGPoint=ff}{CGSize=ff}}8@0:4
+- assistantSirilandView:didScrollWithBottomSnippetOffset: v16@0:4@8f12
+- assistantSirilandView:willPushSnippet:offset:animationDuration: v28@0:4@8@12f16d20
+- assistantSirilandView:willPopFromSnippet:withOffset:toSnippet:animationDuration: v32@0:4@8@12f16@20d24
+- dismissAssistantSirilandView:withAnimationCurve:animationDuration:completion: v28@0:4@8i12d16@?24
+- cancelSiriland v8@0:4
+- assistantWillActivate v8@0:4
+--- CLASS methods: 12 ---
+===== CLASS ACPadAssistantView (ACPadAssistantView) super=ACAssistantView =====
+--- INSTANCE methods: 9 ---
+--- CLASS methods: 6 ---
+===== CLASS ACAssistantUserUtterance (ACAssistantUserUtterance) super=NSObject =====
+--- INSTANCE methods: 11 ---
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantUnavailableView (ACAssistantUnavailableView) super=UIView =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantUserUtteranceController (ACAssistantUserUtteranceController) super=AFUISystemSnippetController =====
+--- INSTANCE methods: 22 ---
+--- CLASS methods: 1 ---
+===== CLASS ACAssistantPopoverArrowLeftBackgroundView (ACAssistantPopoverArrowLeftBackgroundView) super=ACAssistantPopoverLandscapeBackgroundView =====
+--- INSTANCE methods: 2 ---
+--- CLASS methods: 6 ---
+===== CLASS ACAssistantPopoverArrowRightBackgroundView (ACAssistantPopoverArrowRightBackgroundView) super=ACAssistantPopoverLandscapeBackgroundView =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 4 ---
+===== CLASS ACAssistantPopoverController (ACAssistantPopoverController) super=UIPopoverController =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantRoutePickerController (ACAssistantRoutePickerController) super=NSObject =====
+--- INSTANCE methods: 24 ---
+- actionSheet:clickedButtonAtIndex: v16@0:4@8i12
+- actionSheet:willDismissWithButtonIndex: v16@0:4@8i12
+- actionSheet:didDismissWithButtonIndex: v16@0:4@8i12
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantPopoverShadowView (ACAssistantPopoverShadowView) super=UIView =====
+--- INSTANCE methods: 5 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantConfirmController (ACAssistantConfirmController) super=AFUISnippetController =====
+--- INSTANCE methods: 12 ---
+- _cancelButtonHit: v12@0:4@8
+- _confirmButtonHit: v12@0:4@8
+--- CLASS methods: 0 ---
+===== CLASS UITextInteractionAssistant (UITextInteractionAssistant) super=NSObject =====
+--- INSTANCE methods: 110 ---
+- addTapAndHoldOnLinkRecognizer @8@0:4
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantPopoverBackgroundView (ACAssistantPopoverBackgroundView) super=UIPopoverBackgroundView =====
+--- INSTANCE methods: 14 ---
+--- CLASS methods: 6 ---
+===== CLASS ACAssistantPopoverArrowDownBackgroundView (ACAssistantPopoverArrowDownBackgroundView) super=ACAssistantPopoverPortraitBackgroundView =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 5 ---
+===== CLASS ACAssistantPopoverPortraitBackgroundView (ACAssistantPopoverPortraitBackgroundView) super=ACAssistantPopoverBackgroundView =====
+--- INSTANCE methods: 1 ---
+--- CLASS methods: 0 ---
+===== CLASS ACAssistantPopoverLandscapeBackgroundView (ACAssistantPopoverLandscapeBackgroundView) super=ACAssistantPopoverBackgroundView =====
+--- INSTANCE methods: 3 ---
+--- CLASS methods: 2 ---
+===== CLASS ACAssistantPopoverArrowUpBackgroundView (ACAssistantPopoverArrowUpBackgroundView) super=ACAssistantPopoverPortraitBackgroundView =====
+--- INSTANCE methods: 2 ---
+--- CLASS methods: 3 ---
+===== CLASS SBAssistantController (SBAssistantController) super=SBUIPluginHost =====
+--- INSTANCE methods: 47 ---
+- dismissAssistantForAlertActivation: v12@0:4@8
+- pluginSuppressesNotifications c8@0:4
+- setUnlockedDevice: v12@0:4c8
+- dismissAssistantWithFadeOfDuration: v16@0:4d8
+- unlockedDevice c8@0:4
+- uiPluginAttemptDeviceUnlock:withPassword:lockViewOwner: c20@0:4@8@12@16
+- homeCentricPopoverWillPresentView:animated: v16@0:4@8c12
+- homeCentricPopoverDidPresentView: v12@0:4@8
+- homeCentricPopoverWillDismissView:animated: v16@0:4@8c12
+- homeCentricPopoverDidDismissView: v12@0:4@8
+- dismissAssistant v8@0:4
+- dismissAssistantWithFade v8@0:4
+- uiPluginWantsSizeUpdate:revealMode:withBlock: v20@0:4@8i12@?16
+- shouldShowLockStatusBarTime c8@0:4
+--- CLASS methods: 7 ---
++ isAssistantVisible c8@0:4
++ _runActivateAssistantTest c8@0:4
++ isAssistantRunningHidden c8@0:4
++ shouldEnterAssistant c8@0:4
+=== dump end ===
