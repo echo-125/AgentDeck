@@ -1,0 +1,25 @@
+Incident notes during Step-1 deployment (for the hand-off report)
+=================================================================
+1) Two WDT (watchdog) kernel panics occurred during early iteration, at
+   2026-12-21 01:01:35 and 01:25:12 (see .evidence/step1/panic-012512.plist).
+   Both happened while iterating on an earlier tweak build that hooked
+   quitTopApplication: and/or ran a diagnostic block. The final build removes
+   the quitTopApplication: hook entirely; since the final deploy at 01:35 the
+   kernel boot time has remained 01:24:49 with no new panic file.
+
+2) iPhone 4s iOS 6 sshd is lazy and drops when the screen sleeps; several
+   "No route to host" windows occurred. All final checks were re-run after
+   reconnect and are captured in this folder.
+
+3) CrashReporter paths on this firmware:
+   - App crashes: /var/mobile/Library/Logs/CrashReporter
+   - Kernel panics / ResetCounter: /var/logs/CrashReporter
+   The deploy script checks the first path; kernel panic checks are documented
+   here because iOS 6 keeps them separately.
+
+4) The final tweak is intentionally conservative:
+   - no hook on quitTopApplication: (return-to-home action)
+   - only menuButtonDown:/Up: and two Siri/VoiceControl predicates
+   - all hooks check /var/mobile/agentdeck_tweak.off first
+   - down/up are always passed to the original first
+   - PTT state has a 15 s watchdog
