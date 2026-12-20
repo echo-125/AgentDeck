@@ -10,6 +10,9 @@
            duration:(NSTimeInterval)duration
            peakLevel:(float)peak;
 - (void)recorderDidUpdateLevel:(float)level elapsed:(NSTimeInterval)elapsed;
+// Called on the main thread with exactly the PCM that was just captured, so the
+// app can forward ~50 ms slices to the PC without touching the recorder buffer.
+- (void)recorderDidStreamPCM:(NSData *)pcm;
 - (void)recorderDidFail:(ADRecorder *)recorder message:(NSString *)message;
 @end
 

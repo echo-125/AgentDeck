@@ -128,6 +128,13 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     if (localPeak > _peak) _peak = localPeak;
     [self.delegate recorderDidUpdateLevel:localPeak elapsed:self.duration];
 
+    // Forward the captured slice for network streaming. The delegate copies it
+    // into the socket queue, so we stay off the audio thread.
+    if (n > 0) {
+        NSData *slice = [NSData dataWithBytes:buffer->mAudioData length:n];
+        [self.delegate recorderDidStreamPCM:slice];
+    }
+
     if (_recording && [_pcm length] < AD_MAX_BYTES) {
         AudioQueueEnqueueBuffer(_queue, buffer, 0, NULL);
     } else if ([_pcm length] >= AD_MAX_BYTES) {

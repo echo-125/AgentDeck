@@ -13,7 +13,7 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = VoiceMicPoC
 VoiceMicPoC_INSTALL_PATH = /var/mobile/LegacyApps
-VoiceMicPoC_FILES = src/main.m src/ADAppDelegate.m src/ADRootViewController.m src/ADRecorder.m
+VoiceMicPoC_FILES = src/main.m src/ADAppDelegate.m src/ADRootViewController.m src/ADRecorder.m src/ADNetClient.m
 VoiceMicPoC_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore AudioToolbox AVFoundation
 VoiceMicPoC_CFLAGS = -fobjc-arc -I$(CURDIR)/src
 

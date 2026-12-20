@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoiceMic · Desktop ASR</title>
+<style>
+  :root{
+    --bg:#0f141b; --panel:#171f2a; --panel2:#1e2835; --line:#2a3746;
+    --txt:#e8eef7; --muted:#8b9aad; --accent:#3f8dff; --ok:#2fa84f; --bad:#d93a3a; --warn:#e0a32e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{padding:16px 22px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  h1{font-size:17px;margin:0;font-weight:700;letter-spacing:.2px}
+  .pill{font-size:12px;padding:3px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
+  .dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--bad)}
+  .dot.on{background:var(--ok)}
+  main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px 22px 40px;align-items:start}
+  @media(max-width:900px){main{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h2{font-size:13px;margin:0 0 12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600}
+  select,textarea,input[type=text]{width:100%;background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:8px 10px;font:inherit}
+  textarea{resize:vertical;min-height:70px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  button{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 12px;font:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  button.danger{background:#3a1c1f;border-color:#6a2a30;color:#ffb4b4}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .kv{display:flex;justify-content:space-between;gap:10px;padding:5px 0;font-size:12.5px;border-bottom:1px dashed #22303f}
+  .kv:last-child{border:0}
+  .kv span:first-child{color:var(--muted)}
+  .rec{border:1px solid var(--line);border-radius:9px;padding:12px;margin-bottom:10px;background:var(--panel2)}
+  .rec-head{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+  .rec-text{margin:9px 0;font-size:15px;white-space:pre-wrap;word-break:break-word}
+  .rec-raw{margin:0 0 8px;font-size:12px;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+  audio{width:100%;height:34px;margin:4px 0 8px}
+  .badge{font-size:11px;padding:1px 7px;border-radius:5px;background:#243244;color:#a9c0dc}
+  .badge.ok{background:#16351f;color:#7ee29a}
+  .badge.bad{background:#3a1c1f;color:#ffb4b4}
+  .muted{color:var(--muted)}
+  .toast{position:fixed;right:18px;bottom:18px;background:#1d2b3a;border:1px solid var(--line);padding:10px 14px;border-radius:8px;opacity:0;transition:.25s;pointer-events:none}
+  .toast.show{opacity:1}
+  .empty{color:var(--muted);text-align:center;padding:30px 0;font-size:13px}
+</style>
+</head>
+<body>
+<header>
+  <h1>VoiceMic · Desktop ASR</h1>
+  <span class="pill" id="phonePill"><span class="dot" id="phoneDot"></span><span id="phoneText">手机离线</span></span>
+  <span class="pill"><span class="dot" id="engDot"></span><span id="engText">ASR 已停止</span></span>
+  <span class="pill" id="portPill">TCP :7801</span>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <h2>ASR 引擎</h2>
+      <label class="muted" style="font-size:12px">模型</label>
+      <select id="modelSelect"></select>
+      <div class="row">
+        <button class="primary" id="btnStart">启动</button>
+        <button id="btnRestart">重启</button>
+        <button class="danger" id="btnStop">停止</button>
+      </div>
+      <div style="margin-top:12px">
+        <div class="kv"><span>状态</span><span id="engState">已停止</span></div>
+        <div class="kv"><span>端口</span><span id="engPort">-</span></div>
+        <div class="kv"><span>启动于</span><span id="engStarted">-</span></div>
+        <div class="kv"><span>显存</span><span id="gpuText">点击刷新</span></div>
+      </div>
+      <div class="row"><button id="btnGpu">刷新显存</button></div>
+      <pre id="engLog" class="muted" style="max-height:150px;overflow:auto;font-size:11px;margin:10px 0 0"></pre>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>转写选项</h2>
+      <label class="muted" style="font-size:12px">initial_prompt / 热词表</label>
+      <textarea id="promptBox" placeholder="Claude Code, DSH, cargo build, iPhone 4s"></textarea>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px">
+        <input type="checkbox" id="correctBox"> 开启确定性术语修正
+      </label>
+      <div class="row"><button class="primary" id="btnSaveOpts">保存选项</button></div>
+      <p class="muted" style="font-size:11.5px;margin:10px 0 0">术语修正为纯本地规则（Cloud Code → Claude Code、cargo build 小写等），可随时开关对比。</p>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>上传 / 重测</h2>
+      <input type="file" id="wavFile" accept=".wav,audio/wav" style="font-size:12px">
+      <div class="row"><button class="primary" id="btnUpload">上传 WAV 并转写</button></div>
+      <p class="muted" style="font-size:11.5px;margin:10px 0 0">历史记录里每条都有「重跑」，换模型或改热词后可直接对比同一段真机录音。</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>语音记录 <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">最近 20 条</span></h2>
+      <div id="records"><div class="empty">还没有录音。对着手机按住说话即可。</div></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null;
+
+function toast(msg){
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove('show'), 1800);
+}
+function esc(s){ return (s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtDur(ms){ return (ms/1000).toFixed(1) + 's'; }
+function fmtSize(n){ return (n/1048576).toFixed(0) + ' MB'; }
+
+function renderRecords(list){
+  const box = $('records');
+  if(!list.length){ box.innerHTML = '<div class="empty">还没有录音。对着手机按住说话即可。</div>'; return; }
+  box.innerHTML = list.map(r=>{
+    const okBadge = r.err ? '<span class="badge bad">失败</span>' : '<span class="badge ok">'+r.ms+' ms</span>';
+    const corr = r.corrected ? '<span class="badge">已修正</span>' : '<span class="badge">原始</span>';
+    const raw = (r.corrected && r.raw && r.raw !== r.text) ? '<div class="rec-raw">原始：'+esc(r.raw)+'</div>' : '';
+    return '<div class="rec" data-id="'+r.id+'">'
+      + '<div class="rec-head"><span>'+esc(new Date(r.at).toLocaleTimeString())+' · '+esc(r.source)+' · '+esc(r.clientIP||'-')+'</span>'
+      + '<span>'+esc(r.model)+'</span></div>'
+      + '<div class="rec-head" style="margin-top:4px"><span>时长 '+fmtDur(r.durationMS)+'</span><span>'+okBadge+' '+corr+'</span></div>'
+      + '<audio controls preload="none" src="/api/audio/'+r.id+'"></audio>'
+      + '<div class="rec-text">'+esc(r.text || (r.err?('错误：'+r.err):'(空)'))+'</div>'
+      + raw
+      + '<div class="row" style="margin-top:0">'
+      + '<button data-copy="'+r.id+'">复制</button>'
+      + '<button data-rerun="'+r.id+'">重跑</button>'
+      + '</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>{
+    const r = state.records.find(x=>String(x.id)===b.dataset.copy);
+    navigator.clipboard.writeText(r ? r.text : '').then(()=>toast('已复制'),()=>toast('复制失败'));
+  });
+  box.querySelectorAll('[data-rerun]').forEach(b=>b.onclick=async()=>{
+    b.disabled = true; b.textContent='重跑中…';
+    try{
+      const res = await fetch('/api/rerun/'+b.dataset.rerun,{method:'POST'});
+      if(!res.ok) toast('重跑失败：'+await res.text());
+    }catch(e){ toast('重跑失败'); }
+    b.disabled=false; b.textContent='重跑';
+  });
+}
+
+function renderState(s){
+  state = s;
+  const models = $('modelSelect');
+  if(models.dataset.sig !== s.models.map(m=>m.name).join(',')){
+    models.dataset.sig = s.models.map(m=>m.name).join(',');
+    models.innerHTML = s.models.map(m=>'<option value="'+esc(m.name)+'">'+esc(m.name)+' · '+fmtSize(m.size)+'</option>').join('') || '<option>未找到模型</option>';
+  }
+  models.value = s.selected;
+
+  $('engDot').className = 'dot' + (s.engine.running ? ' on' : '');
+  $('engText').textContent = s.engine.running ? 'ASR 运行中' : 'ASR 已停止';
+  $('engState').textContent = s.engine.running ? '运行中' : '已停止';
+  $('engPort').textContent = s.engine.port;
+  $('engStarted').textContent = s.engine.started || '-';
+  $('engLog').textContent = (s.engineLog||[]).slice(-8).join('\n');
+
+  $('phoneDot').className = 'dot' + (s.phone.connected ? ' on' : '');
+  $('phoneText').textContent = s.phone.connected
+    ? ('手机在线 ' + s.phone.ip)
+    : '手机离线';
+
+  if(document.activeElement !== $('promptBox')) $('promptBox').value = s.prompt || '';
+  $('correctBox').checked = !!s.correct;
+
+  renderRecords(s.records);
+}
+
+async function refresh(){
+  try{
+    const r = await fetch('/api/state');
+    renderState(await r.json());
+  }catch(e){ /* transient */ }
+}
+
+$('btnStart').onclick = async ()=>{ await fetch('/api/engine/start',{method:'POST'}); toast('启动中…'); refresh(); };
+$('btnStop').onclick = async ()=>{ await fetch('/api/engine/stop',{method:'POST'}); toast('已停止'); refresh(); };
+$('btnRestart').onclick = async ()=>{ await fetch('/api/engine/restart',{method:'POST'}); toast('重启中…'); refresh(); };
+$('modelSelect').onchange = async ()=>{
+  await fetch('/api/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:$('modelSelect').value})});
+  toast('模型已切换，重启引擎后生效'); refresh();
+};
+$('btnSaveOpts').onclick = async ()=>{
+  await fetch('/api/options',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({correct:$('correctBox').checked, prompt:$('promptBox').value})});
+  toast('选项已保存'); refresh();
+};
+$('btnGpu').onclick = async ()=>{
+  $('gpuText').textContent = '读取中…';
+  try{
+    const r = await fetch('/api/gpu'); $('gpuText').textContent = (await r.text()).trim() || '无数据';
+  }catch(e){ $('gpuText').textContent = '读取失败'; }
+};
+$('btnUpload').onclick = async ()=>{
+  const f = $('wavFile').files[0];
+  if(!f){ toast('先选一个 WAV'); return; }
+  const fd = new FormData(); fd.append('file', f);
+  $('btnUpload').disabled = true; toast('转写中…');
+  try{
+    const r = await fetch('/api/upload',{method:'POST',body:fd});
+    if(!r.ok) toast('失败：'+await r.text()); else toast('完成');
+  }catch(e){ toast('上传失败'); }
+  $('btnUpload').disabled = false; refresh();
+};
+
+// SSE keeps the panel live without polling; fall back to a slow poll if it drops.
+function connectSSE(){
+  const es = new EventSource('/api/events');
+  es.onmessage = ()=>refresh();
+  es.onerror = ()=>{ es.close(); setTimeout(connectSSE, 4000); };
+}
+refresh();
+connectSSE();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

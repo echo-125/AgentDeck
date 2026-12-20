@@ -1,4 +1,5 @@
 #import "ADRootViewController.h"
+#import "ADNetClient.h"
 #import <AVFoundation/AVFoundation.h>
 #import <notify.h>
 #import <unistd.h>
@@ -38,7 +39,7 @@ static void ADOnPTTStop(CFNotificationCenterRef center, void *observer, CFString
 static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStringRef name,
                          const void *object, CFDictionaryRef info);
 
-@interface ADRootViewController ()
+@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UIView *meterFill;
@@ -63,6 +64,10 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
 @property (nonatomic, assign) NSTimeInterval lastDuration;
 @property (nonatomic, assign) NSUInteger lastBytes;
 @property (nonatomic, assign) CGFloat contentTop;
+@property (nonatomic, strong) ADNetClient *net;
+@property (nonatomic, strong) UILabel *pcLabel;
+@property (nonatomic, assign) ADNetState netState;
+@property (nonatomic, assign) BOOL audioSessionOpen;
 @end
 
 @implementation ADRootViewController
@@ -87,6 +92,7 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
     [self buildActionRow];
     [self buildPTTButton];
     [self registerNotifications];
+    [self startNetwork];
     [self refreshTweakButton];
     [self appendLog:@"[App] VoiceMic PoC 就绪"];
     [self appendLog:@"[App] 等待 Home 键或触屏"];
@@ -108,6 +114,7 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
 - (void)dealloc {
     [self.uiTimer invalidate];
     [self unregisterNotifications];
+    [self.net stop];
 }
 
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)o {
@@ -142,6 +149,18 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
     sub.textColor = [UIColor colorWithRed:0.55 green:0.62 blue:0.71 alpha:1.0];
     sub.font = [UIFont systemFontOfSize:10];
     [self.view addSubview:sub];
+
+    // PC link status: tap to edit IP:Port. Kept out of the 退出 button's area.
+    self.pcLabel = [[UILabel alloc] initWithFrame:CGRectMake(150, _contentTop + 27, 92, 14)];
+    self.pcLabel.backgroundColor = [UIColor clearColor];
+    self.pcLabel.text = @"PC: 离线";
+    self.pcLabel.textAlignment = NSTextAlignmentRight;
+    self.pcLabel.textColor = [UIColor colorWithRed:0.85 green:0.42 blue:0.38 alpha:1.0];
+    self.pcLabel.font = [UIFont boldSystemFontOfSize:10];
+    self.pcLabel.userInteractionEnabled = YES;
+    [self.pcLabel addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onEditEndpoint:)]];
+    [self.view addSubview:self.pcLabel];
 
     UIButton *exit = [UIButton buttonWithType:UIButtonTypeCustom];
     exit.frame = CGRectMake(248, _contentTop + 7, 60, 30);
@@ -316,6 +335,96 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
     [self stopRecordingFrom:@"Home"];
 }
 
+#pragma mark - 网络（desktop-asr）
+
+- (void)startNetwork {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    id savedHost = [d objectForKey:@"ad_pc_host"];
+    id savedPort = [d objectForKey:@"ad_pc_port"];
+    NSString *host = [savedHost isKindOfClass:[NSString class]] ? savedHost : nil;
+    NSInteger port = [savedPort isKindOfClass:[NSNumber class]] ? [savedPort integerValue] : 0;
+    // Sanity-check whatever came out of preferences: a corrupt plist must never
+    // be able to point the socket at garbage.
+    if (host.length < 7 || [host rangeOfString:@"."].location == NSNotFound) host = @"192.168.1.100";
+    if (port < 1 || port > 65535) port = 7801;
+
+    self.net = [[ADNetClient alloc] init];
+    self.net.delegate = self;
+    self.net.host = host;
+    self.net.port = port;
+    [self.net start];
+    ADTrace("net start host=%s port=%ld", [host UTF8String] ?: "(nil)", (long)port);
+}
+
+- (void)netClient:(ADNetClient *)client didChangeState:(ADNetState)state detail:(NSString *)detail {
+    self.netState = state;
+    if (state == ADNetStateConnected) {
+        self.pcLabel.text = @"PC: 已连";
+        self.pcLabel.textColor = [UIColor colorWithRed:0.36 green:0.85 blue:0.51 alpha:1.0];
+        [self appendLog:@"[Net] 已连接 PC"];
+    } else {
+        self.pcLabel.text = @"PC: 离线";
+        self.pcLabel.textColor = [UIColor colorWithRed:0.85 green:0.42 blue:0.38 alpha:1.0];
+        if (state == ADNetStateOffline) {
+            [self appendLog:@"[Net] 离线，2s 后重连"];
+        }
+    }
+}
+
+- (void)netClient:(ADNetClient *)client didReceiveResult:(NSDictionary *)result {
+    BOOL ok = [[result objectForKey:@"ok"] boolValue];
+    NSString *text = [result objectForKey:@"text"];
+    NSString *err = [result objectForKey:@"err"];
+    NSNumber *ms = [result objectForKey:@"ms"];
+    if (ok && text.length > 0) {
+        [self appendLog:[NSString stringWithFormat:@"[ASR] %@ (%@ ms)", text, ms ?: @0]];
+    } else {
+        [self appendLog:[NSString stringWithFormat:@"[ASR] 失败 %@", err.length ? err : @"unknown"]];
+    }
+}
+
+- (void)onEditEndpoint:(id)sender {
+    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"PC 地址"
+                                                    message:@"格式 IP:Port"
+                                                   delegate:self
+                                          cancelButtonTitle:@"取消"
+                                          otherButtonTitles:@"保存", nil];
+    alert.alertViewStyle = UIAlertViewStylePlainTextInput;
+    UITextField *field = [alert textFieldAtIndex:0];
+    field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    field.text = [NSString stringWithFormat:@"%@:%ld", self.net.host, (long)self.net.port];
+    [alert show];
+}
+
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (buttonIndex != alertView.firstOtherButtonIndex) return;
+    NSString *raw = [[alertView textFieldAtIndex:0].text stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange colon = [raw rangeOfString:@":" options:NSBackwardsSearch];
+    if (colon.location == NSNotFound) {
+        [self appendLog:@"[Net] 地址格式错误"];
+        return;
+    }
+    NSString *host = [raw substringToIndex:colon.location];
+    NSInteger port = [[raw substringFromIndex:colon.location + 1] integerValue];
+    if (host.length == 0 || port <= 0 || port > 65535) {
+        [self appendLog:@"[Net] 地址格式错误"];
+        return;
+    }
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:host forKey:@"ad_pc_host"];
+    [d setInteger:port forKey:@"ad_pc_port"];
+    [d synchronize];
+
+    [self.net stop];
+    self.net = [[ADNetClient alloc] init];
+    self.net.delegate = self;
+    self.net.host = host;
+    self.net.port = port;
+    [self.net start];
+    [self appendLog:[NSString stringWithFormat:@"[Net] 切换到 %@:%ld", host, (long)port]];
+}
+
 #pragma mark - 录音
 
 - (void)startRecordingFrom:(NSString *)source {
@@ -326,6 +435,10 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
         self.recording = YES;
         [self setPTTActive:YES];
         [self appendLog:[NSString stringWithFormat:@"[Audio] 开始 (%@)", source]];
+        if (self.netState == ADNetStateConnected) {
+            [self.net sendAudioStart];
+            self.audioSessionOpen = YES;
+        }
         [self updateStatus];
     }
 }
@@ -335,6 +448,10 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
     [self.recorder stop];
     self.recording = NO;
     [self setPTTActive:NO];
+    if (self.audioSessionOpen) {
+        [self.net sendAudioStop];
+        self.audioSessionOpen = NO;
+    }
 }
 
 - (void)setPTTActive:(BOOL)active {
@@ -358,6 +475,12 @@ static void ADOnSnapshot(CFNotificationCenterRef center, void *observer, CFStrin
     [self setPTTActive:NO];
     [self appendLog:[NSString stringWithFormat:@"[Audio] 录制 %.1f KB / %.1f s", bytes / 1024.0, duration]];
     [self updateStatus];
+}
+
+- (void)recorderDidStreamPCM:(NSData *)pcm {
+    if (self.netState == ADNetStateConnected) {
+        [self.net sendPCM:pcm];
+    }
 }
 
 - (void)recorderDidUpdateLevel:(float)level elapsed:(NSTimeInterval)elapsed {
