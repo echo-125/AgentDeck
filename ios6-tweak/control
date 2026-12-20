@@ -1,0 +1,9 @@
+Package: com.he2000.agentdeck.tweak
+Name: AgentDeck HomeKey Tweak
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: AgentDeck 的 SpringBoard Home 键桥接（长按 / 短按开关 / 仅触屏）
+Maintainer: he2000
+Author: he2000
+Section: Tweaks
+Depends: firmware (>= 6.0), mobilesubstrate, com.he2000.agentdeck

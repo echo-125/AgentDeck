@@ -1,0 +1,36 @@
+#!/bin/sh
+# AgentDeck app postinst.
+#
+# iOS 6 icon rules, learned the hard way:
+#   * the real bundle lives in /var/mobile/LegacyApps (writable, mobile-owned)
+#   * /Applications/<name>.app is a SYMLINK to it
+#   * Info.plist must NOT contain UIPrerenderedIcon or CFBundleIcons, or SpringBoard
+#     draws the icon with the wrong corner radius
+set -e
+
+LEGACY=/var/mobile/LegacyApps/AgentDeck.app
+LINK=/Applications/AgentDeck.app
+
+mkdir -p /var/mobile/LegacyApps
+chmod 0755 /var/mobile/LegacyApps
+
+if [ -d "$LEGACY" ]; then
+    find "$LEGACY" -type d -exec /bin/chmod 0755 {} + >/dev/null 2>&1 || true
+    find "$LEGACY" -type f -exec /bin/chmod 0644 {} + >/dev/null 2>&1 || true
+    /bin/chmod 0755 "$LEGACY/AgentDeck" >/dev/null 2>&1 || true
+    /bin/chown -R mobile:mobile "$LEGACY" >/dev/null 2>&1 || true
+fi
+
+# Replace anything that is not already the symlink we want.
+if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
+    rm -rf "$LINK"
+fi
+ln -sfn "$LEGACY" "$LINK"
+
+# Icon cache: remove the per-app cache entries, then let uicache rebuild.
+rm -f /var/mobile/Library/Caches/com.apple.IconsCache/*AgentDeck* >/dev/null 2>&1 || true
+rm -rf /var/mobile/Library/Caches/com.apple.SpringBoard/*.csstore >/dev/null 2>&1 || true
+
+su mobile -c /usr/bin/uicache >/dev/null 2>&1 || /usr/bin/uicache >/dev/null 2>&1 || true
+
+exit 0

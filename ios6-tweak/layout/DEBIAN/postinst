@@ -1,0 +1,29 @@
+#!/bin/sh
+# AgentDeck HomeKey tweak postinst.
+#
+# The dylib and its filter plist are installed by dpkg. The only thing left to do
+# is make sure MobileSubstrate notices a newly added tweak: it caches the
+# DynamicLibraries directory at SpringBoard start, so a plain file copy without a
+# respring leaves the tweak unloaded with no error anywhere.
+set -e
+
+LIB=/Library/MobileSubstrate/DynamicLibraries/AgentDeckHomeKey.dylib
+PLIST=/Library/MobileSubstrate/DynamicLibraries/AgentDeckHomeKey.plist
+
+chmod 0755 "$LIB" 2>/dev/null || true
+chmod 0644 "$PLIST" 2>/dev/null || true
+chown root:wheel "$LIB" "$PLIST" 2>/dev/null || true
+
+# A previous install of the PoC tweak must not stay loaded alongside this one:
+# both would hook the same selectors and fight over the Home key.
+if [ -f /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.dylib ]; then
+    rm -f /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.dylib
+    rm -f /Library/MobileSubstrate/DynamicLibraries/VoiceMicHomeKey.plist
+fi
+
+# Clear the log so the first run after install is easy to read.
+rm -f /var/mobile/agentdeck_tweak.log
+
+/usr/bin/sbreload >/dev/null 2>&1 || /usr/bin/killall -9 SpringBoard >/dev/null 2>&1 || true
+
+exit 0

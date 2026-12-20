@@ -1,0 +1,292 @@
+//! The one path every utterance takes: preprocess → ASR → term correction →
+//! clipboard injection.
+//!
+//! All three audio sources (LAN device, local mic, imported WAV) funnel through
+//! `Pipeline::run`, so a fix here fixes every source at once.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::asr::{AsrEngine, AsrError, WhisperHttp};
+use crate::audio;
+use crate::correct;
+use crate::state::{AppState, Notify};
+use crate::store::Record;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub record_id: u64,
+    pub text: String,
+    pub elapsed_ms: i64,
+    pub skipped: bool,
+    pub reason: String,
+}
+
+pub struct Pipeline {
+    state: Arc<AppState>,
+}
+
+impl Pipeline {
+    pub fn new(state: Arc<AppState>) -> Self {
+        Pipeline { state }
+    }
+
+    /// Preprocesses and transcribes one utterance, records it, and (when the
+    /// toggles say so) pastes it at the caret.
+    ///
+    /// Returns `skipped: true` for silence rather than an error: a device that
+    /// pressed the button in a quiet room is normal, not a fault.
+    pub fn run(&self, pcm: &[u8], rate: u32, channels: u16, source: &str, origin: &str) -> Outcome {
+        let cfg = self.state.config();
+        let gate = cfg.asr.gate();
+        let pre = audio::preprocess(pcm, rate, channels, 16, gate);
+        let audio_ms = if pre.skipped {
+            audio::pcm_duration_ms(pcm.len(), rate, channels, 16)
+        } else {
+            pre.stats.trimmed_ms
+        };
+
+        if pre.skipped {
+            self.state.set_level(0.0, "空闲");
+            self.state.set_last_inject(pre.reason.to_string());
+            self.state.notify(Notify::Status);
+            return Outcome {
+                record_id: 0,
+                text: String::new(),
+                elapsed_ms: 0,
+                skipped: true,
+                reason: pre.reason.to_string(),
+            };
+        }
+
+        self.state.set_level(pre.stats.rms, "推理中");
+        self.state.notify(Notify::Status);
+
+        let engine_status = self.state.engine.status();
+        let engine = WhisperHttp::new("127.0.0.1", engine_status.port, engine_status.model.clone());
+        let started = Instant::now();
+        let result = engine.transcribe(&audio::pcm_to_wav(&pre.pcm, rate, channels, 16), &cfg.asr.decode());
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+
+        let (raw, text, err) = match result {
+            Ok(text) => {
+                let corrected = if cfg.asr.apply_corrections {
+                    correct::correct(&text, &cfg.corrections)
+                } else {
+                    text.trim().to_string()
+                };
+                (text, corrected, String::new())
+            }
+            Err(e) => (String::new(), String::new(), describe(&e)),
+        };
+
+        let id = self.state.store.add(Record {
+            id: 0,
+            at: std::time::SystemTime::now(),
+            source: source.to_string(),
+            origin: origin.to_string(),
+            model: engine.name(),
+            raw: raw.clone(),
+            text: text.clone(),
+            err: err.clone(),
+            elapsed_ms,
+            audio_ms,
+            rate,
+            channels,
+            pcm: pre.pcm.clone(),
+        });
+
+        if !err.is_empty() {
+            self.state.set_level(0.0, "出错");
+            self.state.set_last_inject(err.clone());
+        } else if text.trim().is_empty() {
+            self.state.set_level(0.0, "空闲");
+            self.state.set_last_inject("识别结果为空");
+        } else if self.state.toggles.auto_inject() {
+            let report = crate::win::inject::deliver(
+                &text,
+                self.state.toggles.auto_enter(),
+                cfg.restore_delay_ms,
+                cfg.paste_delay_ms,
+                &cfg.ctrl_shift_v_apps,
+            );
+            self.state.set_last_inject(report.summary());
+            self.state.set_level(0.0, "空闲");
+        } else {
+            self.state.set_last_inject(format!("仅调试转写（未上屏）: {text}"));
+            self.state.set_level(0.0, "空闲");
+        }
+
+        self.state.notify(Notify::History);
+        self.state.notify(Notify::Status);
+        self.state.toggles.last_record.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        Outcome { record_id: id, text, elapsed_ms, skipped: false, reason: err }
+    }
+
+    /// Re-runs a stored record against the *current* model and parameters
+    /// without touching the original. Used for A/B comparison in the GUI.
+    pub fn rerun(&self, record_id: u64) -> Result<Record, String> {
+        let cfg = self.state.config();
+        let rec = self
+            .state
+            .store
+            .get(record_id)
+            .ok_or_else(|| "记录不存在".to_string())?;
+        let engine_status = self.state.engine.status();
+        if !engine_status.running {
+            return Err("ASR 服务未启动".into());
+        }
+        let engine = WhisperHttp::new("127.0.0.1", engine_status.port, engine_status.model.clone());
+        let started = Instant::now();
+        let raw = engine
+            .transcribe(&rec.wav(), &cfg.asr.decode())
+            .map_err(|e| describe(&e))?;
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+        let text = if cfg.asr.apply_corrections {
+            correct::correct(&raw, &cfg.corrections)
+        } else {
+            raw.trim().to_string()
+        };
+
+        let new_id = self.state.store.add(Record {
+            id: 0,
+            at: std::time::SystemTime::now(),
+            source: "rerun".into(),
+            origin: rec.origin.clone(),
+            model: engine.name(),
+            raw,
+            text,
+            err: String::new(),
+            elapsed_ms,
+            audio_ms: rec.audio_ms,
+            rate: rec.rate,
+            channels: rec.channels,
+            pcm: rec.pcm.clone(),
+        });
+        self.state.notify(Notify::History);
+        self.state
+            .store
+            .get(new_id)
+            .ok_or_else(|| "重跑记录写入失败".to_string())
+    }
+
+    /// Transcribes an imported WAV file. This is the "no phone on the desk"
+    /// debug path: pick a file, see what the model hears, watch it land in the
+    /// focused window.
+    pub fn run_wav_file(&self, path: &std::path::Path) -> Result<Outcome, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("读取 WAV 失败: {e}"))?;
+        let info = audio::wav_info(&bytes).map_err(|e| e.to_string())?;
+        if info.bits != 16 {
+            return Err(format!("只支持 16-bit PCM，该文件是 {}-bit", info.bits));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("import.wav")
+            .to_string();
+        Ok(self.run(info.data(&bytes), info.rate, info.channels, "import", &name))
+    }
+}
+
+fn describe(e: &AsrError) -> String {
+    e.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineManager;
+    use crate::state::AppState;
+
+    /// A state with the engine deliberately pointed at a dead port, so the
+    /// "ASR not running" path is what every test exercises. Auto-inject is off
+    /// so a test can never touch the real clipboard.
+    fn state_with() -> Arc<AppState> {
+        let cfg = crate::config::Config {
+            auto_inject: false,
+            whisper_port: 1,
+            ..Default::default()
+        };
+        AppState::new(cfg, EngineManager::new(1), None)
+    }
+
+    #[test]
+    fn silence_is_skipped_without_touching_the_engine() {
+        let st = state_with();
+        let pipe = Pipeline::new(st.clone());
+        let pcm = vec![0u8; 32_000];
+        let out = pipe.run(&pcm, 16_000, 1, "net", "test");
+        assert!(out.skipped);
+        assert_eq!(out.reason, audio::REASON_SILENT);
+        assert!(st.store.list().is_empty());
+    }
+
+    #[test]
+    fn a_dead_engine_produces_a_recorded_error_not_a_panic() {
+        let st = state_with();
+        let pipe = Pipeline::new(st.clone());
+        // 800 ms of a loud tone so the gate lets it through.
+        let mut pcm = Vec::new();
+        for i in 0..12_800 {
+            let phase = i as f32 * 2.0 * std::f32::consts::PI * 220.0 / 16_000.0;
+            let v = (phase.sin() * 0.5 * 32767.0) as i16;
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let out = pipe.run(&pcm, 16_000, 1, "net", "test");
+        assert!(!out.skipped);
+        assert!(!out.reason.is_empty());
+        let list = st.store.list();
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].err.is_empty());
+        assert!(list[0].text.is_empty());
+    }
+
+    #[test]
+    fn rerun_refuses_when_the_engine_is_down() {
+        let st = state_with();
+        let pipe = Pipeline::new(st.clone());
+        let id = st.store.add(Record {
+            id: 0,
+            at: std::time::SystemTime::now(),
+            source: "net".into(),
+            origin: "x".into(),
+            model: "m".into(),
+            raw: "raw".into(),
+            text: "text".into(),
+            err: String::new(),
+            elapsed_ms: 10,
+            audio_ms: 500,
+            rate: 16_000,
+            channels: 1,
+            pcm: vec![0u8; 64],
+        });
+        assert!(pipe.rerun(id).unwrap_err().contains("未启动"));
+    }
+
+    #[test]
+    fn rerun_of_a_missing_record_reports_it() {
+        let st = state_with();
+        assert!(Pipeline::new(st).rerun(4242).is_err());
+    }
+
+    #[test]
+    fn importing_a_bad_wav_reports_the_problem() {
+        let st = state_with();
+        let pipe = Pipeline::new(st);
+        let dir = std::env::temp_dir().join("agentdeck-ime-badwav");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("bad.wav");
+        std::fs::write(&p, b"definitely not a wav").unwrap();
+        assert!(pipe.run_wav_file(&p).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn importing_a_missing_file_reports_it() {
+        let st = state_with();
+        let pipe = Pipeline::new(st);
+        assert!(pipe.run_wav_file(std::path::Path::new(r"E:\nope\none.wav")).is_err());
+    }
+
+}

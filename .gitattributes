@@ -1,0 +1,27 @@
+# Line endings.
+#
+# core.autocrlf=true is set on this machine, which would store shell scripts and
+# DEBIAN maintainer scripts with CRLF. The device's /bin/sh then reads the CR as
+# part of the last argument, so `exit 0` becomes `exit 0\r` and dpkg aborts the
+# install with "numeric argument required". These files must stay LF in the
+# repository regardless of the local autocrlf setting.
+*.sh            text eol=lf
+ios6-app/layout/DEBIAN/*   text eol=lf
+ios6-tweak/layout/DEBIAN/* text eol=lf
+control         text eol=lf
+Makefile        text eol=lf
+
+# Rust and C-family sources: normal text handling is fine.
+*.rs            text
+*.m             text
+*.h             text
+*.xm            text
+*.toml          text
+*.md            text
+
+# Binary assets must never be line-ending converted.
+*.png           binary
+*.deb           binary
+*.exe           binary
+*.wav           binary
+*.dylib         binary

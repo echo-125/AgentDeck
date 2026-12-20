@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleDisplayName</key><string>AgentDeck</string>
+    <key>CFBundleExecutable</key><string>AgentDeck</string>
+    <key>CFBundleIconFiles</key>
+    <array>
+        <string>Icon.png</string>
+        <string>Icon@2x.png</string>
+    </array>
+    <key>CFBundleIconFile</key><string>Icon.png</string>
+    <key>CFBundleIdentifier</key><string>com.he2000.agentdeck</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>AgentDeck</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleSignature</key><string>????</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+    <key>CFBundleVersion</key><string>1.0.0</string>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>MinimumOSVersion</key><string>6.0</string>
+    <key>UIDeviceFamily</key><array><integer>1</integer></array>
+    <key>UIRequiredDeviceCapabilities</key><array><string>armv7</string></array>
+    <!--
+      The URL scheme is not decoration: `uiopen agentdeck://` is the only way to
+      launch this app from a shell on iOS 6, and LaunchServices resolves the
+      scheme through this key. Without it the app installs and runs when exec'd
+      directly, but `uiopen` reports success and does nothing.
+    -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>com.he2000.agentdeck</string>
+            <key>CFBundleURLSchemes</key><array><string>agentdeck</string></array>
+        </dict>
+    </array>
+    <!-- Keep the 20pt system status bar; the nav bar sits below it. -->
+    <key>UIStatusBarHidden</key><false/>
+    <key>UIStatusBarStyle</key><string>UIStatusBarStyleDefault</string>
+    <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+    <key>UIApplicationExitsOnSuspend</key><false/>
+    <key>NSMicrophoneUsageDescription</key><string>AgentDeck 需要麦克风把语音发送到局域网内的 PC 进行识别。</string>
+</dict>
+</plist>

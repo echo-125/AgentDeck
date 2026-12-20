@@ -1,0 +1,9 @@
+#!/bin/sh
+# Remove the /Applications symlink so uninstalling does not leave a dangling
+# icon behind. The real bundle under /var/mobile/LegacyApps is removed by dpkg.
+set -e
+if [ -L /Applications/AgentDeck.app ]; then
+    rm -f /Applications/AgentDeck.app
+fi
+su mobile -c /usr/bin/uicache >/dev/null 2>&1 || /usr/bin/uicache >/dev/null 2>&1 || true
+exit 0

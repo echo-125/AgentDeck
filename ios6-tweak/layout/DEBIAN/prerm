@@ -1,0 +1,10 @@
+#!/bin/sh
+# AgentDeck HomeKey tweak prerm.
+#
+# The hooks live inside SpringBoard, so removing the dylib without a respring
+# leaves the old code running until the next reboot.
+set -e
+
+/usr/bin/sbreload >/dev/null 2>&1 || /usr/bin/killall -9 SpringBoard >/dev/null 2>&1 || true
+
+exit 0

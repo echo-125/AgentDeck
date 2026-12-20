@@ -1,0 +1,1598 @@
+//! Single-window Win32 UI: status bar, three tabs, all controls.
+//!
+//! The window procedure never blocks. Anything slow (ASR, model start, export)
+//! runs on a worker thread that mutates `AppState` and then posts `WM_APP`, so
+//! the message loop stays responsive while a 2 GB model loads.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateFontW, UpdateWindow};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVCOLUMNW_MASK,
+    LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_FULLROWSELECT,
+    LVS_REPORT,
+    LVS_SHOWSELALWAYS, NMHDR, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
+    TCIF_TEXT, TCITEMW, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+};
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetDlgItem, GetMessageW,
+    GetWindowLongPtrW, GetWindowTextW, HMENU, KillTimer, LoadCursorW, LoadIconW, MoveWindow,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CBS_DROPDOWNLIST, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, DispatchMessageW,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HCURSOR, HICON, IDC_ARROW,
+    MINMAXINFO, MSG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_NOTIFY, WM_SIZE, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+};
+
+use crate::correct;
+use crate::engine::{self, EngineManager};
+use crate::state::{AppState, Notify, MSG_NOTIFY, MSG_RELAYOUT};
+use crate::ui::layout::{id, Rect, HISTORY_COLUMNS, TAB_TITLES};
+use crate::win::{from_wide, pcwstr, wide};
+
+pub const CLASS_NAME: &str = "AgentDeckIMEWindow";
+pub const WINDOW_TITLE: &str = "AgentDeck 语音输入法";
+
+const BASE_W: i32 = 620;
+const BASE_H: i32 = 720;
+const MARGIN: i32 = 10;
+const ROW: i32 = 25;
+const GAP: i32 = 8;
+const TIMER_ID: usize = 1;
+const TIMER_MS: u32 = 700;
+
+pub struct Ui {
+    pub state: Arc<AppState>,
+    pub hwnd: HWND,
+    pub font: windows::Win32::Graphics::Gdi::HFONT,
+    pub dpi: u32,
+    pub tab: usize,
+    pub tab_controls: [Vec<HWND>; 3],
+    pub models: Vec<engine::ModelInfo>,
+    pub tray: Option<crate::win::tray::Tray>,
+    pub mic: Option<crate::win::mic::MicCapture>,
+}
+
+impl Ui {
+    fn child(&self, ctrl: i32) -> Option<HWND> {
+        unsafe { GetDlgItem(self.hwnd, ctrl).ok() }
+    }
+
+    fn set_text(&self, ctrl: i32, text: &str) {
+        if let Some(h) = self.child(ctrl) {
+            let w = wide(text);
+            unsafe {
+                let _ = SetWindowTextW(h, pcwstr(&w));
+            }
+        }
+    }
+
+    fn text(&self, ctrl: i32) -> String {
+        let Some(h) = self.child(ctrl) else {
+            return String::new();
+        };
+        let mut buf = vec![0u16; 8192];
+        let n = unsafe { GetWindowTextW(h, &mut buf) };
+        from_wide(&buf[..n.max(0) as usize])
+    }
+
+    fn combo_index(&self, ctrl: i32) -> i32 {
+        match self.child(ctrl) {
+            Some(h) => unsafe { SendMessageW(h, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as i32 },
+            None => -1,
+        }
+    }
+
+    fn combo_set(&self, ctrl: i32, index: usize) {
+        if let Some(h) = self.child(ctrl) {
+            unsafe {
+                SendMessageW(h, CB_SETCURSEL, WPARAM(index), LPARAM(0));
+            }
+        }
+    }
+
+    fn checked(&self, ctrl: i32) -> bool {
+        match self.child(ctrl) {
+            Some(h) => unsafe { SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 != 0 },
+            None => false,
+        }
+    }
+
+    fn set_checked(&self, ctrl: i32, on: bool) {
+        if let Some(h) = self.child(ctrl) {
+            unsafe {
+                SendMessageW(h, BM_SETCHECK, WPARAM(if on { 1 } else { 0 }), LPARAM(0));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- startup
+
+pub fn set_dpi_aware() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn init_common_controls() {
+    use windows::Win32::UI::Controls::{ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+    };
+    unsafe {
+        let _ = InitCommonControlsEx(&icc);
+    }
+}
+
+fn app_icon() -> HICON {
+    // A stock icon keeps the binary free of resource files. It is recognisable
+    // in the tray and costs nothing.
+    unsafe { LoadIconW(None, windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION).unwrap_or_default() }
+}
+
+pub fn register_class() -> bool {
+    let name = wide(CLASS_NAME);
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or(HCURSOR::default());
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: windows::Win32::Foundation::HINSTANCE(unsafe { GetModuleHandleW(None) }.map(|m| m.0).unwrap_or(std::ptr::null_mut())),
+        hIcon: app_icon(),
+        hCursor: cursor,
+        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+            (windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void,
+        ),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: pcwstr(&name),
+        hIconSm: app_icon(),
+    };
+    unsafe { RegisterClassExW(&wc) != 0 }
+}
+
+/// Creates the window, builds every control, and shows it.
+pub fn create(state: Arc<AppState>) -> Option<HWND> {
+    let class = wide(CLASS_NAME);
+    let title = wide(WINDOW_TITLE);
+    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
+    let state_ptr = Arc::into_raw(state.clone()) as *const std::ffi::c_void;
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            pcwstr(&class),
+            pcwstr(&title),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            BASE_W,
+            BASE_H,
+            None,
+            None,
+            hinstance,
+            Some(state_ptr),
+        )
+    }
+    .ok()?;
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = UpdateWindow(hwnd);
+    }
+    Some(hwnd)
+}
+
+// ---------------------------------------------------------------- wndproc
+
+/// # Safety
+///
+/// Called by the OS with a window handle this module created. `GWLP_USERDATA`
+/// is either null or the `Ui` this module boxed in `WM_CREATE`.
+pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CREATE {
+        let create = lparam.0 as *const CREATESTRUCTW;
+        let state = unsafe { Arc::from_raw((*create).lpCreateParams as *const AppState) };
+        let state = state.clone();
+
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+        let mut ui = Box::new(Ui {
+            state: state.clone(),
+            hwnd,
+            font: windows::Win32::Graphics::Gdi::HFONT::default(),
+            dpi: if dpi == 0 { 96 } else { dpi },
+            tab: 0,
+            tab_controls: [Vec::new(), Vec::new(), Vec::new()],
+            models: Vec::new(),
+            tray: None,
+            mic: None,
+        });
+        ui.font = make_font(ui.dpi);
+        build_controls(&mut ui);
+        load_config_into_controls(&ui);
+        refresh_models(&mut ui);
+        refresh_history(&ui);
+        refresh_status(&ui);
+
+        let raw = Box::into_raw(ui);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        }
+        // The tray is attached once the state pointer exists, so its menu can
+        // read live toggles.
+        attach_tray(unsafe { &mut *raw });
+        state.hwnd.store(hwnd.0 as usize as u64, Ordering::Relaxed);
+        unsafe {
+            SetTimer(hwnd, TIMER_ID, TIMER_MS, None);
+        }
+        return LRESULT(0);
+    }
+
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Ui;
+    if raw.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let ui = unsafe { &mut *raw };
+
+    match msg {
+        WM_SIZE => {
+            relayout(ui);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            if dpi > 0 && dpi != ui.dpi {
+                ui.dpi = dpi;
+                let old = ui.font;
+                ui.font = make_font(dpi);
+                apply_font(ui);
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(old);
+                }
+                relayout(ui);
+            }
+            LRESULT(0)
+        }
+        MSG_RELAYOUT => {
+            relayout(ui);
+            LRESULT(0)
+        }
+        MSG_NOTIFY => {
+            let tag = wparam.0;
+            if tag == Notify::History as usize {
+                refresh_history(ui);
+            }
+            refresh_status(ui);
+            LRESULT(0)
+        }
+        crate::win::tray::TRAY_CALLBACK => {
+            if crate::win::tray::Tray::is_right_click(lparam.0) {
+                on_tray_menu(ui);
+            } else {
+                show_main_window(ui);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let ctrl = (wparam.0 & 0xFFFF) as i32;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            on_command(ui, ctrl, code);
+            LRESULT(0)
+        }
+        WM_NOTIFY => {
+            let hdr = lparam.0 as *const NMHDR;
+            if !hdr.is_null() && unsafe { (*hdr).code } == TCN_SELCHANGE {
+                // Ask the tab control, not the frame window: `TCM_GETCURSEL`
+                // sent to the frame returns -1 and every tab would resolve to
+                // "monitor", which is why the tabs appeared not to switch.
+                if let Some(tabs) = ui.child(id::TABS) {
+                    let sel = unsafe { SendMessageW(tabs, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                    if sel >= 0 {
+                        ui.tab = (sel as usize).min(TAB_TITLES.len() - 1);
+                    }
+                }
+                show_tab(ui);
+                relayout(ui);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            refresh_status(ui);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => {
+            // Returning 1 claims the background was erased. It must actually be
+            // erased, or every relayout leaves the old child positions painted
+            // on top of the new ones (a ghost tab bar, text over buttons).
+            erase_background(ui, windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut std::ffi::c_void));
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC => {
+            // Static labels must paint their own background in the dialog
+            // colour. Returning HOLLOW_BRUSH makes them transparent, so when a
+            // label moves during relayout its old text stays on screen and the
+            // new text lands on top of it.
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut std::ffi::c_void);
+            let brush = unsafe {
+                windows::Win32::Graphics::Gdi::GetSysColorBrush(
+                    windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                )
+            };
+            unsafe {
+                windows::Win32::Graphics::Gdi::SetBkMode(
+                    hdc,
+                    windows::Win32::Graphics::Gdi::OPAQUE,
+                );
+                windows::Win32::Graphics::Gdi::SetBkColor(
+                    hdc,
+                    windows::Win32::Foundation::COLORREF(
+                        windows::Win32::Graphics::Gdi::GetSysColor(
+                            windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                        ),
+                    ),
+                );
+            }
+            LRESULT(brush.0 as isize)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = lparam.0 as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                unsafe {
+                    (*mmi).ptMinTrackSize.x = 520;
+                    (*mmi).ptMinTrackSize.y = 580;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Close means "hide to tray". Quitting is explicit, from the tray.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_ID);
+                let _ = Box::from_raw(raw);
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn show_main_window(ui: &Ui) {
+    unsafe {
+        let _ = ShowWindow(ui.hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(ui.hwnd);
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+fn scale(v: i32, dpi: u32) -> i32 {
+    (v as f64 * dpi as f64 / 96.0).round() as i32
+}
+
+/// Fills the client area with the dialog background colour.
+///
+/// Child controls do not repaint the pixels they vacate, so without this the
+/// frame keeps a copy of wherever they used to be.
+fn erase_background(ui: &Ui, hdc: windows::Win32::Graphics::Gdi::HDC) {
+    use windows::Win32::Graphics::Gdi::{
+        FillRect, GetSysColorBrush, COLOR_BTNFACE,
+    };
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(ui.hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    unsafe {
+        FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+    }
+}
+
+fn relayout(ui: &Ui) {
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(ui.hwnd, &mut client) }.is_err() {
+        return;
+    }
+    let (cw, ch) = (client.right, client.bottom);
+    let dpi = ui.dpi;
+    let m = scale(MARGIN, dpi);
+    let row = scale(ROW, dpi);
+    let gap = scale(GAP, dpi);
+
+    let btn_w = scale(108, dpi);
+    // The status label gets its own row above the toggle buttons: the bar text
+    // is long (status + model + devices + uptime) and squeezing it beside the
+    // buttons made it wrap and collide with them.
+    let status_w = cw - 2 * m;
+    place(ui, id::STATUS, Rect::new(m, scale(4, dpi), status_w, row), dpi);
+    let toggle_y = scale(4, dpi) + row + scale(2, dpi);
+    place(ui, id::BTN_TOGGLE_ENTER, Rect::right_of(cw, btn_w, m, toggle_y, row), dpi);
+    place(
+        ui,
+        id::BTN_TOGGLE_INJECT,
+        Rect::right_of(cw, btn_w, m + btn_w + gap, toggle_y, row),
+        dpi,
+    );
+
+    let tabs_y = toggle_y + row + scale(6, dpi);
+    let tabs_h = (ch - tabs_y - m).max(scale(220, dpi));
+    place(ui, id::TABS, Rect::new(m, tabs_y, cw - 2 * m, tabs_h), dpi);
+
+    let mut inner = RECT { left: m, top: tabs_y, right: cw - m, bottom: tabs_y + tabs_h };
+    if let Some(h) = ui.child(id::TABS) {
+        unsafe {
+            SendMessageW(h, TCM_ADJUSTRECT, WPARAM(0), LPARAM(&mut inner as *mut RECT as isize));
+        }
+    }
+    let ix = inner.left + gap;
+    let iy = inner.top + gap;
+    let iw = (inner.right - inner.left) - 2 * gap;
+    let ih = (inner.bottom - inner.top) - 2 * gap;
+
+    match ui.tab {
+        0 => layout_monitor(ui, ix, iy, iw, ih, dpi),
+        1 => layout_models(ui, ix, iy, iw, ih, dpi),
+        _ => layout_params(ui, ix, iy, iw, ih, dpi),
+    }
+}
+
+/// Positions a control. The rect is already in physical pixels: the caller
+/// derived it from `scale()`d constants and from rects the OS handed back
+/// (`GetClientRect`, `TCM_ADJUSTRECT`), which are physical too. Scaling here as
+/// well would move every control off-screen at any DPI above 96.
+fn place(ui: &Ui, ctrl: i32, r: Rect, _dpi: u32) {
+    if let Some(h) = ui.child(ctrl) {
+        unsafe {
+            let _ = MoveWindow(h, r.x, r.y, r.w.max(1), r.h.max(1), true);
+        }
+    }
+}
+
+fn layout_monitor(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
+    let row = scale(ROW, dpi);
+    let gap = scale(GAP, dpi);
+    let small = scale(4, dpi);
+    let bottom = y + h;
+
+    // Anchored to the bottom edge, so a short window squeezes the list rather
+    // than pushing the action row out of view.
+    let action_y = bottom - row;
+    let text_h = scale(64, dpi);
+    let text_y = action_y - gap / 2 - text_h;
+
+    let mut cy = y;
+    place(ui, id::MON_DEVICES, Rect::new(x, cy, w, row * 2 + small), dpi);
+    cy += row * 2 + small + gap / 2;
+    place(ui, id::MON_METER, Rect::new(x, cy, w, row), dpi);
+    cy += row + gap / 2;
+    place(ui, id::MON_LAST, Rect::new(x, cy, w, row * 2 + small), dpi);
+    cy += row * 2 + small + gap;
+
+    let bw = (w - gap * 3) / 4;
+    place(ui, id::MON_BTN_MIC, Rect::new(x, cy, bw, row), dpi);
+    place(ui, id::MON_BTN_WAV, Rect::new(x + bw + gap, cy, bw, row), dpi);
+    place(ui, id::MON_BTN_EXPORT, Rect::new(x + 2 * (bw + gap), cy, bw, row), dpi);
+    place(ui, id::MON_BTN_CLEAR, Rect::new(x + 3 * (bw + gap), cy, bw, row), dpi);
+    cy += row + gap;
+
+    // Whatever is left between the button row and the transcript editor is the
+    // history list. `max(1)` keeps it present in a tiny window; the window's
+    // minimum track size makes that unreachable in practice.
+    let hist_h = (text_y - gap - cy).max(scale(40, dpi));
+    place(ui, id::MON_HISTORY, Rect::new(x, cy, w, hist_h), dpi);
+    place(ui, id::MON_TEXT, Rect::new(x, text_y, w, text_h), dpi);
+
+    // Give the text column whatever is left after the fixed ones, so a wider
+    // window shows more of the transcript instead of more empty space.
+    size_history_columns(ui, w, dpi);
+
+    place(ui, id::MON_BTN_COPY, Rect::new(x, action_y, bw, row), dpi);
+    place(ui, id::MON_BTN_PLAY, Rect::new(x + bw + gap, action_y, bw, row), dpi);
+    place(ui, id::MON_BTN_RERUN, Rect::new(x + 2 * (bw + gap), action_y, bw, row), dpi);
+    place(ui, id::MON_BTN_SAVE, Rect::new(x + 3 * (bw + gap), action_y, bw, row), dpi);
+}
+
+/// Sets the history list's column widths to fill the available width.
+fn size_history_columns(ui: &Ui, w: i32, dpi: u32) {
+    let Some(list) = ui.child(id::MON_HISTORY) else {
+        return;
+    };
+    let fixed: i32 = HISTORY_COLUMNS[..4].iter().map(|(_, cw)| scale(*cw, dpi)).sum();
+    for (i, (_, cw)) in HISTORY_COLUMNS.iter().enumerate() {
+        let width = if i == HISTORY_COLUMNS.len() - 1 {
+            (w - fixed).max(scale(*cw, dpi))
+        } else {
+            scale(*cw, dpi)
+        };
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_SETCOLUMNWIDTH,
+                WPARAM(i),
+                LPARAM(width as isize),
+            );
+        }
+    }
+}
+
+fn layout_models(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
+    let row = scale(ROW, dpi);
+    let gap = scale(GAP, dpi);
+    let status_h = row * 2 + scale(4, dpi);
+    let list_h = (h - status_h - row * 2 - gap * 3).max(scale(96, dpi));
+
+    place(ui, id::MOD_LIST, Rect::new(x, y, w, list_h), dpi);
+    let mut cy = y + list_h + gap;
+    place(ui, id::MOD_STATUS, Rect::new(x, cy, w, status_h), dpi);
+    cy += status_h + gap;
+
+    let bw = (w - gap * 3) / 4;
+    place(ui, id::MOD_BTN_START, Rect::new(x, cy, bw, row), dpi);
+    place(ui, id::MOD_BTN_STOP, Rect::new(x + bw + gap, cy, bw, row), dpi);
+    place(ui, id::MOD_BTN_RESTART, Rect::new(x + 2 * (bw + gap), cy, bw, row), dpi);
+    place(ui, id::MOD_BTN_IMPORT, Rect::new(x + 3 * (bw + gap), cy, bw, row), dpi);
+    cy += row + gap / 2;
+
+    place(ui, id::MOD_NOTE, Rect::new(x, cy, w - bw - gap, row), dpi);
+    place(ui, id::MOD_BTN_SAVE_NOTE, Rect::new(x + w - bw, cy, bw, row), dpi);
+}
+
+/// The parameter tab's label texts, in control-id order (`PAR_LABEL + i`).
+const PARAM_LABELS: [&str; 8] = [
+    "语种", "温度", "best_of", "beam_size", "线程", "静音 RMS", "最短语音(s)", "最大增益",
+];
+
+/// Widest label in `labels`, measured with the window's own font.
+///
+/// Guessing a fixed width is what produced overlapping text at some DPI/font
+/// combinations; measuring is exact and costs one `GetTextExtentPoint32W` per
+/// label, once per relayout.
+fn measure_labels(ui: &Ui, labels: &[&str], dpi: u32) -> i32 {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
+    };
+    let pad = scale(8, dpi);
+    let hdc = unsafe { GetDC(ui.hwnd) };
+    if hdc.is_invalid() {
+        return scale(96, dpi) + pad;
+    }
+    let old = unsafe { SelectObject(hdc, ui.font) };
+    let mut widest = 0i32;
+    for label in labels {
+        let w = wide(label);
+        let mut size = SIZE::default();
+        let ok = unsafe {
+            GetTextExtentPoint32W(hdc, &w[..w.len() - 1], &mut size)
+        };
+        if ok.as_bool() && size.cx > widest {
+            widest = size.cx;
+        }
+    }
+    unsafe {
+        SelectObject(hdc, old);
+        ReleaseDC(ui.hwnd, hdc);
+    }
+    widest.max(scale(48, dpi)) + pad
+}
+
+fn layout_params(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
+    let row = scale(ROW, dpi);
+    let gap = scale(GAP, dpi);
+    // Measure the label column instead of guessing: "最短语音(s)" at 13 px
+    // YaHei UI is wider than a fixed 118 px, and a too-narrow column made each
+    // label overlap the edit box beside it.
+    let label_w = measure_labels(ui, &PARAM_LABELS, dpi) + gap;
+    // Three (label, field) pairs per row, so each cell owns its own slice of the
+    // width. The earlier version put all three labels at the same x, which is
+    // why only the last label in each row was legible.
+    let cell_w = (w - gap * 2) / 3;
+    let field_w = (cell_w - label_w).max(scale(56, dpi));
+    let mut cy = y;
+
+    let field = |ctrl: i32, label: i32, col: i32, cy: i32| {
+        let cx = x + col * (cell_w + gap);
+        place(
+            ui,
+            label,
+            Rect::new(cx, cy + (row - scale(18, dpi)) / 2, label_w - gap / 2, scale(18, dpi)),
+            dpi,
+        );
+        place(ui, ctrl, Rect::new(cx + label_w, cy, field_w, row), dpi);
+    };
+    field(id::PAR_LANG, id::PAR_LABEL, 0, cy);
+    field(id::PAR_TEMP, id::PAR_LABEL + 1, 1, cy);
+    field(id::PAR_BEST_OF, id::PAR_LABEL + 2, 2, cy);
+    cy += row + gap / 2;
+    field(id::PAR_BEAM, id::PAR_LABEL + 3, 0, cy);
+    field(id::PAR_THREADS, id::PAR_LABEL + 4, 1, cy);
+    field(id::PAR_RMS, id::PAR_LABEL + 5, 2, cy);
+    cy += row + gap / 2;
+    field(id::PAR_MINVOICE, id::PAR_LABEL + 6, 0, cy);
+    field(id::PAR_MAXGAIN, id::PAR_LABEL + 7, 1, cy);
+    // The third cell of the last numeric row is a checkbox, which needs the
+    // whole cell rather than a label + field pair.
+    place(ui, id::PAR_NORM, Rect::new(x + 2 * (cell_w + gap), cy, cell_w, row), dpi);
+    cy += row + gap / 2;
+    place(ui, id::PAR_NF, Rect::new(x, cy, cell_w, row), dpi);
+    place(ui, id::PAR_CORRECT, Rect::new(x + cell_w + gap, cy, cell_w * 2 + gap, row), dpi);
+    cy += row + gap;
+
+    // A combo box needs room for its drop-down list below the closed field, so
+    // it gets a taller rect than a plain edit.
+    let combo_h = row + scale(120, dpi);
+    let bw = (w - gap * 2) / 3;
+    place(ui, id::PAR_PRESET, Rect::new(x, cy, bw, combo_h), dpi);
+    place(ui, id::PAR_BTN_SAVE_PRESET, Rect::new(x + bw + gap, cy, bw, row), dpi);
+    place(ui, id::PAR_BTN_RESET, Rect::new(x + 2 * (bw + gap), cy, bw, row), dpi);
+    cy += row + gap;
+
+    let avail = (h - (cy - y) - row - gap).max(scale(120, dpi));
+    let prompt_h = avail / 2;
+    place(ui, id::PAR_PROMPT, Rect::new(x, cy, w, prompt_h), dpi);
+    cy += prompt_h + gap / 2;
+    let terms_h = (h - (cy - y) - row - gap / 2).max(scale(64, dpi));
+    place(ui, id::PAR_TERMS, Rect::new(x, cy, w, terms_h), dpi);
+    cy += terms_h + gap / 2;
+    place(ui, id::PAR_BTN_APPLY, Rect::new(x + w - bw, cy, bw, row), dpi);
+}
+
+fn show_tab(ui: &Ui) {
+    for (i, controls) in ui.tab_controls.iter().enumerate() {
+        let show = i == ui.tab;
+        for &h in controls {
+            unsafe {
+                let _ = ShowWindow(h, if show { SW_SHOW } else { SW_HIDE });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- control creation
+
+fn create_child(parent: HWND, class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, ctrl: i32) -> Option<HWND> {
+    let t = wide(text);
+    let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
+    unsafe {
+        CreateWindowExW(
+            ex,
+            class,
+            pcwstr(&t),
+            WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            10,
+            10,
+            parent,
+            HMENU(ctrl as usize as *mut std::ffi::c_void),
+            hinstance,
+            None,
+        )
+        .ok()
+    }
+}
+
+fn static_class() -> PCWSTR {
+    windows::core::w!("STATIC")
+}
+fn edit_class() -> PCWSTR {
+    windows::core::w!("EDIT")
+}
+fn button_class() -> PCWSTR {
+    windows::core::w!("BUTTON")
+}
+fn combo_class() -> PCWSTR {
+    windows::core::w!("COMBOBOX")
+}
+
+const MULTILINE: u32 = (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
+
+fn build_controls(ui: &mut Ui) {
+    let parent = ui.hwnd;
+
+    create_child(parent, static_class(), "", 0, WINDOW_EX_STYLE(0), id::STATUS);
+    create_child(parent, button_class(), "自动上屏: 开", BS_PUSHBUTTON as u32, WINDOW_EX_STYLE(0), id::BTN_TOGGLE_INJECT);
+    create_child(parent, button_class(), "回车: 关", BS_PUSHBUTTON as u32, WINDOW_EX_STYLE(0), id::BTN_TOGGLE_ENTER);
+
+    create_child(parent, WC_TABCONTROLW, "", 0, WINDOW_EX_STYLE(0), id::TABS);
+    if let Some(tabs) = ui.child(id::TABS) {
+        for (i, title) in TAB_TITLES.iter().enumerate() {
+            let mut text: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: windows::core::PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(tabs, TCM_INSERTITEMW, WPARAM(i), LPARAM(&item as *const TCITEMW as isize));
+            }
+        }
+        unsafe {
+            SendMessageW(tabs, TCM_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    let mut monitor = Vec::new();
+    let mut models = Vec::new();
+    let mut params = Vec::new();
+
+    // ---- monitor
+    monitor.push(create_child(parent, static_class(), "", 0, WINDOW_EX_STYLE(0), id::MON_DEVICES));
+    monitor.push(create_child(parent, static_class(), "", 0, WINDOW_EX_STYLE(0), id::MON_METER));
+    monitor.push(create_child(parent, static_class(), "", 0, WINDOW_EX_STYLE(0), id::MON_LAST));
+    monitor.push(create_child(
+        parent,
+        WC_LISTVIEWW,
+        "",
+        LVS_REPORT | LVS_SHOWSELALWAYS,
+        WS_EX_CLIENTEDGE,
+        id::MON_HISTORY,
+    ));
+    monitor.push(create_child(
+        parent,
+        edit_class(),
+        "",
+        MULTILINE | WS_VSCROLL.0 | WS_BORDER.0,
+        WS_EX_CLIENTEDGE,
+        id::MON_TEXT,
+    ));
+    for (ctrl, text) in [
+        (id::MON_BTN_MIC, "本机测试麦"),
+        (id::MON_BTN_WAV, "导入 WAV"),
+        (id::MON_BTN_EXPORT, "导出微调样本"),
+        (id::MON_BTN_CLEAR, "清空历史"),
+        (id::MON_BTN_COPY, "复制文本"),
+        (id::MON_BTN_PLAY, "回放原声"),
+        (id::MON_BTN_RERUN, "重跑转写"),
+        (id::MON_BTN_SAVE, "保存修正"),
+    ] {
+        monitor.push(create_child(parent, button_class(), text, BS_PUSHBUTTON as u32, WINDOW_EX_STYLE(0), ctrl));
+    }
+
+    // ---- models
+    models.push(create_child(
+        parent,
+        WC_LISTVIEWW,
+        "",
+        LVS_REPORT | LVS_SHOWSELALWAYS,
+        WS_EX_CLIENTEDGE,
+        id::MOD_LIST,
+    ));
+    models.push(create_child(parent, static_class(), "", 0, WINDOW_EX_STYLE(0), id::MOD_STATUS));
+    models.push(create_child(parent, edit_class(), "", WS_BORDER.0, WINDOW_EX_STYLE(0), id::MOD_NOTE));
+    for (ctrl, text) in [
+        (id::MOD_BTN_START, "启动服务"),
+        (id::MOD_BTN_STOP, "停止服务"),
+        (id::MOD_BTN_RESTART, "重启服务"),
+        (id::MOD_BTN_IMPORT, "导入模型…"),
+        (id::MOD_BTN_SAVE_NOTE, "保存备注"),
+    ] {
+        models.push(create_child(parent, button_class(), text, BS_PUSHBUTTON as u32, WINDOW_EX_STYLE(0), ctrl));
+    }
+
+    // ---- parameters
+    for (i, text) in ["语种", "温度", "best_of", "beam_size", "线程", "静音 RMS", "最短语音(s)", "最大增益"]
+        .iter()
+        .enumerate()
+    {
+        params.push(create_child(
+            parent,
+            static_class(),
+            text,
+            0,
+            WINDOW_EX_STYLE(0),
+            id::PAR_LABEL + i as i32,
+        ));
+    }
+    params.push(create_child(parent, combo_class(), "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0, WINDOW_EX_STYLE(0), id::PAR_LANG));
+    if let Some(h) = ui.child(id::PAR_LANG) {
+        for lang in ["zh", "en", "auto"] {
+            let w = wide(lang);
+            unsafe {
+                SendMessageW(h, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+            }
+        }
+    }
+    for (ctrl, text) in [
+        (id::PAR_TEMP, "0.0"),
+        (id::PAR_BEST_OF, "2"),
+        (id::PAR_BEAM, "-1"),
+        (id::PAR_THREADS, "6"),
+        (id::PAR_RMS, "0.012"),
+        (id::PAR_MINVOICE, "0.40"),
+        (id::PAR_MAXGAIN, "6.0"),
+    ] {
+        params.push(create_child(parent, edit_class(), text, WS_BORDER.0, WINDOW_EX_STYLE(0), ctrl));
+    }
+    params.push(create_child(parent, button_class(), "远场归一化", BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), id::PAR_NORM));
+    params.push(create_child(parent, button_class(), "禁温度回退 -nf", BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), id::PAR_NF));
+    params.push(create_child(parent, button_class(), "应用术语修正", BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0), id::PAR_CORRECT));
+    params.push(create_child(parent, edit_class(), "", MULTILINE | WS_VSCROLL.0 | WS_BORDER.0, WS_EX_CLIENTEDGE, id::PAR_PROMPT));
+    params.push(create_child(parent, edit_class(), "", MULTILINE | WS_VSCROLL.0 | WS_BORDER.0, WS_EX_CLIENTEDGE, id::PAR_TERMS));
+    params.push(create_child(parent, combo_class(), "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0, WINDOW_EX_STYLE(0), id::PAR_PRESET));
+    for (ctrl, text) in [
+        (id::PAR_BTN_APPLY, "应用参数"),
+        (id::PAR_BTN_SAVE_PRESET, "保存预设"),
+        (id::PAR_BTN_RESET, "恢复默认"),
+    ] {
+        params.push(create_child(parent, button_class(), text, BS_PUSHBUTTON as u32, WINDOW_EX_STYLE(0), ctrl));
+    }
+
+    ui.tab_controls = [
+        monitor.into_iter().flatten().collect(),
+        models.into_iter().flatten().collect(),
+        params.into_iter().flatten().collect(),
+    ];
+
+    if let Some(h) = ui.child(id::MON_HISTORY) {
+        unsafe {
+            SendMessageW(h, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), LPARAM(LVS_EX_FULLROWSELECT as isize));
+        }
+        add_columns(h, &HISTORY_COLUMNS);
+    }
+    if let Some(h) = ui.child(id::MOD_LIST) {
+        unsafe {
+            SendMessageW(h, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), LPARAM(LVS_EX_FULLROWSELECT as isize));
+        }
+        add_columns(h, &[("模型", 290), ("大小", 76), ("备注", 130)]);
+    }
+
+    apply_font(ui);
+    show_tab(ui);
+}
+
+fn add_columns(list: HWND, cols: &[(&str, i32)]) {
+    for (i, (title, width)) in cols.iter().enumerate() {
+        let mut text: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let col = LVCOLUMNW {
+            mask: LVCOLUMNW_MASK(LVCF_TEXT.0 | LVCF_WIDTH.0 | LVCF_FMT.0),
+            fmt: LVCFMT_LEFT,
+            cx: *width,
+            pszText: windows::core::PWSTR(text.as_mut_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(list, LVM_INSERTCOLUMNW, WPARAM(i), LPARAM(&col as *const LVCOLUMNW as isize));
+        }
+    }
+}
+
+fn all_control_ids() -> Vec<i32> {
+    let mut v = vec![
+        id::STATUS, id::BTN_TOGGLE_INJECT, id::BTN_TOGGLE_ENTER, id::TABS, id::MON_DEVICES,
+        id::MON_METER, id::MON_LAST, id::MON_HISTORY, id::MON_TEXT, id::MON_BTN_COPY,
+        id::MON_BTN_PLAY, id::MON_BTN_RERUN, id::MON_BTN_SAVE, id::MON_BTN_EXPORT,
+        id::MON_BTN_CLEAR, id::MON_BTN_MIC, id::MON_BTN_WAV, id::MOD_LIST, id::MOD_NOTE,
+        id::MOD_BTN_START, id::MOD_BTN_STOP, id::MOD_BTN_RESTART, id::MOD_BTN_IMPORT,
+        id::MOD_BTN_SAVE_NOTE, id::MOD_STATUS, id::PAR_LANG, id::PAR_TEMP, id::PAR_BEST_OF,
+        id::PAR_BEAM, id::PAR_THREADS, id::PAR_NF, id::PAR_RMS, id::PAR_MINVOICE, id::PAR_NORM,
+        id::PAR_MAXGAIN, id::PAR_PROMPT, id::PAR_TERMS, id::PAR_PRESET, id::PAR_BTN_APPLY,
+        id::PAR_BTN_SAVE_PRESET, id::PAR_BTN_RESET, id::PAR_CORRECT,
+    ];
+    v.extend((0..8).map(|i| id::PAR_LABEL + i));
+    v
+}
+
+fn apply_font(ui: &Ui) {
+    for ctrl in all_control_ids() {
+        if let Some(h) = ui.child(ctrl) {
+            unsafe {
+                SendMessageW(h, WM_SETFONT, WPARAM(ui.font.0 as usize), LPARAM(1));
+            }
+        }
+    }
+}
+
+pub fn make_font(dpi: u32) -> windows::Win32::Graphics::Gdi::HFONT {
+    let face = wide("Microsoft YaHei UI");
+    unsafe {
+        CreateFontW(
+            -scale(13, dpi),
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET.0 as u32,
+            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS.0 as u32,
+            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS.0 as u32,
+            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY.0 as u32,
+            windows::Win32::Graphics::Gdi::DEFAULT_PITCH.0 as u32,
+            pcwstr(&face),
+        )
+    }
+}
+
+// ---------------------------------------------------------------- refresh
+
+fn refresh_status(ui: &Ui) {
+    let st = &ui.state;
+    let engine = st.engine.status();
+    let dev = st.device_snapshot();
+    let lv = st.level();
+
+    let dot = if engine.running { "●就绪" } else { "○停止" };
+    let model = if engine.model.is_empty() {
+        "未选模型"
+    } else {
+        &engine.model
+    };
+    let cfg_warn = if st.config_error().is_some() { " ·配置有误" } else { "" };
+    // A STATIC control clips rather than wraps, and this label shares its row
+    // with nothing, so the text is kept to one short line.
+    let text = format!(
+        "{dot} · {model} · 设备{}/{} · {}{}",
+        dev.active,
+        dev.sessions.len(),
+        if lv.phase.is_empty() { "空闲" } else { &lv.phase },
+        cfg_warn,
+    );
+    ui.set_text(id::STATUS, &text);
+    ui.set_text(
+        id::BTN_TOGGLE_INJECT,
+        if st.toggles.auto_inject() { "自动上屏: 开" } else { "自动上屏: 关" },
+    );
+    ui.set_text(
+        id::BTN_TOGGLE_ENTER,
+        if st.toggles.auto_enter() { "回车: 开" } else { "回车: 关" },
+    );
+
+    // Monitor tab live text.
+    //
+    // These are STATIC controls, which do not word-wrap by default: a long line
+    // is simply clipped. Every line below is therefore kept short, and the
+    // multi-line fields are built with explicit newlines that fit the height
+    // the layout gives them.
+    let devices = crate::net::device_lines(st);
+    let device_line = if dev.sessions.is_empty() {
+        "设备: 暂无（可用「本机测试麦」或「导入 WAV」）".to_string()
+    } else {
+        format!("设备 {}/{}: {}", dev.active, dev.sessions.len(), devices.join("  |  "))
+    };
+    ui.set_text(id::MON_DEVICES, &device_line);
+    let bars = (lv.rms.clamp(0.0, 1.0) * 16.0) as usize;
+    ui.set_text(
+        id::MON_METER,
+        &format!("电平 {}{}", "#".repeat(bars), "-".repeat(16 - bars)),
+    );
+    let last = st.last_inject();
+    ui.set_text(
+        id::MON_LAST,
+        &format!(
+            "最近: {}\n监听 {}:{} · {}",
+            if last.is_empty() { "（尚无识别结果）" } else { &last },
+            crate::net::lan_address(),
+            st.config().listen_port,
+            if engine.running {
+                format!("端口 {} · {}", engine.port, engine.started_label)
+            } else if engine.last_error.is_empty() {
+                "服务未启动".to_string()
+            } else {
+                engine.last_error.clone()
+            },
+        ),
+    );
+
+    // Model tab status.
+    if ui.tab == 1 {
+        let vram = engine::format_vram(engine::gpu_memory());
+        ui.set_text(
+            id::MOD_STATUS,
+            &format!(
+                "{}\n端口 {} · {} · {}",
+                if engine.running { "服务运行中" } else { "服务已停止" },
+                engine.port,
+                if engine.model.is_empty() { "未选模型" } else { &engine.model },
+                vram
+            ),
+        );
+    }
+}
+
+fn refresh_history(ui: &Ui) {
+    let Some(list) = ui.child(id::MON_HISTORY) else {
+        return;
+    };
+    unsafe {
+        SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+    }
+    let records = ui.state.store.list();
+    for (i, rec) in records.iter().enumerate() {
+        let cells = [
+            rec.time_label(),
+            rec.origin.clone(),
+            crate::audio::format_duration(rec.audio_ms),
+            format!("{}ms", rec.elapsed_ms),
+            if rec.err.is_empty() {
+                rec.text.replace(['\r', '\n'], " ")
+            } else {
+                format!("[失败] {}", rec.err.replace(['\r', '\n'], " "))
+            },
+        ];
+        insert_row(list, i, &cells, rec.id);
+    }
+}
+
+fn insert_row(list: HWND, index: usize, cells: &[String], record_id: u64) {
+    let mut first: Vec<u16> = cells[0].encode_utf16().chain(std::iter::once(0)).collect();
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: index as i32,
+        iSubItem: 0,
+        pszText: windows::core::PWSTR(first.as_mut_ptr()),
+        lParam: LPARAM(record_id as isize),
+        ..Default::default()
+    };
+    let row = unsafe {
+        SendMessageW(list, LVM_INSERTITEMW, WPARAM(0), LPARAM(&item as *const LVITEMW as isize)).0
+    };
+    if row < 0 {
+        return;
+    }
+    for (sub, text) in cells.iter().enumerate().skip(1) {
+        let mut buf: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let sub_item = LVITEMW {
+            iSubItem: sub as i32,
+            pszText: windows::core::PWSTR(buf.as_mut_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_SETITEMTEXTW,
+                WPARAM(row as usize),
+                LPARAM(&sub_item as *const LVITEMW as isize),
+            );
+        }
+    }
+}
+
+fn refresh_models(ui: &mut Ui) {
+    let cfg = ui.state.config();
+    let dir = std::path::PathBuf::from(&cfg.model_dir);
+    let mut models = engine::scan_models(&dir).unwrap_or_default();
+    // Notes live in the config so they survive a restart.
+    for m in models.iter_mut() {
+        if let Some(n) = cfg.presets.iter().find(|p| p.name == format!("note:{}", m.name)) {
+            m.note = n.initial_prompt.clone();
+        }
+    }
+    ui.models = models;
+
+    let Some(list) = ui.child(id::MOD_LIST) else {
+        return;
+    };
+    unsafe {
+        SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+    }
+    for (i, m) in ui.models.iter().enumerate() {
+        insert_row(list, i, &[m.name.clone(), m.size_label(), m.note.clone()], i as u64);
+    }
+}
+
+fn selected_model_index(ui: &Ui) -> Option<usize> {
+    let list = ui.child(id::MOD_LIST)?;
+    let sel = unsafe {
+        SendMessageW(
+            list,
+            windows::Win32::UI::Controls::LVM_GETNEXTITEM,
+            WPARAM(usize::MAX),
+            LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize),
+        )
+        .0
+    };
+    if sel < 0 {
+        None
+    } else {
+        Some(sel as usize)
+    }
+}
+
+fn selected_record_id(ui: &Ui) -> Option<u64> {
+    let list = ui.child(id::MON_HISTORY)?;
+    let sel = unsafe {
+        SendMessageW(
+            list,
+            windows::Win32::UI::Controls::LVM_GETNEXTITEM,
+            WPARAM(usize::MAX),
+            LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize),
+        )
+        .0
+    };
+    if sel < 0 {
+        return None;
+    }
+    ui.state.store.list().get(sel as usize).map(|r| r.id)
+}
+
+fn load_config_into_controls(ui: &Ui) {
+    let cfg = ui.state.config();
+    let lang_index = match cfg.asr.language.as_str() {
+        "en" => 1,
+        "auto" => 2,
+        _ => 0,
+    };
+    ui.combo_set(id::PAR_LANG, lang_index);
+    ui.set_text(id::PAR_TEMP, &format!("{:.2}", cfg.asr.temperature));
+    ui.set_text(id::PAR_BEST_OF, &cfg.asr.best_of.to_string());
+    ui.set_text(id::PAR_BEAM, &cfg.asr.beam_size.to_string());
+    ui.set_text(id::PAR_THREADS, &cfg.asr.threads.to_string());
+    ui.set_text(id::PAR_RMS, &format!("{:.4}", cfg.asr.silence_rms));
+    ui.set_text(id::PAR_MINVOICE, &format!("{:.2}", cfg.asr.min_voice_seconds));
+    ui.set_text(id::PAR_MAXGAIN, &format!("{:.1}", cfg.asr.max_gain));
+    ui.set_checked(id::PAR_NORM, cfg.asr.normalize);
+    ui.set_checked(id::PAR_NF, cfg.asr.no_fallback);
+    ui.set_checked(id::PAR_CORRECT, cfg.asr.apply_corrections);
+    ui.set_text(id::PAR_PROMPT, &cfg.asr.initial_prompt);
+    ui.set_text(id::PAR_TERMS, &correct::format_rules(&cfg.corrections));
+
+    if let Some(h) = ui.child(id::PAR_PRESET) {
+        for p in &cfg.presets {
+            let w = wide(&p.name);
+            unsafe {
+                SendMessageW(h, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+            }
+        }
+        unsafe {
+            SendMessageW(h, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+fn on_command(ui: &mut Ui, ctrl: i32, _code: u32) {
+    match ctrl {
+        id::BTN_TOGGLE_INJECT => {
+            let next = !ui.state.toggles.auto_inject();
+            ui.state.toggles.set_auto_inject(next);
+            let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            refresh_status(ui);
+        }
+        id::BTN_TOGGLE_ENTER => {
+            let next = !ui.state.toggles.auto_enter();
+            ui.state.toggles.set_auto_enter(next);
+            let _ = ui.state.mutate_config(|c| c.auto_enter = next);
+            refresh_status(ui);
+        }
+        id::MON_BTN_MIC => toggle_mic(ui),
+        id::MON_BTN_WAV => import_wav(ui),
+        id::MON_BTN_EXPORT => export_samples(ui),
+        id::MON_BTN_CLEAR => {
+            ui.state.store.clear();
+            refresh_history(ui);
+        }
+        id::MON_BTN_COPY => copy_selected(ui),
+        id::MON_BTN_PLAY => play_selected(ui),
+        id::MON_BTN_RERUN => rerun_selected(ui),
+        id::MON_BTN_SAVE => save_correction(ui),
+        id::MOD_BTN_START => start_engine(ui),
+        id::MOD_BTN_STOP => {
+            let _ = ui.state.engine.stop();
+            refresh_status(ui);
+        }
+        id::MOD_BTN_RESTART => restart_engine(ui),
+        id::MOD_BTN_IMPORT => import_model(ui),
+        id::MOD_BTN_SAVE_NOTE => save_note(ui),
+        id::PAR_BTN_APPLY => apply_params(ui),
+        id::PAR_BTN_SAVE_PRESET => save_preset(ui),
+        id::PAR_BTN_RESET => {
+            let cfg = crate::config::Config::default();
+            let _ = ui.state.set_config(cfg);
+            load_config_into_controls(ui);
+        }
+        id::PAR_PRESET => load_preset(ui),
+        _ => {}
+    }
+}
+
+/// Applies the selected preset's decode settings to the parameter fields.
+/// Nothing is persisted until "应用参数" is pressed, so browsing presets never
+/// silently rewrites config.toml.
+fn load_preset(ui: &mut Ui) {
+    let Some(h) = ui.child(id::PAR_PRESET) else {
+        return;
+    };
+    let sel = unsafe { SendMessageW(h, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+    if sel < 0 {
+        return;
+    }
+    let cfg = ui.state.config();
+    let Some(preset) = cfg.presets.get(sel as usize) else {
+        return;
+    };
+    if preset.name.starts_with("note:") {
+        // Model notes share the preset table but are not decode settings.
+        return;
+    }
+    let lang_index = match preset.language.as_str() {
+        "en" => 1,
+        "auto" => 2,
+        _ => 0,
+    };
+    ui.combo_set(id::PAR_LANG, lang_index);
+    ui.set_text(id::PAR_TEMP, &format!("{:.2}", preset.temperature));
+    ui.set_text(id::PAR_BEST_OF, &preset.best_of.to_string());
+    ui.set_text(id::PAR_BEAM, &preset.beam_size.to_string());
+    ui.set_checked(id::PAR_NF, preset.no_fallback);
+    ui.set_text(id::PAR_PROMPT, &preset.initial_prompt);
+    ui.state
+        .set_last_inject(format!("已载入预设「{}」，按「应用参数」生效", preset.name));
+}
+
+fn toggle_mic(ui: &mut Ui) {
+    if ui.mic.is_some() {
+        let pcm = ui.mic.as_mut().map(|m| m.end()).unwrap_or_default();
+        ui.mic = None;
+        ui.set_text(id::MON_BTN_MIC, "本机测试麦");
+        if pcm.is_empty() {
+            ui.state.set_last_inject("本机录音为空");
+            return;
+        }
+        let state = ui.state.clone();
+        std::thread::spawn(move || {
+            let pipe = crate::pipeline::Pipeline::new(state.clone());
+            pipe.run(&pcm, crate::win::mic::SAMPLE_RATE, crate::win::mic::CHANNELS, "mic", "本机麦克风");
+            state.notify(Notify::History);
+        });
+        return;
+    }
+
+    if !crate::win::mic::mic_available() {
+        ui.state
+            .set_last_inject("系统没有可用的录音设备（本机测试麦不可用，可改用「导入 WAV」）");
+        return;
+    }
+
+    match crate::win::mic::MicCapture::start() {
+        Ok(mut cap) => match cap.begin() {
+            Ok(_) => {
+                ui.mic = Some(cap);
+                ui.set_text(id::MON_BTN_MIC, "停止录音");
+                ui.state.set_last_inject("本机录音中…再点一次结束");
+            }
+            Err(e) => ui.state.set_last_inject(e),
+        },
+        Err(e) => ui.state.set_last_inject(e),
+    }
+}
+
+fn import_wav(ui: &mut Ui) {
+    let Some(path) = crate::win::dialog::pick_wav(ui.hwnd) else {
+        return;
+    };
+    let state = ui.state.clone();
+    std::thread::spawn(move || {
+        let pipe = crate::pipeline::Pipeline::new(state.clone());
+        match pipe.run_wav_file(std::path::Path::new(&path)) {
+            Ok(out) if out.skipped => state.set_last_inject(out.reason),
+            Ok(_) => {}
+            Err(e) => state.set_last_inject(e),
+        }
+        state.notify(Notify::History);
+    });
+}
+
+fn export_samples(ui: &mut Ui) {
+    let cfg = ui.state.config();
+    let dir = cfg.export_dir();
+    match crate::store::export_samples(&dir, &ui.state.store.list()) {
+        Ok(report) => ui.state.set_last_inject(format!(
+            "已导出 {} 条样本到 {}",
+            report.samples,
+            report.dir.display()
+        )),
+        Err(e) => ui.state.set_last_inject(e),
+    }
+}
+
+fn copy_selected(ui: &mut Ui) {
+    let Some(id) = selected_record_id(ui) else {
+        ui.state.set_last_inject("先在历史里选一条记录");
+        return;
+    };
+    let Some(rec) = ui.state.store.get(id) else {
+        return;
+    };
+    if crate::win::inject::write_text(ui.hwnd, &rec.text) {
+        ui.state.set_last_inject("已复制到剪贴板");
+    } else {
+        ui.state.set_last_inject("复制失败：剪贴板被占用");
+    }
+}
+
+fn play_selected(ui: &mut Ui) {
+    let Some(id) = selected_record_id(ui) else {
+        ui.state.set_last_inject("先在历史里选一条记录");
+        return;
+    };
+    let Some(rec) = ui.state.store.get(id) else {
+        return;
+    };
+    let pcm = rec.pcm.clone();
+    std::thread::spawn(move || {
+        let _ = crate::win::mic::play_pcm(&pcm, rec.rate, rec.channels);
+    });
+}
+
+fn rerun_selected(ui: &mut Ui) {
+    let Some(id) = selected_record_id(ui) else {
+        ui.state.set_last_inject("先在历史里选一条记录");
+        return;
+    };
+    let state = ui.state.clone();
+    std::thread::spawn(move || {
+        let pipe = crate::pipeline::Pipeline::new(state.clone());
+        match pipe.rerun(id) {
+            Ok(rec) => state.set_last_inject(format!("重跑: {}", rec.text)),
+            Err(e) => state.set_last_inject(e),
+        }
+        state.notify(Notify::History);
+    });
+}
+
+fn save_correction(ui: &mut Ui) {
+    let Some(id) = selected_record_id(ui) else {
+        ui.state.set_last_inject("先在历史里选一条记录");
+        return;
+    };
+    let text = ui.text(id::MON_TEXT);
+    if ui.state.store.set_text(id, &text) {
+        ui.state.set_last_inject("修正已保存，可导出为微调样本");
+        refresh_history(ui);
+    }
+}
+
+fn start_engine(ui: &mut Ui) {
+    let cfg = ui.state.config();
+    let Some(idx) = selected_model_index(ui) else {
+        ui.state.set_last_inject("先在列表里选一个模型");
+        return;
+    };
+    let Some(model) = ui.models.get(idx).cloned() else {
+        return;
+    };
+    let exe = std::path::PathBuf::from(&cfg.whisper_exe);
+    let settings = cfg.asr.clone();
+    let engine = ui.state.engine.clone();
+    let state = ui.state.clone();
+
+    std::thread::spawn(move || {
+        match engine.start(&exe, &model, &settings) {
+            Ok(()) => {
+                state.set_last_inject(format!("正在加载 {} …", model.name));
+                let ready = engine.wait_ready(std::time::Duration::from_secs(120));
+                state.set_last_inject(if ready {
+                    format!("ASR 服务就绪: {}", model.name)
+                } else {
+                    "ASR 服务启动超时".into()
+                });
+            }
+            Err(e) => state.set_last_inject(e),
+        }
+        state.notify(Notify::Status);
+    });
+    ui.state.set_last_inject("正在启动 ASR 服务…");
+}
+
+fn restart_engine(ui: &mut Ui) {
+    let cfg = ui.state.config();
+    let Some(idx) = selected_model_index(ui) else {
+        ui.state.set_last_inject("先在列表里选一个模型");
+        return;
+    };
+    let Some(model) = ui.models.get(idx).cloned() else {
+        return;
+    };
+    let exe = std::path::PathBuf::from(&cfg.whisper_exe);
+    let settings = cfg.asr.clone();
+    let engine = ui.state.engine.clone();
+    let state = ui.state.clone();
+    std::thread::spawn(move || {
+        match engine.restart(&exe, &model, &settings) {
+            Ok(()) => {
+                let ready = engine.wait_ready(std::time::Duration::from_secs(120));
+                state.set_last_inject(if ready { "ASR 服务已重启".to_string() } else { "重启超时".to_string() });
+            }
+            Err(e) => state.set_last_inject(e),
+        }
+        state.notify(Notify::Status);
+    });
+}
+
+fn import_model(ui: &mut Ui) {
+    let Some(src) = crate::win::dialog::pick_model(ui.hwnd) else {
+        return;
+    };
+    let cfg = ui.state.config();
+    let dir = std::path::PathBuf::from(&cfg.model_dir);
+    match engine::import_model(std::path::Path::new(&src), &dir) {
+        Ok(dest) => {
+            ui.state
+                .set_last_inject(format!("已导入 {}", dest.display()));
+            refresh_models(ui);
+        }
+        Err(e) => ui.state.set_last_inject(e),
+    }
+}
+
+fn save_note(ui: &mut Ui) {
+    let Some(idx) = selected_model_index(ui) else {
+        ui.state.set_last_inject("先在列表里选一个模型");
+        return;
+    };
+    let Some(model) = ui.models.get(idx).cloned() else {
+        return;
+    };
+    let note = ui.text(id::MOD_NOTE);
+    let key = format!("note:{}", model.name);
+    let result = ui.state.mutate_config(|c| {
+        if let Some(p) = c.presets.iter_mut().find(|p| p.name == key) {
+            p.initial_prompt = note.clone();
+        } else {
+            c.presets.push(crate::config::Preset {
+                name: key,
+                initial_prompt: note.clone(),
+                ..Default::default()
+            });
+        }
+    });
+    match result {
+        Ok(()) => {
+            ui.state.set_last_inject("备注已保存");
+            refresh_models(ui);
+        }
+        Err(e) => ui.state.set_last_inject(e),
+    }
+}
+
+fn parse_f32(text: &str, fallback: f32) -> f32 {
+    text.trim().parse::<f32>().unwrap_or(fallback)
+}
+
+fn parse_i32(text: &str, fallback: i32) -> i32 {
+    text.trim().parse::<i32>().unwrap_or(fallback)
+}
+
+fn parse_u32(text: &str, fallback: u32) -> u32 {
+    text.trim().parse::<u32>().unwrap_or(fallback)
+}
+
+fn apply_params(ui: &mut Ui) {
+    let lang = match ui.combo_index(id::PAR_LANG) {
+        1 => "en",
+        2 => "auto",
+        _ => "zh",
+    }
+    .to_string();
+    let temperature = parse_f32(&ui.text(id::PAR_TEMP), 0.0);
+    let best_of = parse_u32(&ui.text(id::PAR_BEST_OF), 2);
+    let beam_size = parse_i32(&ui.text(id::PAR_BEAM), -1);
+    let threads = parse_u32(&ui.text(id::PAR_THREADS), 6);
+    let rms = parse_f32(&ui.text(id::PAR_RMS), crate::audio::SILENCE_RMS);
+    let min_voice = parse_f32(&ui.text(id::PAR_MINVOICE), crate::audio::MIN_VOICE_SECONDS);
+    let max_gain = parse_f32(&ui.text(id::PAR_MAXGAIN), crate::audio::MAX_GAIN);
+    let normalize = ui.checked(id::PAR_NORM);
+    let no_fallback = ui.checked(id::PAR_NF);
+    let apply_corrections = ui.checked(id::PAR_CORRECT);
+    let prompt = ui.text(id::PAR_PROMPT);
+    let terms = correct::parse_rules(&ui.text(id::PAR_TERMS));
+
+    let result = ui.state.mutate_config(|c| {
+        c.asr.language = lang;
+        c.asr.temperature = temperature;
+        c.asr.best_of = best_of;
+        c.asr.beam_size = beam_size;
+        c.asr.threads = threads;
+        c.asr.silence_rms = rms;
+        c.asr.min_voice_seconds = min_voice;
+        c.asr.max_gain = max_gain;
+        c.asr.normalize = normalize;
+        c.asr.no_fallback = no_fallback;
+        c.asr.apply_corrections = apply_corrections;
+        c.asr.initial_prompt = prompt;
+        if !terms.is_empty() {
+            c.corrections = terms;
+        }
+    });
+    match result {
+        Ok(()) => {
+            let cfg = ui.state.config();
+            ui.state.engine.set_port(cfg.whisper_port);
+            ui.state.set_last_inject(
+                "参数已保存到 config.toml；语种/-nf 等启动参数在「重启服务」后生效".to_string(),
+            );
+            refresh_status(ui);
+        }
+        Err(e) => ui.state.set_last_inject(e),
+    }
+}
+
+fn save_preset(ui: &mut Ui) {
+    let name = format!("预设 {}", ui.state.config().presets.len() + 1);
+    let result = ui.state.mutate_config(|c| {
+        let preset = c.asr.to_preset(&name);
+        c.presets.push(preset);
+    });
+    match result {
+        Ok(()) => {
+            ui.state.set_last_inject(format!("已保存预设「{name}」"));
+            load_config_into_controls(ui);
+        }
+        Err(e) => ui.state.set_last_inject(e),
+    }
+}
+
+fn on_tray_menu(ui: &mut Ui) {
+    let Some(tray) = ui.tray.as_ref() else {
+        return;
+    };
+    let cmd = tray.popup_menu(ui.state.toggles.auto_inject(), ui.state.engine.status().running);
+    match cmd {
+        id::TRAY_OPEN => show_main_window(ui),
+        id::TRAY_TOGGLE_INJECT => {
+            let next = !ui.state.toggles.auto_inject();
+            ui.state.toggles.set_auto_inject(next);
+            let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            refresh_status(ui);
+        }
+        id::TRAY_TOGGLE_ENGINE => {
+            if ui.state.engine.status().running {
+                let _ = ui.state.engine.stop();
+            } else {
+                start_engine(ui);
+            }
+            refresh_status(ui);
+        }
+        id::TRAY_QUIT => unsafe {
+            let _ = DestroyWindow(ui.hwnd);
+        },
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- message loop
+
+pub fn run_message_loop() {
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+pub fn attach_tray(ui: &mut Ui) {
+    let tray = crate::win::tray::Tray::add(ui.hwnd, app_icon(), "AgentDeck 语音输入法");
+    ui.tray = Some(tray);
+}
+
+/// Engine manager used before the window exists.
+pub fn make_engine(port: u16) -> Arc<EngineManager> {
+    EngineManager::new(port)
+}

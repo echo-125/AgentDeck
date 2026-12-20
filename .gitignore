@@ -18,3 +18,14 @@ desktop-asr/*.log
 desktop-asr/selftest.wavdesktop-asr/mkwav.exe
 desktop-asr/vmstream.exe
 desktop-asr/*.wav
+
+# Rust desktop IME build output
+desktop-ime/target/
+desktop-ime/finetune/
+.fixtures/
+.ptc-repl-*.js
+
+# iOS 6 app/tweak build output
+ios6-app/.theos/
+ios6-tweak/.theos/
+ios6-tweak/cli/.theos/

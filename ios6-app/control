@@ -1,0 +1,9 @@
+Package: com.he2000.agentdeck
+Name: AgentDeck
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: 局域网语音输入法 iOS 6 客户端（录音 → PC 识别 → 光标上屏）
+Maintainer: he2000
+Author: he2000
+Section: Applications
+Depends: firmware (>= 6.0)

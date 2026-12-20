@@ -1,0 +1,485 @@
+//! WAV container helpers plus the energy gate that keeps whisper from being
+//! called on silence.
+//!
+//! The thresholds and the trim/normalise policy are ported from the accepted
+//! PoC (`desktop-asr/wav.go`) so transcripts stay comparable across versions.
+
+pub const WAV_HEADER_SIZE: usize = 44;
+
+/// Wraps raw little-endian PCM in a canonical 44-byte RIFF header.
+pub fn pcm_to_wav(pcm: &[u8], rate: u32, channels: u16, bits: u16) -> Vec<u8> {
+    let rate = if rate == 0 { 16_000 } else { rate };
+    let channels = if channels == 0 { 1 } else { channels };
+    let bits = if bits == 0 { 16 } else { bits };
+    let block_align = channels * bits / 8;
+    let byte_rate = rate * block_align as u32;
+
+    let mut out = vec![0u8; WAV_HEADER_SIZE + pcm.len()];
+    out[0..4].copy_from_slice(b"RIFF");
+    out[4..8].copy_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out[8..12].copy_from_slice(b"WAVE");
+    out[12..16].copy_from_slice(b"fmt ");
+    out[16..20].copy_from_slice(&16u32.to_le_bytes());
+    out[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    out[22..24].copy_from_slice(&channels.to_le_bytes());
+    out[24..28].copy_from_slice(&rate.to_le_bytes());
+    out[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    out[32..34].copy_from_slice(&block_align.to_le_bytes());
+    out[34..36].copy_from_slice(&bits.to_le_bytes());
+    out[36..40].copy_from_slice(b"data");
+    out[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out[44..].copy_from_slice(pcm);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WavInfo {
+    pub rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+    pub data_offset: usize,
+    pub data_len: usize,
+}
+
+impl WavInfo {
+    pub fn data<'a>(&self, wav: &'a [u8]) -> &'a [u8] {
+        let end = (self.data_offset + self.data_len).min(wav.len());
+        &wav[self.data_offset..end]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadWav;
+
+impl std::fmt::Display for BadWav {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not a RIFF/WAVE file")
+    }
+}
+
+impl std::error::Error for BadWav {}
+
+/// Walks the chunk list instead of assuming a canonical 44-byte header, because
+/// files exported by other tools carry `LIST`/`fact` chunks in between.
+pub fn wav_info(wav: &[u8]) -> Result<WavInfo, BadWav> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err(BadWav);
+    }
+    let mut rate = 0u32;
+    let mut channels = 0u16;
+    let mut bits = 0u16;
+    let mut data_offset = 0usize;
+    let mut data_len = 0usize;
+    let mut saw_data = false;
+
+    let mut pos = 12usize;
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            wav[pos + 4],
+            wav[pos + 5],
+            wav[pos + 6],
+            wav[pos + 7],
+        ]) as usize;
+        let body = pos + 8;
+        if body > wav.len() {
+            break;
+        }
+        match id {
+            b"fmt " => {
+                if body + 16 > wav.len() {
+                    return Err(BadWav);
+                }
+                channels = u16::from_le_bytes([wav[body + 2], wav[body + 3]]);
+                rate = u32::from_le_bytes([
+                    wav[body + 4],
+                    wav[body + 5],
+                    wav[body + 6],
+                    wav[body + 7],
+                ]);
+                bits = u16::from_le_bytes([wav[body + 14], wav[body + 15]]);
+            }
+            b"data" => {
+                data_offset = body;
+                data_len = size.min(wav.len() - body);
+                saw_data = true;
+            }
+            _ => {}
+        }
+        let mut next = body + size;
+        if size % 2 == 1 {
+            next += 1;
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+
+    if rate == 0 || channels == 0 || bits == 0 || !saw_data {
+        return Err(BadWav);
+    }
+    Ok(WavInfo { rate, channels, bits, data_offset, data_len })
+}
+
+pub fn pcm_duration_ms(pcm_len: usize, rate: u32, channels: u16, bits: u16) -> i64 {
+    let block = channels as u32 * bits as u32 / 8;
+    if block == 0 || rate == 0 {
+        return 0;
+    }
+    let frames = pcm_len as u64 / block as u64;
+    (frames * 1000 / rate as u64) as i64
+}
+
+// ---------------------------------------------------------------- preprocessing
+
+/// Per-frame gate, about -38 dBFS: above room noise, below normal speech.
+pub const SILENCE_RMS: f32 = 0.012;
+/// Shortest non-silent span worth transcribing.
+pub const MIN_VOICE_SECONDS: f32 = 0.40;
+/// Silence kept around the detected voice region so phonemes are not clipped.
+pub const TRIM_PAD_MS: u32 = 150;
+/// Analysis window for the energy gate.
+pub const FRAME_MS: u32 = 20;
+/// Peak aimed for when normalising quiet far-field input.
+pub const NORMALIZE_TARGET: f32 = 0.75;
+/// Only boost when the peak is below this fraction.
+pub const NORMALIZE_TRIGGER: f32 = 0.40;
+/// Cap on the boost so pure noise is never amplified into "speech".
+pub const MAX_GAIN: f32 = 6.0;
+
+/// Tunables the GUI exposes; defaults match the accepted PoC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateConfig {
+    pub silence_rms: f32,
+    pub min_voice_seconds: f32,
+    pub normalize: bool,
+    pub max_gain: f32,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        GateConfig {
+            silence_rms: SILENCE_RMS,
+            min_voice_seconds: MIN_VOICE_SECONDS,
+            normalize: true,
+            max_gain: MAX_GAIN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioStats {
+    pub input_ms: i64,
+    pub voice_ms: i64,
+    pub trimmed_ms: i64,
+    pub rms: f32,
+    pub peak: f32,
+    pub gain: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Preprocessed {
+    pub pcm: Vec<u8>,
+    pub stats: AudioStats,
+    pub skipped: bool,
+    pub reason: &'static str,
+}
+
+pub const REASON_SILENT: &str = "静音或过短已忽略";
+
+fn samples(pcm: &[u8]) -> Vec<i16> {
+    pcm.chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+fn samples_to_pcm(s: &[i16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for v in s {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn frame_rms(s: &[i16], from: usize, to: usize) -> f32 {
+    if to <= from {
+        return 0.0;
+    }
+    let sum: f64 = s[from..to]
+        .iter()
+        .map(|&v| {
+            let f = v as f64 / 32768.0;
+            f * f
+        })
+        .sum();
+    (sum / (to - from) as f64).sqrt() as f32
+}
+
+fn peak_abs(s: &[i16]) -> f32 {
+    s.iter().map(|&v| (v as f32 / 32768.0).abs()).fold(0.0, f32::max)
+}
+
+/// Trims leading/trailing silence, rejects near-silent or very short clips, and
+/// optionally applies gentle peak normalisation.
+pub fn preprocess(pcm: &[u8], rate: u32, channels: u16, bits: u16, cfg: GateConfig) -> Preprocessed {
+    let fallback = Preprocessed {
+        pcm: pcm.to_vec(),
+        stats: AudioStats::default(),
+        skipped: false,
+        reason: "",
+    };
+    if rate == 0 || channels == 0 || bits != 16 || pcm.len() < 2 {
+        return fallback;
+    }
+
+    let s = samples(pcm);
+    let frame_samples = ((rate as f32 * FRAME_MS as f32 / 1000.0) as usize) * channels as usize;
+    let frame_samples = frame_samples.max(channels as usize);
+    let frames = s.len() / frame_samples;
+    if frames == 0 {
+        return Preprocessed {
+            pcm: pcm.to_vec(),
+            stats: AudioStats::default(),
+            skipped: true,
+            reason: REASON_SILENT,
+        };
+    }
+
+    let mut first_voice: Option<usize> = None;
+    let mut last_voice = 0usize;
+    for f in 0..frames {
+        let from = f * frame_samples;
+        if frame_rms(&s, from, from + frame_samples) >= cfg.silence_rms {
+            first_voice.get_or_insert(f);
+            last_voice = f;
+        }
+    }
+    let voice_frames = first_voice.map(|first| last_voice - first + 1).unwrap_or(0);
+    let voice_ms = (voice_frames as u64 * FRAME_MS as u64) as i64;
+    let overall_rms = frame_rms(&s, 0, s.len());
+
+    let mut stats = AudioStats {
+        input_ms: pcm_duration_ms(pcm.len(), rate, channels, bits),
+        voice_ms,
+        trimmed_ms: 0,
+        rms: overall_rms,
+        peak: peak_abs(&s),
+        gain: 1.0,
+    };
+
+    let min_voice_ms = (cfg.min_voice_seconds * 1000.0) as i64;
+    let Some(first_voice) = first_voice else {
+        return Preprocessed {
+            pcm: Vec::new(),
+            stats,
+            skipped: true,
+            reason: REASON_SILENT,
+        };
+    };
+    if overall_rms < cfg.silence_rms || voice_ms < min_voice_ms {
+        return Preprocessed {
+            pcm: Vec::new(),
+            stats,
+            skipped: true,
+            reason: REASON_SILENT,
+        };
+    }
+
+    let pad_frames = ((rate as f32 * TRIM_PAD_MS as f32 / 1000.0) as usize / frame_samples).max(1);
+    let start_frame = first_voice.saturating_sub(pad_frames);
+    let end_frame = (last_voice + 1 + pad_frames).min(frames);
+    let mut trimmed: Vec<i16> = s[start_frame * frame_samples..end_frame * frame_samples].to_vec();
+    stats.trimmed_ms = pcm_duration_ms(trimmed.len() * 2, rate, channels, bits);
+
+    if cfg.normalize {
+        let peak = peak_abs(&trimmed);
+        stats.peak = peak;
+        if peak > 0.001 && peak < NORMALIZE_TRIGGER {
+            let gain = (NORMALIZE_TARGET / peak).min(cfg.max_gain);
+            if gain > 1.0 {
+                for v in trimmed.iter_mut() {
+                    let scaled = (*v as f32) * gain;
+                    *v = scaled.clamp(-32768.0, 32767.0) as i16;
+                }
+                stats.gain = gain;
+                stats.peak = peak_abs(&trimmed);
+            }
+        }
+    }
+
+    Preprocessed { pcm: samples_to_pcm(&trimmed), stats, skipped: false, reason: "" }
+}
+
+/// Renders a duration as `12.3s` for the history list.
+pub fn format_duration(ms: i64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(rate: u32, ms: u32, amplitude: f32) -> Vec<u8> {
+        let n = (rate as u64 * ms as u64 / 1000) as usize;
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let phase = (i as f32) * 2.0 * std::f32::consts::PI * 220.0 / rate as f32;
+            let v = (phase.sin() * amplitude * 32767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn silence(rate: u32, ms: u32) -> Vec<u8> {
+        vec![0u8; (rate as usize * ms as usize / 1000) * 2]
+    }
+
+    fn concat(parts: &[&[u8]]) -> Vec<u8> {
+        parts.iter().flat_map(|p| p.iter().copied()).collect()
+    }
+
+    #[test]
+    fn wav_header_is_canonical() {
+        let pcm = vec![0u8; 320];
+        let wav = pcm_to_wav(&pcm, 16_000, 1, 16);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), WAV_HEADER_SIZE + pcm.len());
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize, 36 + pcm.len());
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, pcm.len());
+    }
+
+    #[test]
+    fn wav_info_round_trips_the_header_we_wrote() {
+        let pcm = vec![0u8; 640];
+        let wav = pcm_to_wav(&pcm, 22_050, 2, 16);
+        let info = wav_info(&wav).unwrap();
+        assert_eq!(info.rate, 22_050);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits, 16);
+        assert_eq!(info.data(&wav).len(), 640);
+    }
+
+    #[test]
+    fn wav_info_rejects_non_riff() {
+        assert_eq!(wav_info(b"not a wav at all"), Err(BadWav));
+        assert_eq!(wav_info(&[]), Err(BadWav));
+    }
+
+    #[test]
+    fn wav_info_skips_extra_chunks() {
+        // RIFF/WAVE + a LIST chunk before fmt/data.
+        let pcm = vec![0x11u8; 100];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(4 + 8 + 4 + 8 + 16 + 8 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(b"INFO");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+
+        let info = wav_info(&wav).unwrap();
+        assert_eq!(info.rate, 16_000);
+        assert_eq!(info.data(&wav), &pcm[..]);
+    }
+
+    #[test]
+    fn duration_is_computed_from_frames_not_bytes() {
+        // 16 kHz mono 16-bit: 32000 bytes is exactly 1 s.
+        assert_eq!(pcm_duration_ms(32_000, 16_000, 1, 16), 1000);
+        // Stereo halves the frame count for the same byte count.
+        assert_eq!(pcm_duration_ms(32_000, 16_000, 2, 16), 500);
+    }
+
+    #[test]
+    fn pure_silence_is_skipped() {
+        let pcm = silence(16_000, 800);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(out.skipped);
+        assert_eq!(out.reason, REASON_SILENT);
+        assert!(out.pcm.is_empty());
+    }
+
+    #[test]
+    fn too_short_speech_is_skipped() {
+        // 200 ms of tone is below the 400 ms floor.
+        let pcm = tone(16_000, 200, 0.5);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(out.skipped);
+    }
+
+    #[test]
+    fn speech_with_silent_padding_is_trimmed_to_the_voice() {
+        let pcm = concat(&[&silence(16_000, 400), &tone(16_000, 900, 0.5), &silence(16_000, 400)]);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(!out.skipped);
+        assert!(out.stats.voice_ms >= 800, "voice_ms={}", out.stats.voice_ms);
+        // Trimmed output must be shorter than the input but keep the voice plus pad.
+        assert!(out.stats.trimmed_ms < out.stats.input_ms);
+        assert!(out.stats.trimmed_ms >= out.stats.voice_ms);
+    }
+
+    #[test]
+    fn quiet_speech_is_normalised_upward_with_a_capped_gain() {
+        let pcm = tone(16_000, 800, 0.05);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(!out.skipped);
+        assert!(out.stats.gain > 1.0);
+        assert!(out.stats.gain <= MAX_GAIN);
+        assert!(out.stats.peak > 0.05);
+    }
+
+    #[test]
+    fn normalisation_can_be_disabled() {
+        let pcm = tone(16_000, 800, 0.05);
+        let cfg = GateConfig { normalize: false, ..GateConfig::default() };
+        let out = preprocess(&pcm, 16_000, 1, 16, cfg);
+        assert!(!out.skipped);
+        assert_eq!(out.stats.gain, 1.0);
+    }
+
+    #[test]
+    fn loud_input_is_never_boosted() {
+        let pcm = tone(16_000, 800, 0.9);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(!out.skipped);
+        assert_eq!(out.stats.gain, 1.0);
+    }
+
+    #[test]
+    fn a_raised_gate_turns_speech_into_silence() {
+        let pcm = tone(16_000, 800, 0.2);
+        let cfg = GateConfig { silence_rms: 0.9, ..GateConfig::default() };
+        assert!(preprocess(&pcm, 16_000, 1, 16, cfg).skipped);
+    }
+
+    #[test]
+    fn non_16_bit_input_passes_through_untouched() {
+        let pcm = vec![1u8, 2, 3, 4];
+        let out = preprocess(&pcm, 16_000, 1, 8, GateConfig::default());
+        assert!(!out.skipped);
+        assert_eq!(out.pcm, pcm);
+    }
+
+    #[test]
+    fn duration_formatting_is_compact() {
+        assert_eq!(format_duration(250), "250ms");
+        assert_eq!(format_duration(1234), "1.2s");
+    }
+}
