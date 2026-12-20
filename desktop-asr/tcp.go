@@ -34,8 +34,9 @@ type AudioServer struct {
 	session  *PhoneSession
 	manager  *EngineManager
 	store    *Store
-	correct  bool
-	prompt   string
+	correct   bool
+	prompt    string
+	normalize bool
 	listener net.Listener
 }
 
@@ -54,6 +55,18 @@ func (a *AudioServer) Options() (bool, string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.correct, a.prompt
+}
+
+func (a *AudioServer) SetNormalize(on bool) {
+	a.mu.Lock()
+	a.normalize = on
+	a.mu.Unlock()
+}
+
+func (a *AudioServer) Normalize() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.normalize
 }
 
 func (a *AudioServer) SessionInfo() (connected bool, ip string, lastSeen time.Time) {
@@ -179,7 +192,15 @@ func writeFrame(w io.Writer, t byte, payload []byte) error {
 // finish transcribes one utterance and reports back to the phone and the web UI.
 func (a *AudioServer) finish(conn net.Conn, sess *PhoneSession, pcm []byte, rate, channels, bits int) {
 	if len(pcm) < 320 { // < 10 ms, nothing to do
-		a.reply(conn, TCPResult{OK: false, Err: "empty recording"})
+		a.reply(conn, TCPResult{OK: true, Text: "", Err: "静音或过短已忽略"})
+		return
+	}
+	correct, prompt := a.Options()
+	pre := PreprocessPCM16(pcm, rate, channels, bits, a.Normalize())
+	if pre.Skipped {
+		log.Printf("phone %s: skipped (%s) input=%dms rms=%.4f voice=%dms",
+			sess.ip, pre.Reason, pre.Stats.InputMS, pre.Stats.RMS, pre.Stats.VoiceMS)
+		a.reply(conn, TCPResult{OK: true, Text: "", Err: pre.Reason})
 		return
 	}
 	engine := a.manager.Engine()
@@ -187,9 +208,8 @@ func (a *AudioServer) finish(conn net.Conn, sess *PhoneSession, pcm []byte, rate
 		a.reply(conn, TCPResult{OK: false, Err: "ASR engine not running"})
 		return
 	}
-	correct, prompt := a.Options()
 
-	wav := PCMToWAV(pcm, rate, channels, bits)
+	wav := PCMToWAV(pre.PCM, rate, channels, bits)
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -205,8 +225,8 @@ func (a *AudioServer) finish(conn net.Conn, sess *PhoneSession, pcm []byte, rate
 		Text:       raw,
 		Corrected:  correct,
 		MS:         elapsed.Milliseconds(),
-		Duration:   PCMDuration(len(pcm), rate, channels, bits),
-		DurationMS: PCMDuration(len(pcm), rate, channels, bits).Milliseconds(),
+		Duration:   PCMDuration(len(pre.PCM), rate, channels, bits),
+		DurationMS: PCMDuration(len(pre.PCM), rate, channels, bits).Milliseconds(),
 		WAV:        wav,
 	}
 	if err != nil {
@@ -218,6 +238,10 @@ func (a *AudioServer) finish(conn net.Conn, sess *PhoneSession, pcm []byte, rate
 
 	if err != nil {
 		a.reply(conn, TCPResult{OK: false, Err: err.Error(), MS: rec.MS})
+		return
+	}
+	if strings.TrimSpace(rec.Text) == "" {
+		a.reply(conn, TCPResult{OK: true, Text: "", Err: "静音或过短已忽略", MS: rec.MS})
 		return
 	}
 	a.reply(conn, TCPResult{OK: true, Text: rec.Text, MS: rec.MS})

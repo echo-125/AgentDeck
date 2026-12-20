@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// DefaultPrompt is the built-in hotword list: simplified Chinese plus the
+// programming terms this project actually says out loud.
+const DefaultPrompt = "以下是简体中文与英文编程术语混合的语音指令，请准确输出标点。DSH, DeepSeek Harness, Claude Code, Codex, Spring Boot, FastAPI, Rust, Go, Java, Python, Objective-C, iOS 6, git rebase, cargo build, Makefile, Docker, SQL, API。"
+
 type config struct {
 	tcpAddr    string
 	httpAddr   string
@@ -94,7 +98,8 @@ func main() {
 
 	store := NewStore()
 	audio := NewAudioServer(manager, store)
-	audio.SetOptions(true, "")
+	audio.SetOptions(true, DefaultPrompt)
+	audio.SetNormalize(true)
 
 	if err := audio.Listen(cfg.tcpAddr); err != nil {
 		log.Fatalf("TCP listen %s failed: %v", cfg.tcpAddr, err)

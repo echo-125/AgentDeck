@@ -26,6 +26,7 @@ type ModelInfo struct {
 type EngineStatus struct {
 	Running  bool   `json:"running"`
 	Model    string `json:"model"`
+	Language string `json:"language"`
 	Port     int    `json:"port"`
 	Endpoint string `json:"endpoint"`
 	Started  string `json:"started"`
@@ -42,13 +43,14 @@ type EngineManager struct {
 	selected string
 	proc     *exec.Cmd
 	started  time.Time
+	language string
 	lastErr  string
 	logs     []string
 	engine   ASREngine
 }
 
 func NewEngineManager(binPath, modelDir string, port int) *EngineManager {
-	return &EngineManager{binPath: binPath, modelDir: modelDir, port: port}
+	return &EngineManager{binPath: binPath, modelDir: modelDir, port: port, language: "zh"}
 }
 
 var ggmlRe = regexp.MustCompile(`(?i)^(ggml-.*\.bin|.*\.gguf|.*\.onnx)$`)
@@ -119,6 +121,23 @@ func (m *EngineManager) SetSelected(name string) error {
 	return fmt.Errorf("unknown model %q", name)
 }
 
+// SetLanguage switches the whisper decoder language. Takes effect on restart.
+func (m *EngineManager) SetLanguage(lang string) error {
+	if lang != "zh" && lang != "auto" {
+		return fmt.Errorf("unsupported language %q (use zh or auto)", lang)
+	}
+	m.mu.Lock()
+	m.language = lang
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *EngineManager) Language() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.language
+}
+
 func (m *EngineManager) Endpoint() string {
 	return fmt.Sprintf("http://127.0.0.1:%d/inference", m.port)
 }
@@ -129,6 +148,7 @@ func (m *EngineManager) Status() EngineStatus {
 	st := EngineStatus{
 		Running:  m.proc != nil,
 		Model:    m.selected,
+		Language: m.language,
 		Port:     m.port,
 		Endpoint: m.Endpoint(),
 		LastErr:  m.lastErr,
@@ -156,11 +176,16 @@ func (m *EngineManager) Start() error {
 		return errors.New("no ASR model selected")
 	}
 	modelPath := filepath.Join(m.modelDir, m.selected)
+	lang := m.language
+	if lang == "" {
+		lang = "zh"
+	}
 	args := []string{
 		"-m", modelPath,
 		"--host", "127.0.0.1",
 		"--port", strconv.Itoa(m.port),
-		"-l", "auto",
+		"-l", lang,
+		"-nf", // no temperature fallback: stops the repeat/hallucination loop
 		"-t", "6",
 	}
 	cmd := exec.Command(m.binPath, args...)

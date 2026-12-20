@@ -35,6 +35,7 @@ type statePayload struct {
 	Phone     phonePayload `json:"phone"`
 	Prompt    string       `json:"prompt"`
 	Correct   bool         `json:"correct"`
+	Normalize bool         `json:"normalize"`
 	Records   []*Record    `json:"records"`
 }
 
@@ -59,6 +60,7 @@ func (w *WebServer) state() statePayload {
 		Phone:     sp,
 		Prompt:    prompt,
 		Correct:   correct,
+		Normalize: w.audio.Normalize(),
 		Records:   w.store.List(),
 	}
 }
@@ -135,6 +137,23 @@ func (w *WebServer) Routes() http.Handler {
 		writeJSON(wr, map[string]any{"ok": true, "selected": body.Name})
 	})
 
+	mux.HandleFunc("/api/language", func(wr http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(wr, "POST only", 405)
+			return
+		}
+		var body struct{ Lang string `json:"lang"` }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(wr, err.Error(), 400)
+			return
+		}
+		if err := w.manager.SetLanguage(body.Lang); err != nil {
+			http.Error(wr, err.Error(), 400)
+			return
+		}
+		writeJSON(wr, map[string]any{"ok": true, "language": body.Lang})
+	})
+
 	mux.HandleFunc("/api/engine/start", func(wr http.ResponseWriter, r *http.Request) {
 		if err := w.manager.Start(); err != nil {
 			http.Error(wr, err.Error(), 500)
@@ -163,14 +182,18 @@ func (w *WebServer) Routes() http.Handler {
 			return
 		}
 		var body struct {
-			Correct bool   `json:"correct"`
-			Prompt  string `json:"prompt"`
+			Correct   bool   `json:"correct"`
+			Prompt    string `json:"prompt"`
+			Normalize *bool  `json:"normalize"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(wr, err.Error(), 400)
 			return
 		}
 		w.audio.SetOptions(body.Correct, body.Prompt)
+		if body.Normalize != nil {
+			w.audio.SetNormalize(*body.Normalize)
+		}
 		writeJSON(wr, map[string]any{"ok": true})
 	})
 
@@ -253,11 +276,17 @@ func (w *WebServer) Routes() http.Handler {
 			http.Error(wr, err.Error(), 400)
 			return
 		}
-		rate, ch, bits, _, err := WAVInfo(wavBytes)
+		rate, ch, bits, pcmData, err := WAVInfo(wavBytes)
 		if err != nil {
 			http.Error(wr, "need a 16-bit PCM WAV: "+err.Error(), 400)
 			return
 		}
+		pre := PreprocessPCM16(pcmData, rate, ch, bits, w.audio.Normalize())
+		if pre.Skipped {
+			http.Error(wr, pre.Reason, 422)
+			return
+		}
+		wavBytes = PCMToWAV(pre.PCM, rate, ch, bits)
 		engine := w.manager.Engine()
 		if engine == nil {
 			http.Error(wr, "ASR engine not running", 503)
@@ -278,7 +307,7 @@ func (w *WebServer) Routes() http.Handler {
 			Text:     raw,
 			Corrected: correct,
 			MS:       elapsed.Milliseconds(),
-			Duration: PCMDuration(len(wavBytes)-WavHeaderSize, rate, ch, bits),
+			Duration: PCMDuration(len(pre.PCM), rate, ch, bits),
 			WAV:      wavBytes,
 		}
 		rec.DurationMS = rec.Duration.Milliseconds()

@@ -58,6 +58,12 @@
       <h2>ASR 引擎</h2>
       <label class="muted" style="font-size:12px">模型</label>
       <select id="modelSelect"></select>
+
+      <label class="muted" style="font-size:12px;display:block;margin-top:10px">语种</label>
+      <select id="langSelect">
+        <option value="zh">zh · 中文（推荐）</option>
+        <option value="auto">auto · 自动检测</option>
+      </select>
       <div class="row">
         <button class="primary" id="btnStart">启动</button>
         <button id="btnRestart">重启</button>
@@ -80,6 +86,10 @@
       <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px">
         <input type="checkbox" id="correctBox"> 开启确定性术语修正
       </label>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:6px;font-size:13px">
+        <input type="checkbox" id="normBox"> 远场弱音自动增益（≤6×）
+      </label>
+      <p class="muted" style="font-size:11.5px;margin:8px 0 0">静音 / 过短（&lt;0.4s）会自动拦截，首尾长静音会裁掉，不会送进 Whisper。</p>
       <div class="row"><button class="primary" id="btnSaveOpts">保存选项</button></div>
       <p class="muted" style="font-size:11.5px;margin:10px 0 0">术语修正为纯本地规则（Cloud Code → Claude Code、cargo build 小写等），可随时开关对比。</p>
     </div>
@@ -155,6 +165,7 @@ function renderState(s){
     models.innerHTML = s.models.map(m=>'<option value="'+esc(m.name)+'">'+esc(m.name)+' · '+fmtSize(m.size)+'</option>').join('') || '<option>未找到模型</option>';
   }
   models.value = s.selected;
+  $('langSelect').value = s.engine.language || 'zh';
 
   $('engDot').className = 'dot' + (s.engine.running ? ' on' : '');
   $('engText').textContent = s.engine.running ? 'ASR 运行中' : 'ASR 已停止';
@@ -170,6 +181,7 @@ function renderState(s){
 
   if(document.activeElement !== $('promptBox')) $('promptBox').value = s.prompt || '';
   $('correctBox').checked = !!s.correct;
+  $('normBox').checked = !!s.normalize;
 
   renderRecords(s.records);
 }
@@ -188,9 +200,15 @@ $('modelSelect').onchange = async ()=>{
   await fetch('/api/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:$('modelSelect').value})});
   toast('模型已切换，重启引擎后生效'); refresh();
 };
+$('langSelect').onchange = async ()=>{
+  await fetch('/api/language',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({lang:$('langSelect').value})});
+  toast('语种已切换，点「重启」生效'); refresh();
+};
 $('btnSaveOpts').onclick = async ()=>{
   await fetch('/api/options',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({correct:$('correctBox').checked, prompt:$('promptBox').value})});
+    body:JSON.stringify({correct:$('correctBox').checked, prompt:$('promptBox').value,
+      normalize:$('normBox').checked})});
   toast('选项已保存'); refresh();
 };
 $('btnGpu').onclick = async ()=>{
