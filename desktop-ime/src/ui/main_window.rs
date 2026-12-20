@@ -445,7 +445,11 @@ fn relayout(ui: &Ui) {
     let ix = inner.left + gap;
     let iy = inner.top + gap;
     let iw = (inner.right - inner.left) - 2 * gap;
-    let ih = (inner.bottom - inner.top) - 2 * gap;
+    // `TCM_ADJUSTRECT` reports a page rect that can extend past the client area
+    // (measured 8 px at 144 DPI). Clamping to the client box keeps the bottom
+    // rows — the button strip and the transcript editor — inside the window.
+    let avail_bottom = ch - gap;
+    let ih = (inner.bottom.min(avail_bottom) - iy).max(scale(120, dpi));
 
     match ui.tab {
         0 => layout_monitor(ui, ix, iy, iw, ih, dpi),
@@ -475,16 +479,23 @@ fn layout_monitor(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     // Anchored to the bottom edge, so a short window squeezes the list rather
     // than pushing the action row out of view.
     let action_y = bottom - row;
-    let text_h = scale(64, dpi);
+    let text_h = scale(56, dpi);
     let text_y = action_y - gap / 2 - text_h;
 
+    // The three info labels above the list are single-line now. They used to be
+    // two rows tall each, which ate so much height that the history list was
+    // left with only its header strip and looked like an empty grey block.
+    //
+    // Height is `row + scale(6)`: at 144 DPI a STATIC with the 13 pt UI font
+    // needs more than `row` or the text is clipped top and bottom.
+    let info_h = row + scale(6, dpi);
     let mut cy = y;
-    place(ui, id::MON_DEVICES, Rect::new(x, cy, w, row * 2 + small), dpi);
-    cy += row * 2 + small + gap / 2;
-    place(ui, id::MON_METER, Rect::new(x, cy, w, row), dpi);
-    cy += row + gap / 2;
-    place(ui, id::MON_LAST, Rect::new(x, cy, w, row * 2 + small), dpi);
-    cy += row * 2 + small + gap;
+    place(ui, id::MON_DEVICES, Rect::new(x, cy, w, info_h), dpi);
+    cy += info_h + small;
+    place(ui, id::MON_METER, Rect::new(x, cy, w, info_h), dpi);
+    cy += info_h + small;
+    place(ui, id::MON_LAST, Rect::new(x, cy, w, info_h), dpi);
+    cy += info_h + gap;
 
     let bw = (w - gap * 3) / 4;
     place(ui, id::MON_BTN_MIC, Rect::new(x, cy, bw, row), dpi);
@@ -494,9 +505,10 @@ fn layout_monitor(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     cy += row + gap;
 
     // Whatever is left between the button row and the transcript editor is the
-    // history list. `max(1)` keeps it present in a tiny window; the window's
-    // minimum track size makes that unreachable in practice.
-    let hist_h = (text_y - gap - cy).max(scale(40, dpi));
+    // history list. The floor is a real header plus two rows: below that the
+    // list reads as an empty grey bar instead of "no records yet".
+    let min_hist = scale(96, dpi);
+    let hist_h = (text_y - gap - cy).max(min_hist);
     place(ui, id::MON_HISTORY, Rect::new(x, cy, w, hist_h), dpi);
     place(ui, id::MON_TEXT, Rect::new(x, text_y, w, text_h), dpi);
 
@@ -530,6 +542,13 @@ fn size_history_columns(ui: &Ui, w: i32, dpi: u32) {
                 LPARAM(width as isize),
             );
         }
+    }
+    // A list view created at 10x10 and then resized does not always paint its
+    // header or its background until something invalidates it. Without this the
+    // list reads as an empty grey rectangle even though the columns exist.
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(list, None, true);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(list);
     }
 }
 
@@ -816,9 +835,9 @@ fn build_controls(ui: &mut Ui) {
         (id::PAR_BEST_OF, "2"),
         (id::PAR_BEAM, "-1"),
         (id::PAR_THREADS, "6"),
-        (id::PAR_RMS, "0.012"),
+        (id::PAR_RMS, "0.0045"),
         (id::PAR_MINVOICE, "0.40"),
-        (id::PAR_MAXGAIN, "6.0"),
+        (id::PAR_MAXGAIN, "8.0"),
     ] {
         params.push(create_child(parent, edit_class(), text, WS_BORDER.0, WINDOW_EX_STYLE(0), ctrl));
     }
@@ -960,9 +979,7 @@ fn refresh_status(ui: &Ui) {
     // Monitor tab live text.
     //
     // These are STATIC controls, which do not word-wrap by default: a long line
-    // is simply clipped. Every line below is therefore kept short, and the
-    // multi-line fields are built with explicit newlines that fit the height
-    // the layout gives them.
+    // is simply clipped. Each of the three sits on one row, so each is one line.
     let devices = crate::net::device_lines(st);
     let device_line = if dev.sessions.is_empty() {
         "设备: 暂无（可用「本机测试麦」或「导入 WAV」）".to_string()
@@ -976,20 +993,21 @@ fn refresh_status(ui: &Ui) {
         &format!("电平 {}{}", "#".repeat(bars), "-".repeat(16 - bars)),
     );
     let last = st.last_inject();
+    let engine_note = if engine.running {
+        format!("端口 {}", engine.port)
+    } else if engine.last_error.is_empty() {
+        "服务未启动".to_string()
+    } else {
+        engine.last_error.clone()
+    };
     ui.set_text(
         id::MON_LAST,
         &format!(
-            "最近: {}\n监听 {}:{} · {}",
+            "最近: {} · 监听 {}:{} · {}",
             if last.is_empty() { "（尚无识别结果）" } else { &last },
             crate::net::lan_address(),
             st.config().listen_port,
-            if engine.running {
-                format!("端口 {} · {}", engine.port, engine.started_label)
-            } else if engine.last_error.is_empty() {
-                "服务未启动".to_string()
-            } else {
-                engine.last_error.clone()
-            },
+            engine_note,
         ),
     );
 

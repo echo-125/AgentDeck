@@ -29,12 +29,29 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
 
 @implementation ADSettingsViewController
 
+/// `UITableViewController` defaults to `UITableViewStylePlain` when it builds its
+/// own table view, which is why this screen rendered as full-width white rows
+/// with grey separators instead of the grouped cards. The style can only be set
+/// at construction time, so both initialisers are overridden.
+- (id)init {
+    return [self initWithStyle:UITableViewStyleGrouped];
+}
+
+- (id)initWithStyle:(UITableViewStyle)style {
+    // Force Grouped regardless of what the caller asked for: this screen is a
+    // settings list and only reads correctly as grouped cards.
+    return [super initWithStyle:UITableViewStyleGrouped];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"设置";
     self.prefs = [NSMutableDictionary dictionaryWithDictionary:ADLoadPrefs()];
     self.tableView.backgroundView = nil;
     self.tableView.backgroundColor = [UIColor groupTableViewBackgroundColor];
+    // Grouped tables need a real height for their footer text; without this the
+    // system measures the footer before the text is laid out and clips it.
+    self.tableView.sectionFooterHeight = UITableViewAutomaticDimension;
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -80,12 +97,53 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
     return nil;
 }
 
+/// Footer text.
+///
+/// iOS 6 does not word-wrap a grouped table's footer by itself: it lays the text
+/// out on one line inside a fixed-height band, which is why the old footer read
+/// "唤起方式由本 App 与 SpringBoar..." and sat on top of the next header.
+/// `viewForFooterInSection` below draws a real multi-line label instead, and
+/// `heightForFooterInSection` measures it.
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == ADSettingsSectionTrigger) {
-        return @"唤起方式改完立即生效。";
-    }
-    if (section == ADSettingsSectionTweak) {
-        return @"关闭后插件完全不介入 Home 键；右上角「退出」始终可用。";
+    return nil;
+}
+
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    NSString *text = [self footerTextForSection:section];
+    if (text == nil) return nil;
+
+    CGFloat width = tableView.bounds.size.width;
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, width, 10)];
+    label.backgroundColor = [UIColor clearColor];
+    label.textColor = [UIColor colorWithWhite:0.42 alpha:1.0];
+    label.font = [UIFont systemFontOfSize:13];
+    label.numberOfLines = 0;
+    label.lineBreakMode = NSLineBreakByWordWrapping;
+    label.text = text;
+    label.textAlignment = NSTextAlignmentCenter;
+    return label;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    NSString *text = [self footerTextForSection:section];
+    if (text == nil) return 0.0;
+    CGFloat width = tableView.bounds.size.width - 20.0;
+    CGSize size = [text sizeWithFont:[UIFont systemFontOfSize:13]
+                   constrainedToSize:CGSizeMake(width, CGFLOAT_MAX)
+                       lineBreakMode:NSLineBreakByWordWrapping];
+    // 8 pt above and below keeps the text clear of the group it belongs to and
+    // of the next group's header.
+    return size.height + 16.0;
+}
+
+- (NSString *)footerTextForSection:(NSInteger)section {
+    switch (section) {
+        case ADSettingsSectionConnection:
+            return @"PC 地址和端口要与电脑端顶部显示的「监听」一致。";
+        case ADSettingsSectionTrigger:
+            return @"唤起方式由本 App 与 Home 键插件共享，改完立即生效，无需重启。";
+        case ADSettingsSectionTweak:
+            return @"关闭后插件完全不介入 Home 键；右上角「退出」始终可用。";
     }
     return nil;
 }

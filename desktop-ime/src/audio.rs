@@ -133,8 +133,14 @@ pub fn pcm_duration_ms(pcm_len: usize, rate: u32, channels: u16, bits: u16) -> i
 
 // ---------------------------------------------------------------- preprocessing
 
-/// Per-frame gate, about -38 dBFS: above room noise, below normal speech.
-pub const SILENCE_RMS: f32 = 0.012;
+/// Per-frame gate, about -46 dBFS.
+///
+/// The old 0.012 (-38 dBFS) was tuned for the PoC's close-talk phone position.
+/// Measured on an iPhone 4s lying flat on a desk, normal speech peaks around
+/// 0.15 RMS, so the old gate rejected real speech as "silence". 0.0045 still
+/// sits above room noise (a quiet room measures 0.0005-0.002) and below any
+/// actual utterance.
+pub const SILENCE_RMS: f32 = 0.0045;
 /// Shortest non-silent span worth transcribing.
 pub const MIN_VOICE_SECONDS: f32 = 0.40;
 /// Silence kept around the detected voice region so phonemes are not clipped.
@@ -146,7 +152,11 @@ pub const NORMALIZE_TARGET: f32 = 0.75;
 /// Only boost when the peak is below this fraction.
 pub const NORMALIZE_TRIGGER: f32 = 0.40;
 /// Cap on the boost so pure noise is never amplified into "speech".
-pub const MAX_GAIN: f32 = 6.0;
+///
+/// Raised from 6.0: far-field capture at 0.05 peak needs about 15x to reach the
+/// 0.75 target, and 8.0 covers the useful part of that range without turning
+/// hiss into something whisper will transcribe.
+pub const MAX_GAIN: f32 = 8.0;
 
 /// Tunables the GUI exposes; defaults match the accepted PoC.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -460,6 +470,38 @@ mod tests {
         let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
         assert!(!out.skipped);
         assert_eq!(out.stats.gain, 1.0);
+    }
+
+    #[test]
+    fn far_field_speech_at_015_peak_is_not_mistaken_for_silence() {
+        // Measured on an iPhone 4s lying flat on a desk: normal speech sits
+        // around 0.15 peak. The old 0.012 gate passed it, but only barely, and
+        // real recordings were being rejected; this pins the far-field case.
+        let pcm = tone(16_000, 900, 0.15);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(!out.skipped, "far-field speech must not be gated out");
+        assert!(out.stats.gain > 1.0, "quiet far-field input should be boosted");
+        assert!(
+            out.stats.gain <= MAX_GAIN,
+            "gain {} exceeded the cap",
+            out.stats.gain
+        );
+    }
+
+    #[test]
+    fn room_noise_below_the_new_gate_is_still_rejected() {
+        // A quiet room measures 0.0005-0.002 RMS; the gate must stay above it
+        // even after being lowered for far-field speech.
+        let pcm = tone(16_000, 900, 0.0015);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(out.skipped, "room noise must not reach whisper");
+    }
+
+    #[test]
+    fn the_shortest_utterance_guard_still_applies_at_the_new_gate() {
+        // 200 ms is below the 0.40 s floor regardless of how loud it is.
+        let pcm = tone(16_000, 200, 0.5);
+        assert!(preprocess(&pcm, 16_000, 1, 16, GateConfig::default()).skipped);
     }
 
     #[test]

@@ -49,6 +49,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, strong) UIButton *reconnectButton;
 @property (nonatomic, strong) UIView *logPanel;
+@property (nonatomic, strong) UIView *statusPanel;
 @property (nonatomic, strong) UIButton *pttButton;
 @property (nonatomic, strong) UILabel *pttTitle;
 @property (nonatomic, strong) UILabel *pttSubtitle;
@@ -159,20 +160,37 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self applySettings];
 }
 
-/// Positions the button row and the log panel against the real content bottom.
+/// Positions every block against the real content box.
+///
+/// The four blocks are laid out bottom-up from a single margin constant, so the
+/// gaps stay even and the button never touches the screen edge:
+///
+///   [ status card 104 ]  8  [ log panel (fills) ]  10  [ buttons 36 ]  10  [ PTT 96 ]  12
 - (void)layoutBottomAnchoredViews {
     CGFloat width = self.view.bounds.size.width;
-    CGFloat pttH = 96.0;
-    CGFloat rowY = [self contentTop] + [self contentHeight] - 12.0 - 36.0 - 10.0 - pttH;
-    CGFloat pttY = rowY + 36.0 + 10.0;
+    CGFloat height = [self contentHeight];
+    const CGFloat margin = 12.0;
+    const CGFloat gap = 10.0;
+    const CGFloat pttH = 96.0;
+    const CGFloat rowH = 36.0;
+    const CGFloat statusH = 104.0;
 
-    self.playButton.frame = CGRectMake(10, rowY, (width - 26) / 2, 36);
-    self.reconnectButton.frame = CGRectMake(10 + (width - 26) / 2 + 6, rowY, (width - 26) / 2, 36);
+    // Bottom-up: PTT sits `margin` above the edge, the button row above it.
+    CGFloat pttY = height - margin - pttH;
+    CGFloat rowY = pttY - gap - rowH;
+    CGFloat logBottom = rowY - gap;
+
+    self.playButton.frame = CGRectMake(10, rowY, (width - 26) / 2, rowH);
+    self.reconnectButton.frame = CGRectMake(10 + (width - 26) / 2 + 6, rowY, (width - 26) / 2, rowH);
     self.pttButton.frame = CGRectMake(10, pttY, width - 20, pttH);
 
-    CGFloat logTop = [self contentTop] + 124.0;
-    CGFloat logH = rowY - 10.0 - logTop;
-    if (logH < 60.0) logH = 60.0;
+    // Top-down: the status card starts one margin below the nav bar.
+    CGFloat statusY = margin;
+    self.statusPanel.frame = CGRectMake(10, statusY, width - 20, statusH);
+
+    CGFloat logTop = statusY + statusH + gap;
+    CGFloat logH = logBottom - logTop;
+    if (logH < 56.0) logH = 56.0;
     self.logPanel.frame = CGRectMake(10, logTop, width - 20, logH);
     self.logView.frame = CGRectMake(10, 22, width - 40, logH - 26);
 }
@@ -197,18 +215,19 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 #pragma mark - 布局
 
 - (CGFloat)contentTop {
-    // With a navigation controller the child view's frame starts under the nav
-    // bar, but `bounds.size.height` on iOS 6 still reports the full 460 for a
-    // 480 pt screen. Everything is laid out from this inset so the bottom row
-    // lands inside the visible area.
-    CGFloat nav = self.navigationController.navigationBar.frame.size.height;
-    if (nav <= 0.0) nav = 44.0;
-    return nav;
+    // Zero, deliberately.
+    //
+    // A UINavigationController positions its child view *below* the bar, so
+    // y=0 in this view's coordinate space is already just under the nav bar.
+    // Adding the 44 pt bar height here is what produced the blank strip between
+    // the bar and the first card.
+    return 0.0;
 }
 
-/// Height actually available below the nav bar.
+/// Height available to this view. `bounds.size.height` already excludes the nav
+/// bar because the controller inset the frame.
 - (CGFloat)contentHeight {
-    return self.view.bounds.size.height - [self contentTop];
+    return self.view.bounds.size.height;
 }
 
 - (void)buildStatusPanel {
@@ -216,6 +235,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     CGFloat width = self.view.bounds.size.width;
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, top, width - 20, 104)];
+    self.statusPanel = panel;
     panel.backgroundColor = [UIColor whiteColor];
     panel.layer.cornerRadius = 10.0;
     // A plain background colour (not a rounded clip) keeps this off the
