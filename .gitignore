@@ -14,8 +14,10 @@ desktop.ini
 
 # Step 2 desktop-asr build output
 desktop-asr/*.exe
+desktop-asr/*.exe~
 desktop-asr/*.log
-desktop-asr/selftest.wavdesktop-asr/mkwav.exe
+desktop-asr/selftest.wav
+desktop-asr/mkwav.exe
 desktop-asr/vmstream.exe
 desktop-asr/*.wav
 
