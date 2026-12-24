@@ -212,6 +212,22 @@ pub struct Config {
     pub paste_delay_ms: u64,
     /// Executables that need `Ctrl+Shift+V` instead of `Ctrl+V`.
     pub ctrl_shift_v_apps: Vec<String>,
+    /// Executables that receive direct `KEYEVENTF_UNICODE` typing without touching
+    /// the clipboard.
+    pub direct_apps: Vec<String>,
+    /// Executables that always force clipboard paste even if listed in `direct_apps`.
+    pub paste_apps: Vec<String>,
+    /// Executables that get an automatic Enter keypress after delivery.
+    pub enter_apps: Vec<String>,
+    /// Strip trailing sentence punctuation when the transcript has at most this
+    /// many semantic units (CJK char = 1, ASCII word/number = 1). 0 disables.
+    pub trash_punc_thresh: usize,
+    /// Optional external rules file (relative to the exe dir) hot-reloaded on mtime change.
+    pub rules_file: String,
+    /// Overwrite `last.wav` next to the exe on every non-silent utterance for debugging.
+    pub save_last_wav: bool,
+    /// Show the minimal click-through floating status pill near the cursor.
+    pub overlay_enabled: bool,
     pub asr: AsrSettings,
     pub corrections: Vec<TermRule>,
     pub presets: Vec<Preset>,
@@ -232,12 +248,27 @@ impl Default for Config {
             restore_delay_ms: 120,
             paste_delay_ms: 60,
             ctrl_shift_v_apps: default_ctrl_shift_v_apps(),
+            direct_apps: Vec::new(),
+            paste_apps: default_paste_apps(),
+            enter_apps: Vec::new(),
+            trash_punc_thresh: 8,
+            rules_file: "rules.txt".into(),
+            save_last_wav: true,
+            overlay_enabled: true,
             asr: AsrSettings::default(),
             corrections: default_rules(),
             presets: vec![Preset::default()],
             export_dir: String::new(),
         }
     }
+}
+
+/// Chat apps where clipboard paste is far more reliable than synthetic typing.
+pub fn default_paste_apps() -> Vec<String> {
+    ["weixin.exe", "wechat.exe", "telegram.exe", "qq.exe"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Terminals and shells where `Ctrl+V` is not paste.

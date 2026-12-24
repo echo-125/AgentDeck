@@ -160,6 +160,136 @@ pub const MIN_VOICE_SECONDS: f32 = 0.40;
 pub const TRIM_PAD_MS: u32 = 150;
 /// Analysis window for the energy gate.
 pub const FRAME_MS: u32 = 20;
+
+/// Smoothed VAD window timings, matching Handy's measured defaults so quiet
+/// word onsets and trailing syllables survive trimming while clicks do not.
+pub const VAD_PREFILL_MS: u32 = 450;
+pub const VAD_ONSET_MS: u32 = 60;
+pub const VAD_HANGOVER_MS: u32 = 450;
+
+/// Minimal per-frame VAD contract so future backends (Earshot / Silero) can
+/// drop in without changing [`SmoothedVad`] or [`preprocess`].
+pub trait VadDetector {
+    fn is_speech(&mut self, frame_rms: f32) -> bool;
+}
+
+/// Zero-dependency adaptive dual-threshold energy detector with hysteresis.
+/// Uses the lower-20% frame RMS median as the noise floor so steady fan noise
+/// raises the gate automatically without swallowing quiet far-field speech.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveEnergyVad {
+    enter_rms: f32,
+    keep_rms: f32,
+    in_speech: bool,
+}
+
+impl AdaptiveEnergyVad {
+    pub fn from_energies(energies: &[f32], base_rms: f32) -> Self {
+        let noise_floor = estimate_noise_floor(energies);
+        let enter_rms = (noise_floor * 3.0).max(base_rms);
+        let keep_rms = (noise_floor * 2.0).max(base_rms * 0.65).min(enter_rms);
+        AdaptiveEnergyVad {
+            enter_rms,
+            keep_rms,
+            in_speech: false,
+        }
+    }
+
+    pub fn thresholds(&self) -> (f32, f32) {
+        (self.enter_rms, self.keep_rms)
+    }
+}
+
+impl VadDetector for AdaptiveEnergyVad {
+    fn is_speech(&mut self, rms: f32) -> bool {
+        let hit = if self.in_speech {
+            rms >= self.keep_rms
+        } else {
+            rms >= self.enter_rms
+        };
+        self.in_speech = hit;
+        hit
+    }
+}
+
+fn estimate_noise_floor(energies: &[f32]) -> f32 {
+    if energies.len() < 10 {
+        return 0.0;
+    }
+    let mut sorted: Vec<f32> = energies.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let low_idx = (sorted.len() / 5).max(1) / 2;
+    let high_idx = (sorted.len() * 4 / 5).min(sorted.len() - 1);
+    let low = sorted[low_idx];
+    let high = sorted[high_idx];
+    // If the entire clip is uniformly loud (e.g. continuous speech with no
+    // quiet gap), treat the noise floor as unknown rather than mistaking the
+    // speech itself for background noise.
+    if high <= 0.0 || low > high * 0.4 {
+        return 0.0;
+    }
+    low
+}
+
+/// Onset + prefill + hangover smoother over any [`VadDetector`].
+#[derive(Debug, Clone)]
+pub struct SmoothedVad {
+    pub prefill_frames: usize,
+    pub onset_frames: usize,
+    pub hangover_frames: usize,
+    onset_run: usize,
+    hangover_left: usize,
+    in_speech: bool,
+}
+
+impl SmoothedVad {
+    pub fn new(frame_ms: u32) -> Self {
+        let fm = frame_ms.max(1);
+        SmoothedVad {
+            prefill_frames: VAD_PREFILL_MS.div_ceil(fm) as usize,
+            onset_frames: VAD_ONSET_MS.div_ceil(fm) as usize,
+            hangover_frames: VAD_HANGOVER_MS.div_ceil(fm) as usize,
+            onset_run: 0,
+            hangover_left: 0,
+            in_speech: false,
+        }
+    }
+
+    /// Returns `(keep_frame, confirmed_speech_indices)` where `keep_frame`
+    /// indicates the frame belongs in the trimmed clip (including hangover).
+    pub fn step(&mut self, frame_index: usize, raw_speech: bool) -> (bool, Vec<usize>) {
+        let mut confirmed = Vec::new();
+        if !self.in_speech {
+            if raw_speech {
+                self.onset_run += 1;
+                if self.onset_run >= self.onset_frames {
+                    self.in_speech = true;
+                    self.hangover_left = self.hangover_frames;
+                    let start = frame_index + 1 - self.onset_run;
+                    confirmed.extend(start..=frame_index);
+                    return (true, confirmed);
+                }
+            } else {
+                self.onset_run = 0;
+            }
+            (false, confirmed)
+        } else if raw_speech {
+            self.hangover_left = self.hangover_frames;
+            confirmed.push(frame_index);
+            (true, confirmed)
+        } else if self.hangover_left > 0 {
+            self.hangover_left -= 1;
+            (true, confirmed)
+        } else {
+            self.in_speech = false;
+            self.onset_run = 0;
+            (false, confirmed)
+        }
+    }
+}
 /// Peak aimed for when normalising quiet far-field input.
 pub const NORMALIZE_TARGET: f32 = 0.75;
 /// Only boost when the peak is below this fraction.
@@ -277,21 +407,31 @@ pub fn preprocess(
         };
     }
 
+    let mut energies = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let from = f * frame_samples;
+        energies.push(frame_rms(&s, from, from + frame_samples));
+    }
+
+    let mut vad = AdaptiveEnergyVad::from_energies(&energies, cfg.silence_rms);
+    let mut smoother = SmoothedVad::new(FRAME_MS);
     let mut first_voice: Option<usize> = None;
     let mut last_voice = 0usize;
     let mut voice_frames = 0usize;
     let mut voice_energy = 0.0f64;
-    for f in 0..frames {
-        let from = f * frame_samples;
-        let rms = frame_rms(&s, from, from + frame_samples);
-        if rms >= cfg.silence_rms {
-            first_voice.get_or_insert(f);
-            last_voice = f;
+
+    for (f, &rms) in energies.iter().enumerate() {
+        let raw_speech = vad.is_speech(rms);
+        let (_keep, confirmed) = smoother.step(f, raw_speech);
+        for idx in confirmed {
+            first_voice.get_or_insert(idx);
+            last_voice = idx;
             voice_frames += 1;
-            voice_energy += (rms as f64) * (rms as f64);
+            let e = energies[idx] as f64;
+            voice_energy += e * e;
         }
     }
-    // Only frames that actually passed the gate count as voice: internal
+    // Only frames that passed onset + hysteresis count as voice: internal
     // pauses must not inflate `voice_ms`, and silence must not dilute the RMS.
     let voice_rms = if voice_frames > 0 {
         (voice_energy / voice_frames as f64).sqrt() as f32
@@ -694,5 +834,55 @@ mod tests {
             out.stats.rms
         );
         assert_eq!(out.stats.voice_ms, 600);
+    }
+
+    #[test]
+    fn smoothed_vad_rejects_short_click_and_keeps_prefill() {
+        let mut s = SmoothedVad::new(FRAME_MS);
+        // A single-frame click (< 60 ms onset) must not trigger speech.
+        let (keep, conf) = s.step(0, true);
+        assert!(!keep && conf.is_empty());
+        let (keep, conf) = s.step(1, false);
+        assert!(!keep && conf.is_empty());
+
+        // Three consecutive speech frames confirm onset and backfill 0..=2.
+        assert!(s.step(10, true).1.is_empty());
+        assert!(s.step(11, true).1.is_empty());
+        let (keep, conf) = s.step(12, true);
+        assert!(keep);
+        assert_eq!(conf, vec![10, 11, 12]);
+        // Brief dip keeps the trimmed clip open via hangover.
+        let (keep, conf) = s.step(13, false);
+        assert!(keep);
+        assert!(conf.is_empty());
+    }
+
+    #[test]
+    fn adaptive_vad_raises_gate_above_steady_noise_floor() {
+        let mut energies = vec![0.02f32; 50];
+        energies.extend(std::iter::repeat_n(0.08f32, 20));
+        let mut vad = AdaptiveEnergyVad::from_energies(&energies, 0.0045);
+        let (enter, keep) = vad.thresholds();
+        assert!(enter >= 0.059, "enter={enter}");
+        assert!(keep < enter && keep >= 0.039, "keep={keep}");
+        assert!(!vad.is_speech(0.02));
+        assert!(vad.is_speech(0.08));
+        // Hysteresis keeps speech alive slightly below enter.
+        assert!(vad.is_speech(0.05));
+    }
+
+    #[test]
+    fn keyboard_click_bursts_do_not_pass_onset_gate() {
+        // Scattered 20 ms clicks separated by silence must be rejected even if
+        // their peak energy is far above the gate.
+        let pcm = concat(&[
+            &silence(16_000, 200),
+            &tone(16_000, 20, 0.5),
+            &silence(16_000, 200),
+            &tone(16_000, 20, 0.5),
+            &silence(16_000, 200),
+        ]);
+        let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
+        assert!(out.skipped, "isolated 20 ms clicks should be rejected");
     }
 }

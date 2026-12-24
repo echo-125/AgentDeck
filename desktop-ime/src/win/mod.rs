@@ -4,6 +4,7 @@
 pub mod dialog;
 pub mod inject;
 pub mod job;
+pub mod log;
 pub mod mem;
 pub mod mic;
 pub mod tray;

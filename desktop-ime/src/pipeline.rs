@@ -62,22 +62,47 @@ impl Pipeline {
         self.state.set_level(pre.stats.rms, "推理中");
         self.state.notify(Notify::Status);
 
+        let wav_bytes = audio::pcm_to_wav(&pre.pcm, rate, channels, 16);
+        if cfg.save_last_wav {
+            let last_wav = crate::config::Config::base_dir().join("last.wav");
+            if let Err(e) = std::fs::write(&last_wav, &wav_bytes) {
+                crate::win::log::warn(&format!("写入 last.wav 失败: {e}"));
+            }
+        }
+
         let engine_status = self.state.engine.status();
         let engine = WhisperHttp::new("127.0.0.1", engine_status.port, engine_status.model.clone());
         let started = Instant::now();
-        let result = engine.transcribe(
-            &audio::pcm_to_wav(&pre.pcm, rate, channels, 16),
-            &cfg.asr.decode(),
-        );
+        let result = engine.transcribe(&wav_bytes, &cfg.asr.decode());
         let elapsed_ms = started.elapsed().as_millis() as i64;
 
         let (raw, text, err) = match result {
             Ok(text) => {
-                let corrected = if cfg.asr.apply_corrections {
-                    correct::correct(&text, &cfg.corrections)
+                let mut corrected = if cfg.asr.apply_corrections {
+                    let base = crate::config::Config::base_dir();
+                    let rules_path = if cfg.rules_file.trim().is_empty() {
+                        base.join("rules.txt")
+                    } else {
+                        let p = std::path::PathBuf::from(cfg.rules_file.trim());
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            base.join(p)
+                        }
+                    };
+                    let pinyin_path = base.join("pinyin.txt");
+                    correct::correct_with_external_files(
+                        &text,
+                        &cfg.corrections,
+                        &rules_path,
+                        &pinyin_path,
+                    )
                 } else {
                     text.trim().to_string()
                 };
+                if cfg.trash_punc_thresh > 0 {
+                    corrected = correct::strip_trailing_punc(&corrected, cfg.trash_punc_thresh);
+                }
                 (text, corrected, String::new())
             }
             Err(e) => (String::new(), String::new(), describe(&e)),
@@ -100,19 +125,28 @@ impl Pipeline {
         });
 
         if !err.is_empty() {
+            crate::win::log::warn(&format!("识别失败: {err}"));
             self.state.set_level(0.0, "出错");
             self.state.set_last_inject(err.clone());
         } else if text.trim().is_empty() {
             self.state.set_level(0.0, "空闲");
             self.state.set_last_inject("识别结果为空");
         } else if self.state.toggles.auto_inject() {
-            let report = crate::win::inject::deliver(
+            let policy = crate::win::inject::InjectPolicy {
+                auto_enter: self.state.toggles.auto_enter(),
+                restore_delay_ms: cfg.restore_delay_ms,
+                paste_delay_ms: cfg.paste_delay_ms,
+                ctrl_shift_v_apps: &cfg.ctrl_shift_v_apps,
+                direct_apps: &cfg.direct_apps,
+                paste_apps: &cfg.paste_apps,
+                enter_apps: &cfg.enter_apps,
+            };
+            let report = crate::win::inject::deliver_with_policy(
+                windows::Win32::Foundation::HWND::default(),
                 &text,
-                self.state.toggles.auto_enter(),
-                cfg.restore_delay_ms,
-                cfg.paste_delay_ms,
-                &cfg.ctrl_shift_v_apps,
+                &policy,
             );
+            crate::win::log::info(&report.summary());
             self.state.set_last_inject(report.summary());
             self.state.set_level(0.0, "空闲");
         } else {

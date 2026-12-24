@@ -167,21 +167,26 @@ impl CaptureDevice {
         for i in 0..self.headers.len() {
             let dev_handle = self.handle;
             let hdr_ptr: *mut WAVEHDR = &mut *self.headers[i];
-            let flags = unsafe { (*hdr_ptr).dwFlags };
+            let flags = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwFlags)) };
             if flags & WHDR_DONE == 0 {
                 continue;
             }
-            progressed = true;
-            let recorded = unsafe { (*hdr_ptr).dwBytesRecorded as usize };
+            let recorded = unsafe {
+                std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwBytesRecorded)) as usize
+            };
             let bytes = recorded.min(self.buffers[i].len());
             if bytes > 0 {
+                progressed = true;
                 let chunk = &self.buffers[i][..bytes];
                 lock_pcm(pcm).extend_from_slice(chunk);
             }
             unsafe {
-                (*hdr_ptr).dwBytesRecorded = 0;
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*hdr_ptr).dwBytesRecorded), 0);
                 // Keep WHDR_PREPARED; only the DONE bit is cleared before reuse.
-                (*hdr_ptr).dwFlags = clear_done_flag((*hdr_ptr).dwFlags);
+                std::ptr::write_volatile(
+                    std::ptr::addr_of_mut!((*hdr_ptr).dwFlags),
+                    clear_done_flag(flags),
+                );
                 let rc = waveInAddBuffer(dev_handle, hdr_ptr, WAVEHDR_SIZE);
                 if !mm_ok(rc) {
                     return Err(format!("回收录音缓冲后重新投递失败 (code {rc})"));
@@ -260,17 +265,23 @@ impl CaptureDevice {
         for i in 0..self.headers.len() {
             let hdr_ptr: *mut WAVEHDR = &mut *self.headers[i];
             unsafe {
-                if (*hdr_ptr).dwFlags & WHDR_DONE == 0 {
+                let flags = std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwFlags));
+                if flags & WHDR_DONE == 0 {
                     continue;
                 }
-                let recorded = (*hdr_ptr).dwBytesRecorded as usize;
+                let recorded =
+                    std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwBytesRecorded))
+                        as usize;
                 let bytes = recorded.min(self.buffers[i].len());
                 if bytes > 0 {
                     let chunk = &self.buffers[i][..bytes];
                     lock_pcm(pcm).extend_from_slice(chunk);
                 }
-                (*hdr_ptr).dwBytesRecorded = 0;
-                (*hdr_ptr).dwFlags = clear_done_flag((*hdr_ptr).dwFlags);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*hdr_ptr).dwBytesRecorded), 0);
+                std::ptr::write_volatile(
+                    std::ptr::addr_of_mut!((*hdr_ptr).dwFlags),
+                    clear_done_flag(flags),
+                );
             }
         }
         if let Some(e) = self.unprepare_all() {
@@ -634,7 +645,8 @@ pub fn play_pcm(pcm: &[u8], rate: u32, channels: u16) -> Result<(), String> {
         let timeout = Duration::from_millis(timeout_ms as u64);
         let started = Instant::now();
         loop {
-            let flags = playback.header.dwFlags;
+            let hdr_ptr: *const WAVEHDR = &*playback.header;
+            let flags = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*hdr_ptr).dwFlags)) };
             if flags & WHDR_DONE != 0 {
                 return Ok(());
             }

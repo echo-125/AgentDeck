@@ -152,6 +152,401 @@ fn replace_whole_word(haystack: &str, needle: &str, to: &str) -> String {
     out
 }
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+/// External rule entry parsed from `rules.txt`. Supports:
+/// * `wrong => right` or `wrong:right`
+/// * `target|alias1|alias2 ~~~ forbid1|forbid2` (CapsWriter-style context blacklist)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichRule {
+    pub aliases: Vec<String>,
+    pub target: String,
+    pub blacklist: Vec<String>,
+}
+
+/// Parses an external `rules.txt` file. Lines starting with `#` or blank lines
+/// are skipped. Keeps syntax compatible with the GUI's `wrong => right` format
+/// and adds optional `alias ~~~ forbid` context-blacklist entries.
+pub fn parse_rich_rules(text: &str) -> Vec<RichRule> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once("~~~") {
+            let parts: Vec<String> = lhs
+                .split('|')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let blacklist: Vec<String> = rhs
+                .split('|')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(target) = parts.first().cloned() {
+                out.push(RichRule {
+                    aliases: parts.into_iter().skip(1).collect(),
+                    target,
+                    blacklist,
+                });
+            }
+            continue;
+        }
+        let pair = line.split_once("=>").or_else(|| line.split_once(':'));
+        let Some((from, to)) = pair else {
+            continue;
+        };
+        let from = from.trim();
+        if from.is_empty() {
+            continue;
+        }
+        out.push(RichRule {
+            aliases: vec![from.to_string()],
+            target: to.trim().to_string(),
+            blacklist: Vec::new(),
+        });
+    }
+    out
+}
+
+/// Optional `pinyin.txt` loader (format: `<char> <pinyin>` per line). When a
+/// user drops a compact mapping file next to the executable, fuzzy Chinese
+/// homophone / near-sound correction lights up automatically with zero bloat.
+pub fn parse_pinyin_table(text: &str) -> HashMap<char, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(ch_s), Some(py)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let mut chars = ch_s.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            map.insert(ch, normalize_pinyin_syllable(py));
+        }
+    }
+    map
+}
+
+fn normalize_pinyin_syllable(s: &str) -> String {
+    let mut out = s.trim().to_ascii_lowercase();
+    while out.ends_with(|c: char| ('1'..='5').contains(&c)) {
+        out.pop();
+    }
+    out
+}
+
+/// Splits a pinyin syllable into `(initial, final)` so near-sound pairs
+/// (`z/zh`, `c/ch`, `s/sh`, `l/n`, `f/h`, `an/ang`, `en/eng`, `in/ing`) can
+/// receive a reduced substitution cost of `0.5` instead of `1.0`.
+fn split_pinyin(py: &str) -> (&str, &str) {
+    for init in ["zh", "ch", "sh"] {
+        if let Some(rest) = py.strip_prefix(init) {
+            return (init, rest);
+        }
+    }
+    for init in [
+        "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s",
+        "y", "w",
+    ] {
+        if let Some(rest) = py.strip_prefix(init) {
+            return (init, rest);
+        }
+    }
+    ("", py)
+}
+
+fn norm_fuzzy_initial(s: &str) -> &str {
+    match s {
+        "zh" => "z",
+        "ch" => "c",
+        "sh" => "s",
+        "n" => "l",
+        "f" => "h",
+        other => other,
+    }
+}
+
+fn same_fuzzy_initial(a: &str, b: &str) -> bool {
+    norm_fuzzy_initial(a) == norm_fuzzy_initial(b)
+}
+
+fn norm_fuzzy_final(s: &str) -> &str {
+    match s {
+        "ang" => "an",
+        "eng" => "en",
+        "ing" => "in",
+        "iang" => "ian",
+        "uang" => "uan",
+        other => other,
+    }
+}
+
+fn same_fuzzy_final(a: &str, b: &str) -> bool {
+    norm_fuzzy_final(a) == norm_fuzzy_final(b)
+}
+
+/// Substitution cost in half-points: 0 = exact, 1 = near-sound (0.5), 2 = miss (1.0).
+fn syllable_cost_half(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let (ia, fa) = split_pinyin(a);
+    let (ib, fb) = split_pinyin(b);
+    if same_fuzzy_initial(ia, ib) && same_fuzzy_final(fa, fb) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Fuzzy similarity (`0.0..=1.0`) between two equal-length Chinese pinyin spans
+/// using CapsWriter's 0.5 near-sound weighting.
+pub fn pinyin_similarity(a: &[String], b: &[String]) -> f32 {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let max_half = a.len() * 2;
+    let cost_half: usize = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| syllable_cost_half(x, y))
+        .sum();
+    1.0 - (cost_half as f32 / max_half as f32)
+}
+
+fn is_cjk_han(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+/// Counts semantic units for short-utterance punctuation stripping:
+/// each CJK ideograph = 1, each ASCII alphanumeric word/number = 1.
+pub fn count_semantic_units(text: &str) -> usize {
+    let mut units = 0usize;
+    let mut in_ascii = false;
+    for ch in text.chars() {
+        if is_cjk_han(ch) {
+            if in_ascii {
+                in_ascii = false;
+            }
+            units += 1;
+        } else if ch.is_ascii_alphanumeric() {
+            if !in_ascii {
+                units += 1;
+                in_ascii = true;
+            }
+        } else {
+            in_ascii = false;
+        }
+    }
+    units
+}
+
+/// Strips trailing sentence punctuation when the transcript has at most `thresh`
+/// semantic units (keeping question/exclamation marks intact unless configured).
+pub fn strip_trailing_punc(text: &str, thresh: usize) -> String {
+    let trimmed = text.trim();
+    if thresh == 0 || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if count_semantic_units(trimmed) > thresh {
+        return trimmed.to_string();
+    }
+    trimmed
+        .trim_end_matches(['。', '，', '、', '.', ',', ';', '；'])
+        .trim()
+        .to_string()
+}
+
+fn context_blocked(haystack_lower: &str, match_start: usize, match_end: usize, blacklist: &[String]) -> bool {
+    if blacklist.is_empty() {
+        return false;
+    }
+    let before = &haystack_lower[..match_start];
+    let after = &haystack_lower[match_end..];
+    let left_ctx: String = before.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+    let right_ctx: String = after.chars().take(12).collect();
+    blacklist
+        .iter()
+        .any(|b| left_ctx.contains(b.as_str()) || right_ctx.contains(b.as_str()))
+}
+
+fn apply_fuzzy_pinyin(
+    text: &str,
+    rule: &RichRule,
+    pinyin: &HashMap<char, String>,
+) -> String {
+    if pinyin.is_empty() {
+        return text.to_string();
+    }
+    let target_chars: Vec<char> = rule.target.chars().collect();
+    if target_chars.len() < 2 || !target_chars.iter().all(|&c| is_cjk_han(c)) {
+        return text.to_string();
+    }
+    let Some(target_py): Option<Vec<String>> = target_chars
+        .iter()
+        .map(|c| pinyin.get(c).cloned())
+        .collect()
+    else {
+        return text.to_string();
+    };
+
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = target_py.len();
+    if chars.len() < n {
+        return text.to_string();
+    }
+
+    let mut replacements: Vec<(f32, usize, usize)> = Vec::new();
+    for i in 0..=(chars.len() - n) {
+        let slice = &chars[i..i + n];
+        if !slice.iter().all(|&(_, c)| is_cjk_han(c)) {
+            continue;
+        }
+        let Some(cand_py): Option<Vec<String>> = slice
+            .iter()
+            .map(|&(_, c)| pinyin.get(&c).cloned())
+            .collect()
+        else {
+            continue;
+        };
+        let score = pinyin_similarity(&cand_py, &target_py);
+        if (0.75..1.0).contains(&score) {
+            let start = slice[0].0;
+            let last = slice[n - 1];
+            let end = last.0 + last.1.len_utf8();
+            if !context_blocked(&text.to_lowercase(), start, end, &rule.blacklist) {
+                replacements.push((score, start, end));
+            }
+        }
+    }
+    if replacements.is_empty() {
+        return text.to_string();
+    }
+    // Greedy non-overlapping selection by highest score, then replace back-to-front.
+    replacements.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (b.2 - b.1).cmp(&(a.2 - a.1))));
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    for (_, start, end) in replacements {
+        if chosen.iter().any(|&(s, e)| start < e && end > s) {
+            continue;
+        }
+        chosen.push((start, end));
+    }
+    chosen.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out = text.to_string();
+    for (start, end) in chosen {
+        out.replace_range(start..end, &rule.target);
+    }
+    out
+}
+
+/// Applies rich rules (aliases, optional `~~~` blacklist window, and optional
+/// pinyin near-sound matching when `pinyin.txt` is present).
+pub fn apply_rich_rules(
+    text: &str,
+    rules: &[RichRule],
+    pinyin: &HashMap<char, String>,
+) -> String {
+    let mut out = text.to_string();
+    for rule in rules {
+        if rule.target.is_empty() {
+            continue;
+        }
+        for alias in &rule.aliases {
+            if alias.is_empty() {
+                continue;
+            }
+            if !rule.blacklist.is_empty() {
+                let lower = out.to_lowercase();
+                if let Some(pos) = lower.find(&alias.to_lowercase()) {
+                    if context_blocked(&lower, pos, pos + alias.len(), &rule.blacklist) {
+                        continue;
+                    }
+                }
+            }
+            out = replace_whole_word(&out, alias, &rule.target);
+        }
+        out = apply_fuzzy_pinyin(&out, rule, pinyin);
+    }
+    out.trim().to_string()
+}
+
+struct CachedFiles {
+    rules_path: PathBuf,
+    rules_mtime: Option<SystemTime>,
+    rules: Vec<RichRule>,
+    pinyin_path: PathBuf,
+    pinyin_mtime: Option<SystemTime>,
+    pinyin: HashMap<char, String>,
+}
+
+/// `(path, mtime)`-keyed hot-reload cache for external `rules.txt` and optional
+/// `pinyin.txt` (inspired by `whisper-local`'s `MapCache`).
+pub fn correct_with_external_files(
+    text: &str,
+    base_rules: &[TermRule],
+    rules_path: &Path,
+    pinyin_path: &Path,
+) -> String {
+    static CACHE: OnceLock<Mutex<Option<CachedFiles>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let rules_mtime = std::fs::metadata(rules_path).and_then(|m| m.modified()).ok();
+    let pinyin_mtime = std::fs::metadata(pinyin_path).and_then(|m| m.modified()).ok();
+
+    let (rich_rules, pinyin_map) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_reload = match guard.as_ref() {
+            Some(c) => {
+                c.rules_path != rules_path
+                    || c.rules_mtime != rules_mtime
+                    || c.pinyin_path != pinyin_path
+                    || c.pinyin_mtime != pinyin_mtime
+            }
+            None => true,
+        };
+        if needs_reload {
+            let rules = if rules_mtime.is_some() {
+                std::fs::read_to_string(rules_path)
+                    .map(|s| parse_rich_rules(&s))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let pinyin = if pinyin_mtime.is_some() {
+                std::fs::read_to_string(pinyin_path)
+                    .map(|s| parse_pinyin_table(&s))
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            *guard = Some(CachedFiles {
+                rules_path: rules_path.to_path_buf(),
+                rules_mtime,
+                rules,
+                pinyin_path: pinyin_path.to_path_buf(),
+                pinyin_mtime,
+                pinyin,
+            });
+        }
+        let c = guard.as_ref().expect("cache just populated");
+        (c.rules.clone(), c.pinyin.clone())
+    };
+
+    let after_base = correct(text, base_rules);
+    if rich_rules.is_empty() {
+        return after_base;
+    }
+    apply_rich_rules(&after_base, &rich_rules, &pinyin_map)
+}
+
 /// Applies every rule in order, then trims.
 pub fn correct(text: &str, rules: &[TermRule]) -> String {
     let mut out = text.to_string();
@@ -256,6 +651,47 @@ mod tests {
         let parsed =
             parse_rules("# comment\n\ncloud code => Claude Code\n broken line \n=> nothing\n");
         assert_eq!(parsed, vec![TermRule::new("cloud code", "Claude Code")]);
+    }
+
+    #[test]
+    fn rich_rules_support_blacklist_and_fuzzy_pinyin() {
+        let rules = parse_rich_rules(
+            "# comment\n麦当劳|买当劳 ~~~ 股票|基金\nfoo:bar\n",
+        );
+        assert_eq!(rules.len(), 2);
+        let py = parse_pinyin_table("麦 mai4\n买 mai3\n当 dang1\n劳 lao2\n");
+        assert_eq!(
+            apply_rich_rules("我想去买当劳吃饭", &rules, &py),
+            "我想去麦当劳吃饭"
+        );
+        // Blacklist window blocks replacement when context matches.
+        assert_eq!(
+            apply_rich_rules("看看麦当劳股票和买当劳基金", &rules, &py),
+            "看看麦当劳股票和买当劳基金"
+        );
+        assert_eq!(apply_rich_rules("say foo", &rules, &py), "say bar");
+    }
+
+    #[test]
+    fn pinyin_near_sound_pairs_cost_half() {
+        // Two near-sound syllables: (0.5 + 0.5) / 2.0 = 0.5 cost -> 0.5 similarity.
+        let a = vec!["shan".into(), "in".into()];
+        let b = vec!["san".into(), "ing".into()];
+        let score = pinyin_similarity(&a, &b);
+        assert!((score - 0.5).abs() < 0.01, "score={score}");
+        // One exact + one near-sound syllable -> 0.75 similarity.
+        let c = vec!["mai".into(), "dang".into()];
+        let d = vec!["mai".into(), "dan".into()];
+        assert!((pinyin_similarity(&c, &d) - 0.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn semantic_unit_counter_and_trailing_punc_stripping() {
+        assert_eq!(count_semantic_units("你好世界"), 4);
+        assert_eq!(count_semantic_units("用 Claude Code 写"), 4);
+        assert_eq!(strip_trailing_punc("好的。", 8), "好的");
+        assert_eq!(strip_trailing_punc("这是一句非常非常非常长的中文句子。", 8), "这是一句非常非常非常长的中文句子。");
+        assert_eq!(strip_trailing_punc("真的吗？", 8), "真的吗？");
     }
 
     #[test]

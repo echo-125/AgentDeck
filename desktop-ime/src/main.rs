@@ -8,7 +8,9 @@ use agentdeck_ime::{config, engine, net, state, ui, win};
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
 
 use crate::state::AppState;
 
@@ -56,17 +58,38 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
+/// Brings the already-running instance's main window to the foreground instead
+/// of showing a blocking error dialog when the user launches the exe again.
+fn focus_existing_window() -> bool {
+    let class = win::wide(ui::main_window::CLASS_NAME);
+    unsafe {
+        let Ok(hwnd) = FindWindowW(win::pcwstr(&class), windows::core::PCWSTR::null()) else {
+            return false;
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 fn main() {
     ui::main_window::set_dpi_aware();
     ui::main_window::init_common_controls();
+    win::log::init(&config::Config::base_dir());
 
     let Some(_guard) = acquire_single_instance() else {
-        fatal(
-            "AgentDeck 语音输入法",
-            "已经有一个实例在运行（看系统托盘）。",
-        );
+        if !focus_existing_window() {
+            fatal(
+                "AgentDeck 语音输入法",
+                "已经有一个实例在运行（看系统托盘）。",
+            );
+        }
         return;
     };
+    win::log::info("AgentDeck IME starting");
 
     let config_path = config::Config::config_path();
     let (cfg, cfg_err) = config::Config::load(&config_path);

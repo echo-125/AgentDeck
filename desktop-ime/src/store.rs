@@ -29,22 +29,56 @@ pub struct Record {
     pub pcm: Vec<u8>,
 }
 
+/// Lightweight metadata view for the history list view: avoids cloning up to
+/// 60 full PCM audio buffers on every UI refresh.
+#[derive(Debug, Clone)]
+pub struct RecordSummary {
+    pub id: u64,
+    pub at: SystemTime,
+    pub origin: String,
+    pub text: String,
+    pub err: String,
+    pub elapsed_ms: i64,
+    pub audio_ms: i64,
+}
+
+impl RecordSummary {
+    pub fn time_label(&self) -> String {
+        format_local_time(self.at)
+    }
+}
+
 impl Record {
     pub fn wav(&self) -> Vec<u8> {
         crate::audio::pcm_to_wav(&self.pcm, self.rate, self.channels, 16)
     }
 
     pub fn time_label(&self) -> String {
-        let secs = self
-            .at
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let secs = add_local_offset(secs);
-        let day = secs.rem_euclid(86_400);
-        let (h, m, s) = (day / 3600, (day / 60) % 60, day % 60);
-        format!("{h:02}:{m:02}:{s:02}")
+        format_local_time(self.at)
     }
+
+    fn summary(&self) -> RecordSummary {
+        RecordSummary {
+            id: self.id,
+            at: self.at,
+            origin: self.origin.clone(),
+            text: self.text.clone(),
+            err: self.err.clone(),
+            elapsed_ms: self.elapsed_ms,
+            audio_ms: self.audio_ms,
+        }
+    }
+}
+
+fn format_local_time(at: SystemTime) -> String {
+    let secs = at
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let secs = add_local_offset(secs);
+    let day = secs.rem_euclid(86_400);
+    let (h, m, s) = (day / 3600, (day / 60) % 60, day % 60);
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 /// Adds the machine's local UTC offset (including the current DST state) to a
@@ -113,6 +147,16 @@ impl Store {
 
     pub fn list(&self) -> Vec<Record> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Returns metadata-only summaries without cloning any PCM audio bytes.
+    pub fn list_summaries(&self) -> Vec<RecordSummary> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(Record::summary)
+            .collect()
     }
 
     pub fn get(&self, id: u64) -> Option<Record> {

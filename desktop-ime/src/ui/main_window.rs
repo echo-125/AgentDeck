@@ -73,6 +73,7 @@ pub struct Ui {
     pub models: Vec<engine::ModelInfo>,
     pub tray: Option<crate::win::tray::Tray>,
     pub mic: Option<crate::win::mic::MicCapture>,
+    pub overlay: Option<super::overlay::Overlay>,
     /// Cached slow probes. They are refreshed on worker threads; the UI only
     /// ever reads these fields.
     lan_ip: String,
@@ -329,6 +330,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             models: Vec::new(),
             tray: None,
             mic: None,
+            overlay: None,
             lan_ip: String::new(),
             lan_inflight: false,
             lan_polled: None,
@@ -338,6 +340,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             preset_indices: Vec::new(),
         });
         ui.font = make_font(ui.dpi);
+        ui.overlay = super::overlay::Overlay::create(ui.dpi);
         build_controls(&mut ui);
         load_config_into_controls(&mut ui);
         refresh_models(&mut ui);
@@ -383,6 +386,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         );
         drop(ui.tray.take());
         drop(ui.mic.take());
+        drop(ui.overlay.take());
         if !ui.font.0.is_null() {
             unsafe {
                 let _ = DeleteObject(ui.font);
@@ -1340,7 +1344,15 @@ fn build_controls(ui: &mut Ui) {
                 LPARAM(LVS_EX_FULLROWSELECT as isize),
             );
         }
-        add_columns(h, &[("模型", 290), ("大小", 76), ("备注", 130)]);
+        let d = ui.dpi;
+        add_columns(
+            h,
+            &[
+                ("模型", scale(290, d)),
+                ("大小", scale(76, d)),
+                ("备注", scale(130, d)),
+            ],
+        );
     }
 
     apply_font(ui);
@@ -1689,6 +1701,12 @@ fn refresh_status(ui: &mut Ui) {
         ),
     );
 
+    if let Some(overlay) = ui.overlay.as_mut() {
+        let cfg = st.config();
+        let last_err = st.last_inject();
+        overlay.update_from_status(cfg.overlay_enabled, &lv.phase, lv.rms, &last_err);
+    }
+
     // Model tab status.
     if ui.tab == 1 {
         let vram = if let Some(reading) = ui.vram.clone() {
@@ -1698,10 +1716,17 @@ fn refresh_status(ui: &mut Ui) {
         } else {
             engine::format_vram(None)
         };
+        let tail = st.engine.log_tail();
+        let tail_line = tail
+            .iter()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| format!("\n日志: {}", l.trim()))
+            .unwrap_or_default();
         ui.set_text(
             id::MOD_STATUS,
             &format!(
-                "{}\n端口 {} · {} · {}",
+                "{}\n端口 {} · {} · {}{}",
                 if engine.running {
                     "服务运行中"
                 } else {
@@ -1713,7 +1738,8 @@ fn refresh_status(ui: &mut Ui) {
                 } else {
                     &engine.model
                 },
-                vram
+                vram,
+                tail_line,
             ),
         );
     }
@@ -1728,7 +1754,7 @@ fn refresh_history(ui: &Ui) {
         SendMessageW(list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
         SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
     }
-    let records = ui.state.store.list();
+    let records = ui.state.store.list_summaries();
     for (i, rec) in records.iter().enumerate() {
         let cells = [
             rec.time_label(),

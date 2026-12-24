@@ -37,12 +37,17 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_V,
+    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyImage, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
@@ -78,6 +83,7 @@ const SHELL_CLASSES: &[&str] = &[
 pub enum Chord {
     CtrlV,
     CtrlShiftV,
+    Unicode,
 }
 
 impl Chord {
@@ -85,6 +91,7 @@ impl Chord {
         match self {
             Chord::CtrlV => "Ctrl+V",
             Chord::CtrlShiftV => "Ctrl+Shift+V",
+            Chord::Unicode => "Unicode 直输",
         }
     }
 }
@@ -266,6 +273,73 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Integrity level RID for a process token (e.g. 0x2000 Medium, 0x3000 High).
+/// Returns `None` on failure so callers fail open without blocking normal apps.
+fn token_integrity_rid(process: HANDLE) -> Option<u32> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        if needed == 0 || needed > 4096 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok.is_err() {
+            return None;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        if label.Label.Sid.is_invalid() {
+            return None;
+        }
+        let count_ptr = GetSidSubAuthorityCount(label.Label.Sid);
+        if count_ptr.is_null() || *count_ptr == 0 {
+            return None;
+        }
+        let last_idx = (*count_ptr - 1) as u32;
+        let sub_ptr = GetSidSubAuthority(label.Label.Sid, last_idx);
+        if sub_ptr.is_null() {
+            return None;
+        }
+        Some(*sub_ptr)
+    }
+}
+
+/// True when the target process runs at a strictly higher UIPI integrity level
+/// than AgentDeck (e.g. Administrator terminal while we are Medium). Synthetic
+/// keystrokes to such windows are silently dropped by Windows.
+fn is_uipi_blocked(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let self_rid = token_integrity_rid(GetCurrentProcess());
+        let Some(our_il) = self_rid else {
+            return false;
+        };
+        let target_proc = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => handle,
+            // ACCESS_DENIED against a known PID usually means a protected or
+            // higher-integrity process that will also reject SendInput.
+            Err(e) => return e.code().0 as u32 == 0x8007_0005,
+        };
+        let target_il = token_integrity_rid(target_proc);
+        let _ = CloseHandle(target_proc);
+        matches!(target_il, Some(il) if il > our_il)
+    }
+}
+
 /// Everything we need to know about the paste target, sampled once from one
 /// `GetForegroundWindow()` call so the shell/own/fullscreen guards and the
 /// executable/chord choice cannot disagree about which window is focused.
@@ -276,6 +350,7 @@ struct Target {
     own: bool,
     shell: bool,
     fullscreen: bool,
+    elevated: bool,
 }
 
 fn sample_target() -> Option<Target> {
@@ -295,6 +370,7 @@ fn sample_target() -> Option<Target> {
             own: is_own_window_pid_class(pid, &class),
             shell: is_shell_surface(&class),
             fullscreen: is_fullscreen_hwnd(hwnd),
+            elevated: is_uipi_blocked(pid),
             class,
             exe,
         })
@@ -888,11 +964,100 @@ pub fn press_chord(chord: Chord) -> bool {
     match chord {
         Chord::CtrlV => press_sequence(&CTRL_V_EVENTS),
         Chord::CtrlShiftV => press_sequence(&CTRL_SHIFT_V_EVENTS),
+        Chord::Unicode => false,
     }
 }
 
 pub fn press_enter() -> bool {
     press_sequence(&[(VK_RETURN, false), (VK_RETURN, true)])
+}
+
+/// Sends text directly via `KEYEVENTF_UNICODE` without touching the clipboard.
+/// Returns `(all_sent, dropped_units)`. Newlines emit a real `VK_RETURN` so
+/// chat boxes and editors treat them as line breaks rather than literal 0x0A.
+pub fn type_unicode(text: &str) -> (bool, usize) {
+    const CHUNK_EVENTS: usize = 40; // 20 UTF-16 code units per SendInput call
+    let clean = text.replace('\r', "");
+    let mut dropped = 0usize;
+    let mut batch: Vec<INPUT> = Vec::with_capacity(CHUNK_EVENTS);
+
+    for (line_idx, line) in clean.split('\n').enumerate() {
+        if line_idx > 0 && !press_enter() {
+            dropped += 1;
+        }
+        batch.clear();
+        for unit in line.encode_utf16() {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            if batch.len() >= CHUNK_EVENTS {
+                let sent = send(&batch);
+                if sent < batch.len() {
+                    dropped += (batch.len() - sent).div_ceil(2);
+                }
+                batch.clear();
+                sleep(Duration::from_millis(1));
+            }
+        }
+        if !batch.is_empty() {
+            let sent = send(&batch);
+            if sent < batch.len() {
+                dropped += (batch.len() - sent).div_ceil(2);
+            }
+            batch.clear();
+            sleep(Duration::from_millis(1));
+        }
+    }
+    (dropped == 0, dropped)
+}
+
+/// Per-app delivery rules passed into [`deliver_with_policy`].
+#[derive(Debug, Clone, Default)]
+pub struct InjectPolicy<'a> {
+    pub auto_enter: bool,
+    pub restore_delay_ms: u64,
+    pub paste_delay_ms: u64,
+    pub ctrl_shift_v_apps: &'a [String],
+    pub direct_apps: &'a [String],
+    pub paste_apps: &'a [String],
+    pub enter_apps: &'a [String],
+}
+
+fn app_listed(exe: &str, apps: &[String]) -> bool {
+    if exe.is_empty() {
+        return false;
+    }
+    let lower = exe.to_ascii_lowercase();
+    apps.iter().any(|a| a.to_ascii_lowercase() == lower)
+}
+
+fn target_label(target: &Target) -> String {
+    if target.exe.is_empty() {
+        target.class.clone()
+    } else {
+        target.exe.clone()
+    }
 }
 
 // ---------------------------------------------------------------- entry point
@@ -926,6 +1091,28 @@ pub fn deliver_with(
     paste_delay_ms: u64,
     ctrl_shift_v_apps: &[String],
 ) -> InjectReport {
+    deliver_with_policy(
+        hwnd,
+        text,
+        &InjectPolicy {
+            auto_enter,
+            restore_delay_ms,
+            paste_delay_ms,
+            ctrl_shift_v_apps,
+            direct_apps: &[],
+            paste_apps: &[],
+            enter_apps: &[],
+        },
+    )
+}
+
+/// Delivers `text` according to foreground safety guards and per-app policy:
+/// * Elevated (UIPI) targets are skipped explicitly instead of failing silently.
+/// * `direct_apps` (unless overridden by `paste_apps`) use `KEYEVENTF_UNICODE`
+///   without touching the clipboard.
+/// * If full clipboard backup fails because of an unsupported format, falls back
+///   to `KEYEVENTF_UNICODE` so neither the clipboard nor the utterance is lost.
+pub fn deliver_with_policy(hwnd: HWND, text: &str, policy: &InjectPolicy<'_>) -> InjectReport {
     if text.trim().is_empty() {
         return InjectReport::blocked("文本为空");
     }
@@ -953,22 +1140,61 @@ pub fn deliver_with(
     // A borderless fullscreen app (game, video, presentation) must never get a
     // stray paste chord.
     if target.fullscreen {
-        let app = if target.exe.is_empty() {
-            target.class.as_str()
-        } else {
-            target.exe.as_str()
-        };
+        let app = target_label(&target);
         return InjectReport::blocked(format!(
             "焦点在全屏应用（{app}），已跳过上屏（文本见历史列表）"
         ));
     }
+    if target.elevated {
+        let app = target_label(&target);
+        return InjectReport::blocked(format!(
+            "目标窗口 {app} 为管理员权限（UIPI 拦截），已跳过上屏"
+        ));
+    }
+
+    let should_enter = policy.auto_enter || app_listed(&target.exe, policy.enter_apps);
+    let force_paste = app_listed(&target.exe, policy.paste_apps);
+    let prefer_direct = !force_paste && app_listed(&target.exe, policy.direct_apps);
+
+    let deliver_unicode = |reason: &str| -> InjectReport {
+        if !target.still_foreground() {
+            return InjectReport::blocked("前台窗口已变化，已取消上屏");
+        }
+        let (ok, dropped) = type_unicode(text);
+        let mut note = reason.to_string();
+        if dropped > 0 {
+            if !note.is_empty() {
+                note.push('；');
+            }
+            note.push_str(&format!("有 {dropped} 个字符被系统拒绝"));
+        }
+        if ok && should_enter && !press_enter() {
+            if !note.is_empty() {
+                note.push('；');
+            }
+            note.push_str("自动回车按键失败");
+        }
+        InjectReport {
+            delivered: ok || dropped == 0,
+            target_app: target_label(&target),
+            chord: Chord::Unicode,
+            restored: true,
+            note,
+        }
+    };
+
+    if prefer_direct {
+        return deliver_unicode("");
+    }
 
     // Snapshot EVERY original format before touching the clipboard. If even one
-    // cannot be saved, refuse injection and leave the clipboard untouched.
+    // cannot be saved, fall back to direct Unicode typing instead of losing
+    // either the clipboard or the utterance.
     let mut snapshot = match snapshot_clipboard(hwnd) {
         Ok(snapshot) => snapshot,
         Err(e) => {
-            return InjectReport::blocked(format!("无法完整备份剪贴板（{e}），未覆写原内容"));
+            crate::win::log::warn(&format!("剪贴板无法完整备份，回退 Unicode 直输: {e}"));
+            return deliver_unicode("剪贴板格式不支持备份，已改用直输");
         }
     };
 
@@ -992,7 +1218,7 @@ pub fn deliver_with(
         }
     };
 
-    sleep(Duration::from_millis(paste_delay_ms.max(10)));
+    sleep(Duration::from_millis(policy.paste_delay_ms.max(10)));
     // Re-check foreground focus right before pressing the paste chord so a
     // window switch during paste_delay_ms never receives stray text.
     if !target.still_foreground() {
@@ -1000,7 +1226,7 @@ pub fn deliver_with(
         return blocked_after_write("前台窗口已变化，已取消上屏".into(), outcome);
     }
 
-    let chord = chord_for(&target.exe, ctrl_shift_v_apps);
+    let chord = chord_for(&target.exe, policy.ctrl_shift_v_apps);
     if !press_chord(chord) {
         // Put the original back before reporting, so a failed paste does not
         // also cost the user their clipboard.
@@ -1008,9 +1234,9 @@ pub fn deliver_with(
         return blocked_after_write("按键注入失败（SendInput 被拒绝）".into(), outcome);
     }
 
-    sleep(Duration::from_millis(restore_delay_ms.max(20)));
+    sleep(Duration::from_millis(policy.restore_delay_ms.max(20)));
     let mut note = String::new();
-    if auto_enter && !press_enter() {
+    if should_enter && !press_enter() {
         note.push_str("自动回车按键失败；");
     }
     let outcome = restore_snapshot(hwnd, &mut snapshot, Some(our_seq));
@@ -1023,11 +1249,7 @@ pub fn deliver_with(
 
     InjectReport {
         delivered: true,
-        target_app: if target.exe.is_empty() {
-            target.class
-        } else {
-            target.exe
-        },
+        target_app: target_label(&target),
         chord,
         restored,
         note,
