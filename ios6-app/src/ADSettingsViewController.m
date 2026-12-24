@@ -10,6 +10,7 @@
 #import "ADSettingsViewController.h"
 #import "ADSettings.h"
 #import "ADRootViewController.h"
+#import "ADNetClient.h"
 
 typedef NS_ENUM(NSInteger, ADSettingsSection) {
     ADSettingsSectionConnection = 0,
@@ -21,10 +22,12 @@ typedef NS_ENUM(NSInteger, ADSettingsSection) {
 
 static NSString *const ADCellIdentifier = @"ADSettingsCell";
 
-@interface ADSettingsViewController () <UITextFieldDelegate, UIAlertViewDelegate>
+@interface ADSettingsViewController () <UITextFieldDelegate, UIAlertViewDelegate, UIActionSheetDelegate>
 @property (nonatomic, strong) NSMutableDictionary *prefs;
 /// Which key the IP / port / name editor is currently editing.
 @property (nonatomic, copy) NSString *editingKey;
+@property (nonatomic, strong) NSArray *discoveredServers;
+@property (nonatomic, assign) BOOL scanning;
 @end
 
 @implementation ADSettingsViewController
@@ -155,9 +158,9 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case ADSettingsSectionConnection:  return 4; // host, port, name, reconnect
+        case ADSettingsSectionConnection:  return 5; // host, port, name, scan, reconnect
         case ADSettingsSectionTrigger:     return 3; // hold, toggle, touch
-        case ADSettingsSectionInteraction: return 3; // always-on, haptic, sound
+        case ADSettingsSectionInteraction: return 6; // always-on, dim, haptic, sound, gain, mode
         case ADSettingsSectionTweak:       return 1; // master switch
     }
     return 0;
@@ -189,6 +192,12 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
                 cell.textLabel.text = @"设备名称";
                 cell.detailTextLabel.text = [self stringForKey:ADKeyDeviceName fallback:@"iPhone 4s"];
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            } else if (indexPath.row == 3) {
+                cell.textLabel.text = self.scanning ? @"正在扫描局域网…" : @"扫描局域网 PC";
+                cell.textLabel.textColor = self.scanning
+                    ? [UIColor grayColor]
+                    : [UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0];
+                cell.selectionStyle = UITableViewCellSelectionStyleBlue;
             } else {
                 cell.textLabel.text = @"重新连接";
                 cell.textLabel.textColor = [UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0];
@@ -208,18 +217,32 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
             break;
         }
         case ADSettingsSectionInteraction: {
-            NSString *key = nil;
-            NSString *title = nil;
-            switch (indexPath.row) {
-                case 0: key = ADKeyScreenAlwaysOn;  title = @"屏幕常亮"; break;
-                case 1: key = ADKeyHapticOnStart;   title = @"开始时震动"; break;
-                default: key = ADKeySoundOnStart;   title = @"开始时提示音"; break;
+            if (indexPath.row <= 3) {
+                NSString *key = nil;
+                NSString *title = nil;
+                switch (indexPath.row) {
+                    case 0: key = ADKeyScreenAlwaysOn; title = @"屏幕常亮"; break;
+                    case 1: key = ADKeyDimWhenIdle;    title = @"常亮暗屏防误触"; break;
+                    case 2: key = ADKeyHapticOnStart;  title = @"开始/错误震动"; break;
+                    default: key = ADKeySoundOnStart;  title = @"提示音反馈"; break;
+                }
+                cell.textLabel.text = title;
+                cell.accessoryType = [self boolForKey:key]
+                    ? UITableViewCellAccessoryCheckmark
+                    : UITableViewCellAccessoryNone;
+                cell.selectionStyle = UITableViewCellSelectionStyleBlue;
+            } else if (indexPath.row == 4) {
+                NSInteger gain = ADSanitizeMicGainDb([[self.prefs objectForKey:ADKeyMicGainDb] integerValue]);
+                cell.textLabel.text = @"麦克风增益";
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"+%ld dB", (long)gain];
+                cell.selectionStyle = UITableViewCellSelectionStyleBlue;
+            } else {
+                NSInteger mode = ADSanitizeAudioSessionMode(
+                    [[self.prefs objectForKey:ADKeyAudioSessionMode] integerValue]);
+                cell.textLabel.text = @"音频会话模式";
+                cell.detailTextLabel.text = ADAudioSessionModeTitle(mode);
+                cell.selectionStyle = UITableViewCellSelectionStyleBlue;
             }
-            cell.textLabel.text = title;
-            cell.accessoryType = [self boolForKey:key]
-                ? UITableViewCellAccessoryCheckmark
-                : UITableViewCellAccessoryNone;
-            cell.selectionStyle = UITableViewCellSelectionStyleBlue;
             break;
         }
         case ADSettingsSectionTweak: {
@@ -244,23 +267,10 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
             if (indexPath.row == 0) [self editText:ADKeyPCHost title:@"PC 地址" keyboard:UIKeyboardTypeNumbersAndPunctuation];
             else if (indexPath.row == 1) [self editText:ADKeyPCPort title:@"端口" keyboard:UIKeyboardTypeNumberPad];
             else if (indexPath.row == 2) [self editText:ADKeyDeviceName title:@"设备名称" keyboard:UIKeyboardTypeDefault];
+            else if (indexPath.row == 3) [self scanLAN];
             else {
                 // Force an actual reconnect even if host/port did not change.
-                ADRootViewController *root = nil;
-                for (UIViewController *vc in self.navigationController.viewControllers) {
-                    if ([vc isKindOfClass:[ADRootViewController class]]) {
-                        root = (ADRootViewController *)vc;
-                        break;
-                    }
-                }
-                if (root != nil) {
-                    [root requestReconnect];
-                } else {
-                    // Should not happen, but still trigger a settings re-read.
-                    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                         (__bridge CFStringRef)ADNotifySettingsChanged,
-                                                         NULL, NULL, true);
-                }
+                [self triggerRootReconnect];
             }
             break;
 
@@ -274,13 +284,25 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
         }
 
         case ADSettingsSectionInteraction: {
-            NSString *key = nil;
-            switch (indexPath.row) {
-                case 0: key = ADKeyScreenAlwaysOn; break;
-                case 1: key = ADKeyHapticOnStart; break;
-                default: key = ADKeySoundOnStart; break;
+            if (indexPath.row <= 3) {
+                NSString *key = nil;
+                switch (indexPath.row) {
+                    case 0: key = ADKeyScreenAlwaysOn; break;
+                    case 1: key = ADKeyDimWhenIdle; break;
+                    case 2: key = ADKeyHapticOnStart; break;
+                    default: key = ADKeySoundOnStart; break;
+                }
+                [self setBool:![self boolForKey:key] forKey:key];
+            } else if (indexPath.row == 4) {
+                NSInteger gain = ADSanitizeMicGainDb([[self.prefs objectForKey:ADKeyMicGainDb] integerValue]);
+                NSInteger next = (gain >= 15) ? 0 : (gain + 3);
+                [self setObject:@(next) forKey:ADKeyMicGainDb];
+            } else {
+                NSInteger mode = ADSanitizeAudioSessionMode(
+                    [[self.prefs objectForKey:ADKeyAudioSessionMode] integerValue]);
+                NSInteger next = (mode + 1) % 3;
+                [self setObject:@(next) forKey:ADKeyAudioSessionMode];
             }
-            [self setBool:![self boolForKey:key] forKey:key];
             [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ADSettingsSectionInteraction]
                           withRowAnimation:UITableViewRowAnimationNone];
             break;
@@ -292,6 +314,84 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
                           withRowAnimation:UITableViewRowAnimationNone];
             break;
         }
+    }
+}
+
+#pragma mark - 局域网扫描
+
+- (void)triggerRootReconnect {
+    ADRootViewController *root = nil;
+    for (UIViewController *vc in self.navigationController.viewControllers) {
+        if ([vc isKindOfClass:[ADRootViewController class]]) {
+            root = (ADRootViewController *)vc;
+            break;
+        }
+    }
+    if (root != nil) {
+        [root requestReconnect];
+    } else {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)ADNotifySettingsChanged,
+                                             NULL, NULL, true);
+    }
+}
+
+- (void)scanLAN {
+    if (self.scanning) return;
+    self.scanning = YES;
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ADSettingsSectionConnection]
+                  withRowAnimation:UITableViewRowAnimationNone];
+
+    NSInteger port = ADSanitizePort([[self.prefs objectForKey:ADKeyPCPort] integerValue]);
+    [ADNetClient discoverServersOnPort:port completion:^(NSArray *servers) {
+        self.scanning = NO;
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ADSettingsSectionConnection]
+                      withRowAnimation:UITableViewRowAnimationNone];
+        if (servers.count == 0) {
+            UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"未发现 PC"
+                                                            message:@"请确认电脑端 AgentDeck 已启动且在同一 Wi-Fi，或手动填写 IP。"
+                                                           delegate:nil
+                                                  cancelButtonTitle:@"知道了"
+                                                  otherButtonTitles:nil];
+            [alert show];
+            return;
+        }
+        if (servers.count == 1) {
+            [self applyDiscoveredServer:[servers objectAtIndex:0]];
+            return;
+        }
+        self.discoveredServers = servers;
+        UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:@"选择局域网 PC"
+                                                           delegate:self
+                                                  cancelButtonTitle:nil
+                                             destructiveButtonTitle:nil
+                                                  otherButtonTitles:nil];
+        for (NSDictionary *entry in servers) {
+            NSString *label = [NSString stringWithFormat:@"%@ (%@:%@)",
+                               [entry objectForKey:@"server"],
+                               [entry objectForKey:@"host"],
+                               [entry objectForKey:@"port"]];
+            [sheet addButtonWithTitle:label];
+        }
+        sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"取消"];
+        [sheet showInView:self.view];
+    }];
+}
+
+- (void)applyDiscoveredServer:(NSDictionary *)entry {
+    NSString *host = ADSanitizeHost([entry objectForKey:@"host"]);
+    NSInteger port = ADSanitizePort([[entry objectForKey:@"port"] integerValue]);
+    [self setObject:host forKey:ADKeyPCHost];
+    [self setObject:@(port) forKey:ADKeyPCPort];
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ADSettingsSectionConnection]
+                  withRowAnimation:UITableViewRowAnimationNone];
+    [self triggerRootReconnect];
+}
+
+- (void)actionSheet:(UIActionSheet *)actionSheet clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (buttonIndex == actionSheet.cancelButtonIndex || buttonIndex < 0) return;
+    if ((NSUInteger)buttonIndex < self.discoveredServers.count) {
+        [self applyDiscoveredServer:[self.discoveredServers objectAtIndex:(NSUInteger)buttonIndex]];
     }
 }
 

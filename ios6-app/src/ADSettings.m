@@ -15,6 +15,9 @@ NSString *const ADKeyHapticOnStart = @"hapticOnStart";
 NSString *const ADKeySoundOnStart = @"soundOnStart";
 NSString *const ADKeyTweakEnabled = @"tweakEnabled";
 NSString *const ADKeyKeepLastRecording = @"keepLastRecording";
+NSString *const ADKeyMicGainDb = @"micGainDb";
+NSString *const ADKeyAudioSessionMode = @"audioSessionMode";
+NSString *const ADKeyDimWhenIdle = @"dimWhenIdle";
 
 NSString *const ADNotifySettingsChanged = @"com.he2000.agentdeck.settings.changed";
 NSString *const ADNotifyHomeDown = @"com.he2000.agentdeck.home.down";
@@ -67,6 +70,9 @@ NSDictionary *ADDefaultPrefs(void) {
         ADKeySoundOnStart: @NO,
         ADKeyTweakEnabled: @YES,
         ADKeyKeepLastRecording: @YES,
+        ADKeyMicGainDb: @0,
+        ADKeyAudioSessionMode: @0,
+        ADKeyDimWhenIdle: @NO,
     };
 }
 
@@ -242,6 +248,26 @@ NSString *ADSanitizeDeviceName(NSString *name) {
 ADTriggerMode ADSanitizeTriggerMode(NSInteger mode) {
     if (mode < ADTriggerModeHold || mode > ADTriggerModeTouch) return ADTriggerModeHold;
     return (ADTriggerMode)mode;
+}
+
+NSInteger ADSanitizeMicGainDb(NSInteger gainDb) {
+    if (gainDb < 0) return 0;
+    if (gainDb > 15) return 15;
+    // Snap to nearest 3 dB preset step: 0, 3, 6, 9, 12, 15.
+    return ((gainDb + 1) / 3) * 3;
+}
+
+NSInteger ADSanitizeAudioSessionMode(NSInteger mode) {
+    if (mode < 0 || mode > 2) return 0;
+    return mode;
+}
+
+NSString *ADAudioSessionModeTitle(NSInteger mode) {
+    switch (ADSanitizeAudioSessionMode(mode)) {
+        case 1:  return @"Measurement";
+        case 2:  return @"VoiceChat";
+        default: return @"Default";
+    }
 }
 
 NSString *ADTriggerModeTitle(ADTriggerMode mode) {

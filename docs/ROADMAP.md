@@ -57,14 +57,19 @@
 - [x] **6.3 自动重连次数上限（`ADNetClient.h/.m`）**：新增 `ADNetStateStopped = 3` 与 `maxAutoRetries`（默认 `10`，`0` 表示无限），连续失败达上限后休眠在 wake pipe（零轮询省电），点击「重连」/ 设置页重连 / 修改地址端口立即唤醒并清零计数恢复连接。
 
 ## Phase 7：iOS 6 App 状态真实性 & 听觉/触觉反馈（参考 `CoMic` / `QuicMic`）
-- [ ] **7.1 修掉假连接与假“等待识别”**：`ADNetClient` 仅在收到 `HELLO_ACK` 后才切换 `ADNetStateConnected`；`ADRootViewController` 区分 `idle / recording / localOnly / sending / waitingResult / resultOK / resultFailed`，离线录音与断线丢帧不再误显示“等待识别”。
-- [ ] **7.2 补全开始/停止/成功/失败反馈**：`AudioServicesPlaySystemSound` + 震动区分开始(`1113`)、结束(`1114`)、按键/失败提示，盲操 Home 键清晰可控。
-- [ ] **7.3 软件增益 + RMS 电平 + 削波红闪 1s**：浮点感知增益 + 软限幅，电平条改用 RMS 驱动、削波红闪 1.0s；缓冲调整为 `4~5×1600B`（50ms）降低延迟。
+- [x] **7.1 修掉假连接与假“等待识别”**：`ADNetClient` 仅在收到合法 `HELLO_ACK` 后才切换 `ADNetStateConnected`；`ADRootViewController` 引入 `ADUtteranceState` 状态机（`Idle / Recording / LocalOnly / Waiting / OK / Failed / Interrupted`），断连通过 `didInterruptUtterance:` 立刻通知 UI，离线录音与断线丢帧不再误显示“等待识别”。
+- [x] **7.2 补全开始/停止/成功/失败反馈**：`AudioServicesPlaySystemSound` + 震动区分开始(`1113`)、结束(`1114`)、失败/中断(`1053`)、按键轻反馈(`1104`)。
+- [x] **7.3 软件增益 + RMS 电平 + 削波红闪 1s**：`0 / +3 / +6 / +9 / +12 / +15 dB` 浮点增益 + `0.85` 膝点 `tanhf` 软限幅，电平表改用 RMS 驱动、限幅前削波红闪 `1.0s`；缓冲调整为 `4×1600B`（50ms）降低延迟。
 
 ## Phase 8：iOS 6 App 连接便利性、稳定性与省电（P1/P2）
-- [ ] **8.1 RTT 测速展示**：`PING` 携带时间戳，`PONG` 回算平滑 RTT 并显示在连接状态行。
-- [ ] **8.2 LAN UDP 自动发现**：`getifaddrs()` 广播探测 + 设置页一键扫描填入 IP:Port（保留手动填写兜底）。
-- [ ] **8.3 采集卡死 Watchdog & 可选 `AVAudioSessionMode`**：超过 2.5–3s 无回调自动停录并提示；设置页支持对比 `Default` / `Measurement` / `VoiceChat`。
-- [ ] **8.4 识别结果完整预览/复制 + 触屏上滑取消**：结果区支持滚动/展开复制；触屏按钮滑出取消不发送。
-- [ ] **8.5 按需刷新 UI、暗屏省电遮罩、Wi-Fi 可达性感知与退避**（`SCNetworkReachability`）；来电中断结束改为提示不自动开麦。
+- [x] **8.1 RTT 测速展示**：`PING` 携带 `mach_absolute_time()` 单调毫秒时间戳，`PONG` 做 EMA 平滑 RTT 并显示在连接状态行（`PC 已连接 · 12ms`）。
+- [x] **8.2 LAN UDP 自动发现**：PC 端 `net.rs` 同端口 UDP `7801` 响应 `AGENTDECK_DISCOVER_V1`；iOS 端 `getifaddrs()` 广播探测 + 设置页「扫描局域网 PC」（保留手动填写兜底）。
+- [x] **8.3 采集卡死 Watchdog & 可选 `AVAudioSessionMode`**：超过 `3.0s` 无回调自动停录并提示；设置页支持切换 `Default / Measurement / VoiceChat`。
+- [x] **8.4 识别结果完整预览/复制 + 触屏滑出取消**：结果区支持滚动并新增「复制」按钮；触屏按钮滑出变琥珀色「松手取消」，松手后清空 PC 未提交缓冲不发送识别。
+- [x] **8.5 按需刷新 UI、暗屏防误触遮罩、Wi-Fi 可达性感知与中断安全**：`uiTimer` 仅录音态运行；「常亮暗屏防误触」应用内遮罩不改系统亮度；`SCNetworkReachability` 断 Wi-Fi 暂停重连；来电中断结束仅提示不自动开麦。
+
+## Desktop UI 打磨与独立安装打包
+- [x] **专属图标**：超采样生成多分辨率 `desktop-ime/app.ico`（16–256px）并嵌入 EXE / 窗口 / 托盘 / 快捷方式。
+- [x] **紧凑窗口 + 可折叠历史**：`windows_subsystem = "windows"` 去除黑色终端框；默认 `512×224` 单行粗体状态顶栏 + 白底标签页 + 原生进度条电平 + 默认折叠的历史记录抽屉（展开 `512×540`）。
+- [x] **一键打包与安装器**：新增 `scripts/package-windows.ps1` 与 `scripts/installer/AgentDeckSetup.cs`，生成绿色版 `dist/AgentDeck/AgentDeck.exe` 与独立安装器 `dist/AgentDeck-Setup.exe`（桌面/开始菜单快捷方式、保留配置升级、支持 `/S` 与 `--uninstall`）。
 

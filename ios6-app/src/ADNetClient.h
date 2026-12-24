@@ -21,6 +21,11 @@ typedef NS_ENUM(NSInteger, ADNetState) {
 @optional
 /// Called once per successful `HELLO_ACK`.
 - (void)netClient:(ADNetClient *)client didHandshake:(NSDictionary *)ack;
+/// Called when the socket drops while an utterance was still streaming or
+/// awaiting its `RESULT`.
+- (void)netClient:(ADNetClient *)client didInterruptUtterance:(NSString *)reason;
+/// Called when an updated EMA RTT sample arrives from a `PONG`.
+- (void)netClient:(ADNetClient *)client didUpdateRTT:(double)rttMs;
 @end
 
 @interface ADNetClient : NSObject
@@ -35,6 +40,10 @@ typedef NS_ENUM(NSInteger, ADNetState) {
 @property (nonatomic, assign) NSUInteger maxAutoRetries;
 
 @property (nonatomic, readonly) ADNetState state;
+/// Smoothed round-trip time in milliseconds, or negative when unknown.
+@property (nonatomic, readonly) double rttMs;
+/// False when `SCNetworkReachability` reports no usable network route.
+@property (nonatomic, readonly) BOOL networkReachable;
 
 - (void)start;
 - (void)stop;
@@ -49,5 +58,10 @@ typedef NS_ENUM(NSInteger, ADNetState) {
 /// Sends a `KEY_ACTION` (`0x09`) frame (`@"backspace"` or `@"enter"`) when
 /// connected and handshake-ACKed. Returns YES if the frame was enqueued.
 - (BOOL)sendKeyAction:(NSString *)key;
+
+/// Broadcasts a UDP discovery probe on the local LAN and calls `completion` on
+/// the main thread with an array of `@{ @"host", @"port", @"server" }` dicts.
++ (void)discoverServersOnPort:(NSInteger)port
+                   completion:(void (^)(NSArray *servers))completion;
 
 @end

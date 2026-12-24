@@ -27,6 +27,12 @@ cargo build --release
 .\target\release\agentdeck-ime.exe
 ```
 
+一键打包绿色版与单文件 Windows 安装器（生成 `dist/AgentDeck/AgentDeck.exe` 与 `dist/AgentDeck-Setup.exe`，支持桌面/开始菜单快捷方式与 `/S` 静默安装）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+```
+
 首次启动会在可执行文件旁写 `config.toml`。默认模型和 ASR 程序位于 exe 同目录的
 `models\` 与 `runtime\whisper-cuda\Release\whisper-server.exe`；已有配置里的自定义
 路径不会被覆盖。ASR 模型本身仍需用户自行准备，放入模型目录并在界面选择。

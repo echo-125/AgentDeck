@@ -1,6 +1,7 @@
 # Build artifacts
 .theos/
 packages/
+dist/
 *.deb
 *.dSYM/
 verify.*/

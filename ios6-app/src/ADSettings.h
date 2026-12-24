@@ -30,6 +30,13 @@ extern NSString *const ADKeyHapticOnStart;
 extern NSString *const ADKeySoundOnStart;
 extern NSString *const ADKeyTweakEnabled;
 extern NSString *const ADKeyKeepLastRecording;
+/// Software microphone gain in dB (0 / 3 / 6 / 9 / 12 / 15).
+extern NSString *const ADKeyMicGainDb;
+/// AVAudioSession mode: 0 = Default, 1 = Measurement, 2 = VoiceChat.
+extern NSString *const ADKeyAudioSessionMode;
+/// When screen-always-on is enabled, dim the screen with an in-app overlay
+/// after idle so accidental touches do not trigger controls.
+extern NSString *const ADKeyDimWhenIdle;
 
 /// Darwin notification the app posts when a setting the tweak cares about
 /// changed, so the tweak can re-read without polling.
@@ -88,6 +95,9 @@ NSString *ADSanitizeHost(NSString *host);
 NSInteger ADSanitizePort(NSInteger port);
 NSString *ADSanitizeDeviceName(NSString *name);
 ADTriggerMode ADSanitizeTriggerMode(NSInteger mode);
+NSInteger ADSanitizeMicGainDb(NSInteger gainDb);
+NSInteger ADSanitizeAudioSessionMode(NSInteger mode);
+NSString *ADAudioSessionModeTitle(NSInteger mode);
 
 /// One-line description of a trigger mode, for the UI.
 NSString *ADTriggerModeTitle(ADTriggerMode mode);

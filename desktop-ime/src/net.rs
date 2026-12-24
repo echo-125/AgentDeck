@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -219,10 +219,14 @@ fn hello_too_large(payload_len: usize, limits: &ServerLimits) -> bool {
     payload_len.saturating_add(5) > limits.max_hello_frame_bytes
 }
 
+/// Magic UDP probe answered by the optional LAN discovery responder.
+pub const DISCOVERY_MAGIC: &[u8] = b"AGENTDECK_DISCOVER_V1";
+
 pub struct AudioServer {
     port: u16,
     shared: Option<Arc<ServerShared>>,
     accept: Mutex<Option<JoinHandle<()>>>,
+    discovery: Mutex<Option<JoinHandle<()>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop_lock: Mutex<()>,
     stopped: AtomicBool,
@@ -321,10 +325,27 @@ impl AudioServer {
             }
         };
 
+        let discovery_handle = match UdpSocket::bind(("0.0.0.0", actual_port)) {
+            Ok(sock) => {
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                let running = shared.clone();
+                let tcp_port = actual_port;
+                thread::Builder::new()
+                    .name("agentdeck-discovery".into())
+                    .spawn(move || discovery_loop(running, sock, tcp_port))
+                    .ok()
+            }
+            Err(e) => {
+                crate::win::log::warn(&format!("UDP 自动发现绑定端口 {actual_port} 失败（忽略）: {e}"));
+                None
+            }
+        };
+
         Ok(AudioServer {
             port: actual_port,
             shared: Some(shared),
             accept: Mutex::new(Some(accept_handle)),
+            discovery: Mutex::new(discovery_handle),
             workers: Mutex::new(workers),
             stop_lock: Mutex::new(()),
             stopped: AtomicBool::new(false),
@@ -337,6 +358,7 @@ impl AudioServer {
             port,
             shared: None,
             accept: Mutex::new(None),
+            discovery: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             stop_lock: Mutex::new(()),
             stopped: AtomicBool::new(true),
@@ -364,6 +386,14 @@ impl AudioServer {
             // Unblock `accept` with a throwaway loopback connection.
             let _ = TcpStream::connect(("127.0.0.1", self.port));
             if let Some(handle) = self.accept.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self
+                .discovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let _ = handle.join();
             }
 
@@ -492,6 +522,37 @@ struct ServerShared {
     jobs: JobQueue,
     asr_active: AtomicUsize,
     asr_peak: AtomicUsize,
+}
+
+fn discovery_loop(shared: Arc<ServerShared>, sock: UdpSocket, tcp_port: u16) {
+    let reply = serde_json::json!({
+        "proto": 2,
+        "server": "AgentDeck IME",
+        "port": tcp_port,
+    })
+    .to_string();
+    let reply_bytes = reply.as_bytes();
+    let mut buf = [0u8; 256];
+    while shared.running.load(Ordering::Acquire) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if n == DISCOVERY_MAGIC.len() && &buf[..n] == DISCOVERY_MAGIC {
+                    let _ = sock.send_to(reply_bytes, src);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => {
+                if !shared.running.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn accept_loop(shared: Arc<ServerShared>, listener: TcpListener) {

@@ -10,34 +10,39 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, InvalidateRect, HFONT};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DeleteObject, GetStockObject, InvalidateRect, HFONT, WHITE_BRUSH,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVCOLUMNW_MASK,
     LVIF_PARAM, LVIF_STATE, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMTEXTW, LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, NMHDR,
-    NMLISTVIEW, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    LVM_SETITEMTEXTW, LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, NMHDR, NMLISTVIEW, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW, TCIF_TEXT,
+    TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgItem,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextW, KillTimer, LoadCursorW, LoadIconW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HCURSOR,
-    HICON, HMENU, HWND_BOTTOM, IDC_ARROW, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    GetDlgCtrlID, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_BOTTOM,
+    IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY,
+    WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::correct;
@@ -47,15 +52,28 @@ use crate::ui::layout::{id, param_grid_columns, Rect, HISTORY_COLUMNS, TAB_TITLE
 use crate::win::{from_wide, pcwstr, wide};
 
 pub const CLASS_NAME: &str = "AgentDeckIMEWindow";
-pub const WINDOW_TITLE: &str = "AgentDeck 语音输入法";
+pub const WINDOW_TITLE: &str = "AgentDeck";
 
-const BASE_W: i32 = 620;
-const BASE_H: i32 = 720;
+const BASE_W: i32 = 512;
+const BASE_H_COLLAPSED: i32 = 224;
+const BASE_H_EXPANDED: i32 = 540;
+const BASE_H_TAB: i32 = 492;
 const MARGIN: i32 = 10;
-const ROW: i32 = 25;
+const ROW: i32 = 26;
 const GAP: i32 = 8;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 700;
+
+/// Single-line vertical-center + ellipsis styles for STATIC controls so long
+/// text never wraps behind adjacent controls.
+const SS_CENTERIMAGE_STYLE: u32 = 0x0200;
+const SS_ENDELLIPSIS_STYLE: u32 = 0x4000;
+const SINGLE_LINE_STATIC: u32 = SS_CENTERIMAGE_STYLE | SS_ENDELLIPSIS_STYLE;
+
+fn short_model_name(name: &str) -> &str {
+    let s = name.strip_prefix("ggml-").unwrap_or(name);
+    s.strip_suffix(".bin").unwrap_or(s)
+}
 /// Posted by background workers after they queue a [`Completion`]. It carries
 /// no pointers: the UI thread drains the queue and only accepts entries whose
 /// target handle equals its own window.
@@ -67,8 +85,11 @@ pub struct Ui {
     pub state: Arc<AppState>,
     pub hwnd: HWND,
     pub font: HFONT,
+    pub font_bold: HFONT,
     pub dpi: u32,
     pub tab: usize,
+    pub history_expanded: bool,
+    pub history_count: usize,
     pub tab_controls: [Vec<HWND>; 3],
     pub models: Vec<engine::ModelInfo>,
     pub tray: Option<crate::win::tray::Tray>,
@@ -198,27 +219,54 @@ pub fn set_dpi_aware() {
 
 pub fn init_common_controls() {
     use windows::Win32::UI::Controls::{
-        ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+        ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
+        INITCOMMONCONTROLSEX,
     };
     let icc = INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES
+            | ICC_STANDARD_CLASSES
+            | ICC_TAB_CLASSES
+            | ICC_PROGRESS_CLASS,
     };
     unsafe {
         let _ = InitCommonControlsEx(&icc);
     }
 }
 
-fn app_icon() -> HICON {
-    // A stock icon keeps the binary free of resource files. It is recognisable
-    // in the tray and costs nothing.
+fn load_app_icon(cx: i32, cy: i32) -> HICON {
     unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        if let Ok(handle) = LoadImageW(
+            hinst,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        ) {
+            if !handle.is_invalid() {
+                return HICON(handle.0);
+            }
+        }
         LoadIconW(
             None,
             windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
         )
         .unwrap_or_default()
     }
+}
+
+fn app_icon() -> HICON {
+    let cx = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    let cy = unsafe { GetSystemMetrics(SM_CYICON) }.max(32);
+    load_app_icon(cx, cy)
+}
+
+fn app_icon_sm() -> HICON {
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    load_app_icon(cx, cy)
 }
 
 pub fn register_class() -> bool {
@@ -242,7 +290,7 @@ pub fn register_class() -> bool {
         ),
         lpszMenuName: PCWSTR::null(),
         lpszClassName: pcwstr(&name),
-        hIconSm: app_icon(),
+        hIconSm: app_icon_sm(),
     };
     unsafe { RegisterClassExW(&wc) != 0 }
 }
@@ -258,7 +306,7 @@ pub fn create(state: Arc<AppState>) -> Option<HWND> {
     // is not born cramped.
     let sys_dpi = unsafe { GetDpiForSystem() };
     let sys_dpi = if sys_dpi == 0 { 96 } else { sys_dpi };
-    let (win_w, win_h) = (scale(BASE_W, sys_dpi), scale(BASE_H, sys_dpi));
+    let (win_w, win_h) = (scale(BASE_W, sys_dpi), scale(BASE_H_COLLAPSED, sys_dpi));
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -324,8 +372,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             state,
             hwnd,
             font: HFONT::default(),
+            font_bold: HFONT::default(),
             dpi: if dpi == 0 { 96 } else { dpi },
             tab: 0,
+            history_expanded: false,
+            history_count: 0,
             tab_controls: [Vec::new(), Vec::new(), Vec::new()],
             models: Vec::new(),
             tray: None,
@@ -340,11 +391,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             preset_indices: Vec::new(),
         });
         ui.font = make_font(ui.dpi);
+        ui.font_bold = make_font_bold(ui.dpi);
         ui.overlay = super::overlay::Overlay::create(ui.dpi);
         build_controls(&mut ui);
         load_config_into_controls(&mut ui);
         refresh_models(&mut ui);
-        refresh_history(&ui);
+        refresh_history(&mut ui);
         refresh_status(&mut ui);
 
         // The tray is attached once the state pointer exists, so its menu can
@@ -392,6 +444,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = DeleteObject(ui.font);
             }
         }
+        if !ui.font_bold.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(ui.font_bold);
+            }
+        }
         drop(ui);
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -408,11 +465,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if dpi > 0 && dpi != ui.dpi {
                 ui.dpi = dpi;
                 let old = ui.font;
+                let old_bold = ui.font_bold;
                 ui.font = make_font(dpi);
+                ui.font_bold = make_font_bold(dpi);
                 apply_font(ui);
                 if !old.0.is_null() {
                     unsafe {
                         let _ = DeleteObject(old);
+                    }
+                }
+                if !old_bold.0.is_null() {
+                    unsafe {
+                        let _ = DeleteObject(old_bold);
                     }
                 }
             }
@@ -485,6 +549,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         }
                     }
                     show_tab(ui);
+                    resize_for_current_view(ui);
                     relayout(ui);
                     refresh_status(ui);
                 } else if hdr.idFrom == id::MON_HISTORY as usize && hdr.code == LVN_ITEMCHANGED {
@@ -508,38 +573,65 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             LRESULT(1)
         }
         WM_CTLCOLORSTATIC => {
-            // Static labels must paint their own background in the dialog
-            // colour. Returning HOLLOW_BRUSH makes them transparent, so when a
-            // label moves during relayout its old text stays on screen and the
-            // new text lands on top of it.
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut std::ffi::c_void);
+            let child_hwnd = HWND(lparam.0 as *mut std::ffi::c_void);
+            let ctrl_id = unsafe { GetDlgCtrlID(child_hwnd) };
+            // Only the top-bar STATUS label sits on the grey dialog chrome.
+            // Everything inside the Common-Controls v6 tab page sits on white,
+            // so matching the background removes the grey stripe artefacts.
+            let on_tab_page = ctrl_id != id::STATUS;
             let brush = unsafe {
-                windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                    windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
-                )
+                if on_tab_page {
+                    windows::Win32::Graphics::Gdi::HBRUSH(GetStockObject(WHITE_BRUSH).0)
+                } else {
+                    windows::Win32::Graphics::Gdi::GetSysColorBrush(
+                        windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                    )
+                }
             };
             unsafe {
                 windows::Win32::Graphics::Gdi::SetBkMode(
                     hdc,
                     windows::Win32::Graphics::Gdi::OPAQUE,
                 );
-                windows::Win32::Graphics::Gdi::SetBkColor(
-                    hdc,
-                    windows::Win32::Foundation::COLORREF(
-                        windows::Win32::Graphics::Gdi::GetSysColor(
-                            windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
-                        ),
-                    ),
-                );
+                let bg_color = if on_tab_page {
+                    COLORREF(0x00FFFFFF)
+                } else {
+                    COLORREF(windows::Win32::Graphics::Gdi::GetSysColor(
+                        windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                    ))
+                };
+                windows::Win32::Graphics::Gdi::SetBkColor(hdc, bg_color);
+                let color = if ctrl_id == id::STATUS {
+                    if ui.state.config_error().is_some() {
+                        COLORREF(0x002020B8)
+                    } else if ui.state.engine.status().running {
+                        COLORREF(0x00327D1E)
+                    } else {
+                        COLORREF(0x00585858)
+                    }
+                } else if ctrl_id == id::MON_DEVICES || ctrl_id == id::MON_LAST {
+                    COLORREF(0x00525964)
+                } else {
+                    COLORREF(windows::Win32::Graphics::Gdi::GetSysColor(
+                        windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT,
+                    ))
+                };
+                windows::Win32::Graphics::Gdi::SetTextColor(hdc, color);
             }
             LRESULT(brush.0 as isize)
         }
         WM_GETMINMAXINFO => {
             let mmi = lparam.0 as *mut MINMAXINFO;
             if !mmi.is_null() {
+                let min_h = if ui.tab == 0 && !ui.history_expanded {
+                    218
+                } else {
+                    440
+                };
                 unsafe {
-                    (*mmi).ptMinTrackSize.x = scale(520, ui.dpi);
-                    (*mmi).ptMinTrackSize.y = scale(580, ui.dpi);
+                    (*mmi).ptMinTrackSize.x = scale(460, ui.dpi);
+                    (*mmi).ptMinTrackSize.y = scale(min_h, ui.dpi);
                 }
             }
             LRESULT(0)
@@ -605,6 +697,38 @@ fn erase_background(ui: &Ui, hdc: windows::Win32::Graphics::Gdi::HDC) {
     }
 }
 
+fn target_height_for_view(ui: &Ui) -> i32 {
+    if ui.tab == 0 {
+        if ui.history_expanded {
+            scale(BASE_H_EXPANDED, ui.dpi)
+        } else {
+            scale(BASE_H_COLLAPSED, ui.dpi)
+        }
+    } else {
+        scale(BASE_H_TAB, ui.dpi)
+    }
+}
+
+fn resize_for_current_view(ui: &Ui) {
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(ui.hwnd, &mut wr) }.is_err() {
+        return;
+    }
+    let cur_w = (wr.right - wr.left).max(scale(440, ui.dpi));
+    let target_h = target_height_for_view(ui);
+    unsafe {
+        let _ = SetWindowPos(
+            ui.hwnd,
+            HWND(std::ptr::null_mut()),
+            0,
+            0,
+            cur_w,
+            target_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn relayout(ui: &Ui) {
     let mut client = RECT::default();
     if unsafe { GetClientRect(ui.hwnd, &mut client) }.is_err() {
@@ -616,33 +740,27 @@ fn relayout(ui: &Ui) {
     let row = scale(ROW, dpi);
     let gap = scale(GAP, dpi);
 
-    let btn_w = scale(108, dpi);
-    // The status label gets its own row above the toggle buttons: the bar text
-    // is long (status + model + devices + uptime) and squeezing it beside the
-    // buttons made it wrap and collide with them.
-    let status_w = cw - 2 * m;
-    place(
-        ui,
-        id::STATUS,
-        Rect::new(m, scale(4, dpi), status_w, row),
-        dpi,
-    );
-    let toggle_y = scale(4, dpi) + row + scale(2, dpi);
+    // Compact single-row header: bold status on the left, two quick toggles right.
+    let inject_w = scale(96, dpi);
+    let enter_w = scale(68, dpi);
+    let top_y = scale(9, dpi);
+    let status_w = (cw - 2 * m - inject_w - enter_w - gap - scale(8, dpi)).max(scale(120, dpi));
+    place(ui, id::STATUS, Rect::new(m, top_y, status_w, row), dpi);
     place(
         ui,
         id::BTN_TOGGLE_ENTER,
-        Rect::right_of(cw, btn_w, m, toggle_y, row),
+        Rect::right_of(cw, enter_w, m, top_y, row),
         dpi,
     );
     place(
         ui,
         id::BTN_TOGGLE_INJECT,
-        Rect::right_of(cw, btn_w, m + btn_w + gap, toggle_y, row),
+        Rect::right_of(cw, inject_w, m + enter_w + scale(6, dpi), top_y, row),
         dpi,
     );
 
-    let tabs_y = toggle_y + row + scale(6, dpi);
-    let tabs_h = (ch - tabs_y - m).max(scale(220, dpi));
+    let tabs_y = top_y + row + scale(9, dpi);
+    let tabs_h = (ch - tabs_y - m).max(scale(116, dpi));
     place(ui, id::TABS, Rect::new(m, tabs_y, cw - 2 * m, tabs_h), dpi);
 
     let mut inner = RECT {
@@ -664,11 +782,8 @@ fn relayout(ui: &Ui) {
     let ix = inner.left + gap;
     let iy = inner.top + gap;
     let iw = (inner.right - inner.left) - 2 * gap;
-    // `TCM_ADJUSTRECT` reports a page rect that can extend past the client area
-    // (measured 8 px at 144 DPI). Clamping to the client box keeps the bottom
-    // rows — the button strip and the transcript editor — inside the window.
-    let avail_bottom = ch - gap;
-    let ih = (inner.bottom.min(avail_bottom) - iy).max(scale(120, dpi));
+    let avail_bottom = ch - m - scale(4, dpi);
+    let ih = (inner.bottom.min(avail_bottom) - iy).max(scale(88, dpi));
 
     match ui.tab {
         0 => layout_monitor(ui, ix, iy, iw, ih, dpi),
@@ -692,81 +807,74 @@ fn place(ui: &Ui, ctrl: i32, r: Rect, _dpi: u32) {
 fn layout_monitor(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     let row = scale(ROW, dpi);
     let gap = scale(GAP, dpi);
-    let small = scale(4, dpi);
-    let bottom = y + h;
+    let info_h = scale(20, dpi);
+    let meter_h = scale(9, dpi);
+    let mut cy = y + scale(2, dpi);
 
-    // Anchored to the bottom edge, so a short window squeezes the list rather
-    // than pushing the action row out of view.
-    let action_y = bottom - row;
-    let text_h = scale(56, dpi);
-    let text_y = action_y - gap / 2 - text_h;
-
-    // The three info labels above the list are single-line now. They used to be
-    // two rows tall each, which ate so much height that the history list was
-    // left with only its header strip and looked like an empty grey block.
-    //
-    // Height is `row + scale(6)`: at 144 DPI a STATIC with the 13 pt UI font
-    // needs more than `row` or the text is clipped top and bottom.
-    let info_h = row + scale(6, dpi);
-    let mut cy = y;
+    // Always-visible compact summary card.
     place(ui, id::MON_DEVICES, Rect::new(x, cy, w, info_h), dpi);
-    cy += info_h + small;
-    place(ui, id::MON_METER, Rect::new(x, cy, w, info_h), dpi);
-    cy += info_h + small;
+    cy += info_h + scale(6, dpi);
+    place(ui, id::MON_METER, Rect::new(x, cy, w, meter_h), dpi);
+    cy += meter_h + scale(7, dpi);
     place(ui, id::MON_LAST, Rect::new(x, cy, w, info_h), dpi);
-    cy += info_h + gap;
+    cy += info_h + scale(10, dpi);
 
-    let bw = (w - gap * 3) / 4;
-    place(ui, id::MON_BTN_MIC, Rect::new(x, cy, bw, row), dpi);
+    // Compact primary button strip: Mic | Import WAV | Expand/Collapse History
+    let bw3 = (w - gap * 2) / 3;
+    let last_w = w - 2 * (bw3 + gap);
+    place(ui, id::MON_BTN_MIC, Rect::new(x, cy, bw3, row), dpi);
+    place(ui, id::MON_BTN_WAV, Rect::new(x + bw3 + gap, cy, bw3, row), dpi);
     place(
         ui,
-        id::MON_BTN_WAV,
-        Rect::new(x + bw + gap, cy, bw, row),
-        dpi,
-    );
-    place(
-        ui,
-        id::MON_BTN_EXPORT,
-        Rect::new(x + 2 * (bw + gap), cy, bw, row),
-        dpi,
-    );
-    place(
-        ui,
-        id::MON_BTN_CLEAR,
-        Rect::new(x + 3 * (bw + gap), cy, bw, row),
+        id::MON_BTN_TOGGLE_HIST,
+        Rect::new(x + 2 * (bw3 + gap), cy, last_w, row),
         dpi,
     );
     cy += row + gap;
 
-    // Whatever is left between the button row and the transcript editor is the
-    // history list. The floor is a real header plus two rows: below that the
-    // list reads as an empty grey bar instead of "no records yet".
-    let min_hist = scale(96, dpi);
-    let hist_h = (text_y - gap - cy).max(min_hist);
+    if !ui.history_expanded {
+        return;
+    }
+
+    // Expanded history drawer, bottom-anchored.
+    let bottom = y + h;
+    let util_y = bottom - row;
+    let action_y = util_y - scale(5, dpi) - row;
+    let text_h = scale(52, dpi);
+    let text_y = action_y - scale(5, dpi) - text_h;
+
+    let hist_h = (text_y - gap - cy).max(scale(84, dpi));
     place(ui, id::MON_HISTORY, Rect::new(x, cy, w, hist_h), dpi);
     place(ui, id::MON_TEXT, Rect::new(x, text_y, w, text_h), dpi);
-
-    // Give the text column whatever is left after the fixed ones, so a wider
-    // window shows more of the transcript instead of more empty space.
     size_history_columns(ui, w, dpi);
 
-    place(ui, id::MON_BTN_COPY, Rect::new(x, action_y, bw, row), dpi);
+    let bw4 = (w - gap * 3) / 4;
+    place(ui, id::MON_BTN_COPY, Rect::new(x, action_y, bw4, row), dpi);
     place(
         ui,
         id::MON_BTN_PLAY,
-        Rect::new(x + bw + gap, action_y, bw, row),
+        Rect::new(x + bw4 + gap, action_y, bw4, row),
         dpi,
     );
     place(
         ui,
         id::MON_BTN_RERUN,
-        Rect::new(x + 2 * (bw + gap), action_y, bw, row),
+        Rect::new(x + 2 * (bw4 + gap), action_y, bw4, row),
         dpi,
     );
     place(
         ui,
         id::MON_BTN_SAVE,
-        Rect::new(x + 3 * (bw + gap), action_y, bw, row),
+        Rect::new(x + 3 * (bw4 + gap), action_y, w - 3 * (bw4 + gap), row),
+        dpi,
+    );
+
+    let bw2 = (w - gap) / 2;
+    place(ui, id::MON_BTN_EXPORT, Rect::new(x, util_y, bw2, row), dpi);
+    place(
+        ui,
+        id::MON_BTN_CLEAR,
+        Rect::new(x + bw2 + gap, util_y, w - bw2 - gap, row),
         dpi,
     );
 }
@@ -981,10 +1089,30 @@ fn layout_params(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     );
 }
 
+fn is_history_drawer_control(ctrl_id: i32) -> bool {
+    matches!(
+        ctrl_id,
+        id::MON_HISTORY
+            | id::MON_TEXT
+            | id::MON_BTN_COPY
+            | id::MON_BTN_PLAY
+            | id::MON_BTN_RERUN
+            | id::MON_BTN_SAVE
+            | id::MON_BTN_EXPORT
+            | id::MON_BTN_CLEAR
+    )
+}
+
 fn show_tab(ui: &Ui) {
     for (i, controls) in ui.tab_controls.iter().enumerate() {
-        let show = i == ui.tab;
+        let show_page = i == ui.tab;
         for &h in controls {
+            let show = if show_page && i == 0 && !ui.history_expanded {
+                let ctrl_id = unsafe { GetDlgCtrlID(h) };
+                !is_history_drawer_control(ctrl_id)
+            } else {
+                show_page
+            };
             unsafe {
                 let _ = ShowWindow(h, if show { SW_SHOW } else { SW_HIDE });
             }
@@ -1047,7 +1175,7 @@ fn build_controls(ui: &mut Ui) {
         parent,
         static_class(),
         "",
-        0,
+        SINGLE_LINE_STATIC,
         WINDOW_EX_STYLE(0),
         id::STATUS,
     );
@@ -1100,23 +1228,29 @@ fn build_controls(ui: &mut Ui) {
         parent,
         static_class(),
         "",
-        0,
+        SINGLE_LINE_STATIC,
         WINDOW_EX_STYLE(0),
         id::MON_DEVICES,
     ));
     monitor.push(create_child(
         parent,
-        static_class(),
+        PROGRESS_CLASSW,
         "",
         0,
         WINDOW_EX_STYLE(0),
         id::MON_METER,
     ));
+    if let Some(meter) = ui.child(id::MON_METER) {
+        unsafe {
+            SendMessageW(meter, PBM_SETRANGE32, WPARAM(0), LPARAM(100));
+            SendMessageW(meter, PBM_SETPOS, WPARAM(0), LPARAM(0));
+        }
+    }
     monitor.push(create_child(
         parent,
         static_class(),
         "",
-        0,
+        SINGLE_LINE_STATIC,
         WINDOW_EX_STYLE(0),
         id::MON_LAST,
     ));
@@ -1139,6 +1273,7 @@ fn build_controls(ui: &mut Ui) {
     for (ctrl, text) in [
         (id::MON_BTN_MIC, "本机测试麦"),
         (id::MON_BTN_WAV, "导入 WAV"),
+        (id::MON_BTN_TOGGLE_HIST, "展开历史 (0)"),
         (id::MON_BTN_EXPORT, "导出微调样本"),
         (id::MON_BTN_CLEAR, "清空历史"),
         (id::MON_BTN_COPY, "复制文本"),
@@ -1330,7 +1465,7 @@ fn build_controls(ui: &mut Ui) {
                 h,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 WPARAM(0),
-                LPARAM(LVS_EX_FULLROWSELECT as isize),
+                LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize),
             );
         }
         add_columns(h, &HISTORY_COLUMNS);
@@ -1341,7 +1476,7 @@ fn build_controls(ui: &mut Ui) {
                 h,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 WPARAM(0),
-                LPARAM(LVS_EX_FULLROWSELECT as isize),
+                LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize),
             );
         }
         let d = ui.dpi;
@@ -1417,6 +1552,7 @@ fn all_control_ids() -> Vec<i32> {
         id::MON_BTN_CLEAR,
         id::MON_BTN_MIC,
         id::MON_BTN_WAV,
+        id::MON_BTN_TOGGLE_HIST,
         id::MOD_LIST,
         id::MOD_NOTE,
         id::MOD_BTN_START,
@@ -1450,8 +1586,13 @@ fn all_control_ids() -> Vec<i32> {
 fn apply_font(ui: &Ui) {
     for ctrl in all_control_ids() {
         if let Some(h) = ui.child(ctrl) {
+            let f = if ctrl == id::STATUS {
+                ui.font_bold
+            } else {
+                ui.font
+            };
             unsafe {
-                SendMessageW(h, WM_SETFONT, WPARAM(ui.font.0 as usize), LPARAM(1));
+                SendMessageW(h, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
             }
         }
     }
@@ -1466,6 +1607,28 @@ pub fn make_font(dpi: u32) -> windows::Win32::Graphics::Gdi::HFONT {
             0,
             0,
             windows::Win32::Graphics::Gdi::FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET.0 as u32,
+            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS.0 as u32,
+            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS.0 as u32,
+            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY.0 as u32,
+            windows::Win32::Graphics::Gdi::DEFAULT_PITCH.0 as u32,
+            pcwstr(&face),
+        )
+    }
+}
+
+pub fn make_font_bold(dpi: u32) -> windows::Win32::Graphics::Gdi::HFONT {
+    let face = wide("Microsoft YaHei UI");
+    unsafe {
+        CreateFontW(
+            -scale(13, dpi),
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::FW_SEMIBOLD.0 as i32,
             0,
             0,
             0,
@@ -1614,26 +1777,23 @@ fn refresh_status(ui: &mut Ui) {
     let model = if engine.model.is_empty() {
         "未选模型"
     } else {
-        &engine.model
+        short_model_name(&engine.model)
     };
     let cfg_warn = if st.config_error().is_some() {
-        " ·配置有误"
+        " · 配置有误"
     } else {
         ""
     };
-    // A STATIC control clips rather than wraps, and this label shares its row
-    // with nothing, so the text is kept to one short line.
-    let text = format!(
-        "{dot} · {model} · 设备{}/{} · {}{}",
-        dev.active,
-        dev.sessions.len(),
-        if lv.phase.is_empty() {
-            "空闲"
-        } else {
-            &lv.phase
-        },
-        cfg_warn,
-    );
+    let phase = if lv.phase.is_empty() {
+        ""
+    } else {
+        &lv.phase
+    };
+    let text = if phase.is_empty() {
+        format!("{dot} · {model}{cfg_warn}")
+    } else {
+        format!("{dot} · {phase} · {model}{cfg_warn}")
+    };
     ui.set_text(id::STATUS, &text);
     ui.set_text(
         id::BTN_TOGGLE_INJECT,
@@ -1668,11 +1828,18 @@ fn refresh_status(ui: &mut Ui) {
         )
     };
     ui.set_text(id::MON_DEVICES, &device_line);
-    let bars = (lv.rms.clamp(0.0, 1.0) * 16.0) as usize;
-    ui.set_text(
-        id::MON_METER,
-        &format!("电平 {}{}", "#".repeat(bars), "-".repeat(16 - bars)),
-    );
+    let pct = (lv.rms.clamp(0.0, 1.0) * 100.0).round() as usize;
+    if let Some(meter) = ui.child(id::MON_METER) {
+        unsafe {
+            SendMessageW(meter, PBM_SETPOS, WPARAM(pct), LPARAM(0));
+        }
+    }
+    let hist_label = if ui.history_expanded {
+        format!("收起历史 ({})", ui.history_count)
+    } else {
+        format!("展开历史 ({})", ui.history_count)
+    };
+    ui.set_text(id::MON_BTN_TOGGLE_HIST, &hist_label);
     let last = st.last_inject();
     let engine_note = if engine.running {
         format!("端口 {}", engine.port)
@@ -1745,7 +1912,9 @@ fn refresh_status(ui: &mut Ui) {
     }
 }
 
-fn refresh_history(ui: &Ui) {
+fn refresh_history(ui: &mut Ui) {
+    let records = ui.state.store.list_summaries();
+    ui.history_count = records.len();
     let Some(list) = ui.child(id::MON_HISTORY) else {
         return;
     };
@@ -1754,7 +1923,6 @@ fn refresh_history(ui: &Ui) {
         SendMessageW(list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
         SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
     }
-    let records = ui.state.store.list_summaries();
     for (i, rec) in records.iter().enumerate() {
         let cells = [
             rec.time_label(),
@@ -1967,6 +2135,13 @@ fn on_command(ui: &mut Ui, ctrl: i32, code: u32) {
         }
         id::MON_BTN_MIC if clicked => toggle_mic(ui),
         id::MON_BTN_WAV if clicked => import_wav(ui),
+        id::MON_BTN_TOGGLE_HIST if clicked => {
+            ui.history_expanded = !ui.history_expanded;
+            show_tab(ui);
+            resize_for_current_view(ui);
+            relayout(ui);
+            refresh_status(ui);
+        }
         id::MON_BTN_EXPORT if clicked => export_samples(ui),
         id::MON_BTN_CLEAR if clicked => {
             ui.state.store.clear();
@@ -2412,11 +2587,26 @@ pub fn run_message_loop() {
 }
 
 pub fn attach_tray(ui: &mut Ui) {
-    let tray = crate::win::tray::Tray::add(ui.hwnd, app_icon(), "AgentDeck 语音输入法");
+    let tray = crate::win::tray::Tray::add(ui.hwnd, app_icon_sm(), "AgentDeck");
     ui.tray = Some(tray);
 }
 
 /// Engine manager used before the window exists.
 pub fn make_engine(port: u16) -> Arc<EngineManager> {
     EngineManager::new(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_model_name_trims_ggml_prefix_and_bin_suffix() {
+        assert_eq!(
+            short_model_name("ggml-large-v3-turbo-q5_0.bin"),
+            "large-v3-turbo-q5_0"
+        );
+        assert_eq!(short_model_name("custom.bin"), "custom");
+        assert_eq!(short_model_name("未选模型"), "未选模型");
+    }
 }

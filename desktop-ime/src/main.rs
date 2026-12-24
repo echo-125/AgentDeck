@@ -4,6 +4,10 @@
 //! The ASR model runs in a separate `whisper-server` process, so this binary's
 //! resident footprint stays in the low megabytes.
 
+// GUI subsystem: never spawn a black console window when launched from the
+// desktop shortcut or Explorer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use agentdeck_ime::{config, engine, net, state, ui, win};
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};

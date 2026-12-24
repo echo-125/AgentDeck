@@ -1514,3 +1514,35 @@ fn key_action_handles_valid_and_invalid_payloads_without_dropping_connection() {
     drop(sock);
     server.stop();
 }
+
+#[test]
+fn udp_discovery_answers_magic_probe_with_server_port() {
+    let st = state();
+    let server = start_server(&st, ServerLimits::default());
+    let port = server.port();
+
+    let probe = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind udp probe");
+    probe
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+
+    // Non-matching packets are ignored.
+    probe
+        .send_to(b"RANDOM_NOISE", ("127.0.0.1", port))
+        .expect("send noise");
+    probe
+        .send_to(
+            agentdeck_ime::net::DISCOVERY_MAGIC,
+            ("127.0.0.1", port),
+        )
+        .expect("send magic probe");
+
+    let mut buf = [0u8; 512];
+    let (n, _) = probe.recv_from(&mut buf).expect("receive discovery reply");
+    let json: serde_json::Value = serde_json::from_slice(&buf[..n]).expect("valid reply json");
+    assert_eq!(json["proto"], 2);
+    assert_eq!(json["port"], port);
+    assert_eq!(json["server"], "AgentDeck IME");
+
+    server.stop();
+}

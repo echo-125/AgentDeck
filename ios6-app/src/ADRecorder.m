@@ -8,8 +8,10 @@
 #define AD_SAMPLE_RATE 16000.0
 #define AD_MAX_SECONDS 60.0
 #define AD_MAX_BYTES ((NSUInteger)(AD_SAMPLE_RATE * 2 * AD_MAX_SECONDS))
-#define AD_BUFFER_COUNT 3
-#define AD_BUFFER_BYTES 3200
+#define AD_BUFFER_COUNT 4
+#define AD_BUFFER_BYTES 1600
+/// Stop capture and report failure if no audio callback arrives for this long.
+#define AD_WATCHDOG_SECONDS 3.0
 
 // Threading:
 //  * The audio thread never hands an AudioQueueBufferRef to another thread.
@@ -33,7 +35,9 @@
     NSTimeInterval _startedAt;
     BOOL _recording;
     float _peak;
+    float _rms;
     NSTimeInterval _lastDuration;
+    NSTimeInterval _lastBufferAt;
 
     pthread_mutex_t _callbackLock;
     /// Main-thread owned, but also read by _drainPending. Incremented on every
@@ -96,6 +100,49 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
 
 - (float)peakLevel { return _peak; }
 
+- (float)rmsLevel { return _rms; }
+
+- (NSTimeInterval)lastBufferAt {
+    pthread_mutex_lock(&_callbackLock);
+    NSTimeInterval t = _lastBufferAt;
+    pthread_mutex_unlock(&_callbackLock);
+    return t;
+}
+
+/// Applies software gain (in dB) with a smooth soft-limiter knee above 0.85 so
+/// far-field boosts do not hard-clip. Returns whether pre-limited samples hit
+/// near full-scale (>= 0.99).
+static BOOL ADApplyGainAndMeasure(SInt16 *samples, NSUInteger count, NSInteger gainDb,
+                                  float *outPeak, float *outRms) {
+    float gain = (gainDb > 0) ? powf(10.0f, (float)gainDb / 20.0f) : 1.0f;
+    float localPeak = 0.0f;
+    double sumSq = 0.0;
+    BOOL clipped = NO;
+    for (NSUInteger i = 0; i < count; i++) {
+        float x = ((float)samples[i] / 32768.0f) * gain;
+        float absX = fabsf(x);
+        if (absX >= 0.99f) clipped = YES;
+        if (gainDb > 0) {
+            if (absX > 0.85f) {
+                float sign = (x < 0.0f) ? -1.0f : 1.0f;
+                x = sign * (0.85f + 0.15f * tanhf((absX - 0.85f) / 0.15f));
+            }
+            if (x > 1.0f) x = 1.0f;
+            if (x < -1.0f) x = -1.0f;
+            float scaled = x * 32767.0f;
+            samples[i] = (SInt16)(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+        }
+        float ax = fabsf(x);
+        if (ax > localPeak) localPeak = ax;
+        sumSq += (double)x * (double)x;
+    }
+    if (outPeak != NULL) *outPeak = localPeak;
+    if (outRms != NULL) {
+        *outRms = (count > 0) ? (float)sqrt(sumSq / (double)count) : 0.0f;
+    }
+    return clipped;
+}
+
 #pragma mark - audio thread
 
 - (void)_handleInputBuffer:(AudioQueueBufferRef)inBuffer queue:(AudioQueueRef)inAQ {
@@ -111,6 +158,7 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     pthread_mutex_lock(&_callbackLock);
     NSUInteger gen = _activeGeneration;
     if (gen != 0 && inAQ == _queue) {
+        _lastBufferAt = [NSDate timeIntervalSinceReferenceDate];
         if (chunk != nil) {
             [_pending addObject:@[ @(gen), chunk ]];
         }
@@ -200,21 +248,26 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
             NSUInteger room = ([_pcm length] < AD_MAX_BYTES) ? (AD_MAX_BYTES - [_pcm length]) : 0;
             NSUInteger take = (n > room) ? room : n;
             if (take > 0) {
-                [_pcm appendBytes:chunk.bytes length:take];
-                const SInt16 *samples = (const SInt16 *)chunk.bytes;
+                NSMutableData *processed = [NSMutableData dataWithBytes:chunk.bytes length:take];
+                SInt16 *samples = (SInt16 *)processed.mutableBytes;
                 NSUInteger count = take / 2;
                 float localPeak = 0.0f;
-                for (NSUInteger i = 0; i < count; i++) {
-                    float v = fabsf((float)samples[i] / 32768.0f);
-                    if (v > localPeak) localPeak = v;
-                }
+                float localRms = 0.0f;
+                BOOL clipped = ADApplyGainAndMeasure(samples, count, self.gainDb,
+                                                     &localPeak, &localRms);
                 if (localPeak > _peak) _peak = localPeak;
-                [self.delegate recorderDidUpdateLevel:localPeak elapsed:self.duration];
+                _rms = localRms;
+                [_pcm appendBytes:processed.bytes length:take];
 
-                // Forward the captured slice for network streaming. The
+                if ([self.delegate respondsToSelector:@selector(recorderDidUpdateRMS:clipped:elapsed:)]) {
+                    [self.delegate recorderDidUpdateRMS:localRms clipped:clipped elapsed:self.duration];
+                } else {
+                    [self.delegate recorderDidUpdateLevel:localRms elapsed:self.duration];
+                }
+
+                // Forward the processed slice for network streaming. The
                 // delegate copies it into the socket client's bounded queue.
-                NSData *slice = [NSData dataWithBytes:chunk.bytes length:take];
-                [self.delegate recorderDidStreamPCM:slice];
+                [self.delegate recorderDidStreamPCM:processed];
             }
             if ([_pcm length] >= AD_MAX_BYTES) reachedLimit = YES;
         }
@@ -246,6 +299,7 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     pthread_mutex_unlock(&_callbackLock);
     [_pcm setLength:0];
     _peak = 0.0f;
+    _rms = 0.0f;
     _lastDuration = 0;
 
     NSError *error = nil;
@@ -254,6 +308,17 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
         [self _failStartWithMessage:[NSString stringWithFormat:@"setCategory: %@",
                                      error ? [error localizedDescription] : @"error"]];
         return NO;
+    }
+    NSString *modeName = AVAudioSessionModeDefault;
+    if (self.sessionMode == 1) {
+        modeName = AVAudioSessionModeMeasurement;
+    } else if (self.sessionMode == 2) {
+        modeName = AVAudioSessionModeVoiceChat;
+    }
+    error = nil;
+    if (![session setMode:modeName error:&error]) {
+        // Non-fatal: some older routes reject Measurement/VoiceChat; stay on default.
+        [session setMode:AVAudioSessionModeDefault error:NULL];
     }
     error = nil;
     if (![session setActive:YES error:&error]) {
@@ -305,6 +370,9 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     pthread_mutex_unlock(&_callbackLock);
 
     _startedAt = [NSDate timeIntervalSinceReferenceDate];
+    pthread_mutex_lock(&_callbackLock);
+    _lastBufferAt = _startedAt;
+    pthread_mutex_unlock(&_callbackLock);
     _lastDuration = 0;
     _recording = YES;
     st = AudioQueueStart(queue, NULL);
@@ -326,6 +394,21 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     [self _disposeQueue];
     [[AVAudioSession sharedInstance] setActive:NO error:NULL];
     [self.delegate recorderDidStop:self bytes:[_pcm length] duration:_lastDuration peakLevel:_peak];
+}
+
+- (BOOL)checkWatchdog {
+    if (!_recording) return NO;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval last = self.lastBufferAt;
+    if (last > 0 && now - last > AD_WATCHDOG_SECONDS) {
+        _recording = NO;
+        _lastDuration = now - _startedAt;
+        [self _disposeQueue];
+        [[AVAudioSession sharedInstance] setActive:NO error:NULL];
+        [self.delegate recorderDidFail:self message:@"采集超时（无音频回调）"];
+        return YES;
+    }
+    return NO;
 }
 
 - (NSData *)wavData {
@@ -357,6 +440,7 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     if (_recording) return;
     [_pcm setLength:0];
     _peak = 0;
+    _rms = 0;
     _lastDuration = 0;
 }
 

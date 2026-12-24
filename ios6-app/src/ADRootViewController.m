@@ -79,6 +79,16 @@ static void ADTrace(const char *fmt, ...) {
 static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringRef name,
                        const void *object, CFDictionaryRef info);
 
+typedef NS_ENUM(NSInteger, ADUtteranceState) {
+    ADUtteranceIdle = 0,
+    ADUtteranceRecording = 1,
+    ADUtteranceLocalOnly = 2,
+    ADUtteranceWaiting = 3,
+    ADUtteranceOK = 4,
+    ADUtteranceFailed = 5,
+    ADUtteranceInterrupted = 6,
+};
+
 @interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
@@ -87,6 +97,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 @property (nonatomic, strong) UIView *meterFill;
 @property (nonatomic, strong) UIView *meterTrack;
 @property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UIButton *clipboardButton;
 @property (nonatomic, strong) UIButton *backspaceButton;
 @property (nonatomic, strong) UIButton *enterButton;
 @property (nonatomic, strong) UIButton *reconnectButton;
@@ -96,19 +107,30 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 @property (nonatomic, strong) UIView *statusPanel;
 @property (nonatomic, strong) UIButton *pttButton;
 @property (nonatomic, strong) UILabel *pttTitle;
+@property (nonatomic, strong) UIView *dimOverlay;
+@property (nonatomic, strong) NSTimer *dimTimer;
+@property (nonatomic, assign) BOOL dimWhenIdle;
+@property (nonatomic, assign) BOOL alwaysOn;
 @property (nonatomic, strong) NSMutableArray *logLines;
 @property (nonatomic, strong) ADRecorder *recorder;
 @property (nonatomic, strong) NSTimer *uiTimer;
 @property (nonatomic, strong) ADNetClient *net;
 @property (nonatomic, assign) ADNetState netState;
+@property (nonatomic, copy) NSString *netDetail;
+@property (nonatomic, assign) double netRttMs;
 @property (nonatomic, assign) BOOL handshaked;
 @property (nonatomic, assign) BOOL recording;
 @property (nonatomic, assign) BOOL touchRecording;
+@property (nonatomic, assign) BOOL touchCancelArmed;
 @property (nonatomic, assign) BOOL homeRecording;
 @property (nonatomic, assign) BOOL audioSessionOpen;
 @property (nonatomic, assign) BOOL notificationsRegistered;
 @property (nonatomic, assign) NSTimeInterval lastDuration;
 @property (nonatomic, assign) NSUInteger lastBytes;
+@property (nonatomic, assign) NSTimeInterval clipFlashUntil;
+@property (nonatomic, assign) ADUtteranceState utteranceState;
+@property (nonatomic, copy) NSString *lastResultText;
+@property (nonatomic, copy) NSString *lastErrorText;
 @property (nonatomic, assign) ADTriggerMode triggerMode;
 @property (nonatomic, assign) int toggleToken;
 /// Guards the unified end-of-recording path against re-entry from the
@@ -148,18 +170,18 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
                                         target:self
                                         action:@selector(onExit:)];
 
+    self.netRttMs = -1.0;
+    self.utteranceState = ADUtteranceIdle;
     [self buildStatusPanel];
     [self buildLogPanel];
     [self buildPTTButton];
+    [self buildDimOverlay];
     [self registerNotifications];
     [self registerAudioNotifications];
     [self applySettings];
     [self startNetwork];
     [self appendLog:@"[App] 就绪"];
-
-    self.uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self
-                                                  selector:@selector(onTick:)
-                                                  userInfo:nil repeats:YES];
+    [self resetDimTimer];
 
     // Debug builds only: write one screenshot shortly after launch so a
     // headless deploy can be checked without touching the phone. Release
@@ -216,6 +238,8 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self stopBackspaceRepeat];
+    [self stopDimTimer];
+    [self hideDimOverlay];
 }
 
 /// Positions every block against the real content box.
@@ -258,19 +282,22 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     CGFloat logH = logBottom - logTop;
     if (logH < 56.0) logH = 56.0;
     self.logPanel.frame = CGRectMake(side, logTop, innerW, logH);
-    self.logView.frame = CGRectMake(10, 22, innerW - 20, logH - 26);
+    self.logView.frame = CGRectMake(10, 24, innerW - 20, logH - 28);
+    self.clipboardButton.frame = CGRectMake(innerW - 58, 2, 48, 20);
+    self.dimOverlay.frame = self.view.bounds;
 }
 
 - (void)viewDidUnload {
     [super viewDidUnload];
     [self stopBackspaceRepeat];
-    [self.uiTimer invalidate];
-    self.uiTimer = nil;
+    [self stopDimTimer];
+    [self stopUITimer];
 }
 
 - (void)dealloc {
     [self stopBackspaceRepeat];
-    [self.uiTimer invalidate];
+    [self stopDimTimer];
+    [self stopUITimer];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self unregisterNotifications];
     self.recorder.delegate = nil;
@@ -367,20 +394,30 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     panel.layer.borderColor = [UIColor colorWithWhite:0.85 alpha:1.0].CGColor;
     [self.view addSubview:panel];
 
-    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(14, 6, 200, 14)];
+    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(14, 6, 160, 14)];
     caption.backgroundColor = [UIColor clearColor];
     caption.text = @"最近识别";
     caption.textColor = [UIColor grayColor];
     caption.font = [UIFont boldSystemFontOfSize:11];
     [panel addSubview:caption];
 
-    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(10, 22, width - 40, logH - 26)];
+    self.clipboardButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.clipboardButton.frame = CGRectMake(width - 20 - 58, 2, 48, 20);
+    [self.clipboardButton setTitle:@"复制" forState:UIControlStateNormal];
+    [self.clipboardButton setTitleColor:[UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0]
+                               forState:UIControlStateNormal];
+    self.clipboardButton.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    [self.clipboardButton addTarget:self action:@selector(onCopyLastResult:)
+                   forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:self.clipboardButton];
+
+    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(10, 24, width - 40, logH - 28)];
     self.logView.backgroundColor = [UIColor clearColor];
     self.logView.textColor = [UIColor darkTextColor];
     self.logView.font = [UIFont systemFontOfSize:11];
     self.logView.editable = NO;
-    self.logView.scrollEnabled = NO;
-    self.logView.userInteractionEnabled = NO;
+    self.logView.scrollEnabled = YES;
+    self.logView.userInteractionEnabled = YES;
     [panel addSubview:self.logView];
 }
 
@@ -428,9 +465,14 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     self.pttButton.layer.cornerRadius = 10.0;
     [self.pttButton addTarget:self action:@selector(onPTTTouchDown:)
              forControlEvents:UIControlEventTouchDown];
-    [self.pttButton addTarget:self action:@selector(onPTTTouchUp:)
-             forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside
-                           | UIControlEventTouchCancel];
+    [self.pttButton addTarget:self action:@selector(onPTTDragExit:)
+             forControlEvents:UIControlEventTouchDragExit];
+    [self.pttButton addTarget:self action:@selector(onPTTDragEnter:)
+             forControlEvents:UIControlEventTouchDragEnter];
+    [self.pttButton addTarget:self action:@selector(onPTTTouchUpInside:)
+             forControlEvents:UIControlEventTouchUpInside];
+    [self.pttButton addTarget:self action:@selector(onPTTTouchUpOutside:)
+             forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [self.view addSubview:self.pttButton];
 
     self.pttTitle = [[UILabel alloc] initWithFrame:CGRectMake(0, (pttH - 34.0) / 2.0, width - 20, 34.0)];
@@ -443,6 +485,83 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self.pttButton addSubview:self.pttTitle];
 }
 
+- (void)buildDimOverlay {
+    UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.82];
+    overlay.alpha = 0.0;
+    overlay.hidden = YES;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(20, 0, overlay.bounds.size.width - 40, 40)];
+    hint.center = CGPointMake(overlay.bounds.size.width / 2.0, overlay.bounds.size.height / 2.0);
+    hint.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin
+                          | UIViewAutoresizingFlexibleWidth;
+    hint.backgroundColor = [UIColor clearColor];
+    hint.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    hint.font = [UIFont systemFontOfSize:14];
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.text = @"轻触屏幕唤醒";
+    [overlay addSubview:hint];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                        action:@selector(onDimOverlayTap:)];
+    [overlay addGestureRecognizer:tap];
+    self.dimOverlay = overlay;
+    [self.view addSubview:overlay];
+}
+
+- (void)onDimOverlayTap:(id)sender {
+    [self hideDimOverlay];
+    [self resetDimTimer];
+}
+
+- (void)hideDimOverlay {
+    if (!self.dimOverlay.hidden) {
+        self.dimOverlay.hidden = YES;
+        self.dimOverlay.alpha = 0.0;
+    }
+}
+
+- (void)stopDimTimer {
+    if (self.dimTimer != nil) {
+        [self.dimTimer invalidate];
+        self.dimTimer = nil;
+    }
+}
+
+- (void)resetDimTimer {
+    [self stopDimTimer];
+    if (!self.alwaysOn || !self.dimWhenIdle || self.recording) {
+        [self hideDimOverlay];
+        return;
+    }
+    self.dimTimer = [NSTimer scheduledTimerWithTimeInterval:20.0
+                                                     target:self
+                                                   selector:@selector(onDimTimer:)
+                                                   userInfo:nil
+                                                    repeats:NO];
+}
+
+- (void)onDimTimer:(NSTimer *)timer {
+    self.dimTimer = nil;
+    if (!self.alwaysOn || !self.dimWhenIdle || self.recording) return;
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    self.dimOverlay.frame = self.view.bounds;
+    [self.view bringSubviewToFront:self.dimOverlay];
+    self.dimOverlay.hidden = NO;
+    [UIView animateWithDuration:0.25 animations:^{
+        self.dimOverlay.alpha = 1.0;
+    }];
+}
+
+- (void)onCopyLastResult:(id)sender {
+    if (self.lastResultText.length == 0) {
+        [self appendLog:@"[Copy] 暂无可复制结果"];
+        return;
+    }
+    [UIPasteboard generalPasteboard].string = self.lastResultText;
+    [self appendLog:@"[Copy] 已复制最近结果"];
+    [self resetDimTimer];
+}
+
 #pragma mark - 设置
 
 - (void)applySettings {
@@ -452,10 +571,23 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     // Screen-awake and the Home-key takeover are the two settings that change
     // app behaviour rather than just the link, so they are applied here.
     BOOL alwaysOn = [[prefs objectForKey:ADKeyScreenAlwaysOn] boolValue];
+    BOOL dimWhenIdle = [[prefs objectForKey:ADKeyDimWhenIdle] boolValue];
+    self.alwaysOn = alwaysOn;
+    self.dimWhenIdle = dimWhenIdle;
     [UIApplication sharedApplication].idleTimerDisabled = alwaysOn;
 
-    self.modeLabel.text = [NSString stringWithFormat:@"唤起方式: %@",
-                           ADTriggerModeTitle(self.triggerMode)];
+    self.recorder.gainDb = ADSanitizeMicGainDb([[prefs objectForKey:ADKeyMicGainDb] integerValue]);
+    self.recorder.sessionMode = ADSanitizeAudioSessionMode(
+        [[prefs objectForKey:ADKeyAudioSessionMode] integerValue]);
+
+    NSInteger gainDb = self.recorder.gainDb;
+    if (gainDb > 0) {
+        self.modeLabel.text = [NSString stringWithFormat:@"%@ · +%lddB",
+                               ADTriggerModeTitle(self.triggerMode), (long)gainDb];
+    } else {
+        self.modeLabel.text = [NSString stringWithFormat:@"唤起方式: %@",
+                               ADTriggerModeTitle(self.triggerMode)];
+    }
 
     NSString *name = ADSanitizeDeviceName([prefs objectForKey:ADKeyDeviceName]);
     NSString *host = ADSanitizeHost([prefs objectForKey:ADKeyPCHost]);
@@ -468,6 +600,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     if (![self.net.deviceName isEqualToString:name]) {
         self.net.deviceName = name;
     }
+    [self resetDimTimer];
     [self updateStatus];
 }
 
@@ -605,15 +738,21 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)netClient:(ADNetClient *)client didChangeState:(ADNetState)state detail:(NSString *)detail {
     self.netState = state;
+    self.netDetail = detail;
     if (state != ADNetStateConnected) {
         self.handshaked = NO;
+        self.netRttMs = -1.0;
         [self stopBackspaceRepeat];
     }
     if (state == ADNetStateConnected) {
         [self appendLog:@"[Net] 已连接 PC"];
     } else if (state == ADNetStateStopped) {
-        [self appendLog:[NSString stringWithFormat:@"[Net] 重连 %@ 次失败，已停止",
-                         detail.length ? detail : @""]];
+        if ([detail isEqualToString:@"wifi_off"]) {
+            [self appendLog:@"[Net] Wi-Fi 未连接，已暂停重连"];
+        } else {
+            [self appendLog:[NSString stringWithFormat:@"[Net] 重连 %@ 次失败，已停止",
+                             detail.length ? detail : @""]];
+        }
     } else if (state == ADNetStateOffline) {
         [self appendLog:@"[Net] 离线，自动重连中"];
     }
@@ -629,16 +768,48 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self updateStatus];
 }
 
+- (void)netClient:(ADNetClient *)client didUpdateRTT:(double)rttMs {
+    self.netRttMs = rttMs;
+    [self updateStatus];
+}
+
+- (void)netClient:(ADNetClient *)client didInterruptUtterance:(NSString *)reason {
+    if (self.utteranceState == ADUtteranceWaiting || self.utteranceState == ADUtteranceRecording) {
+        self.utteranceState = ADUtteranceInterrupted;
+        self.lastErrorText = reason.length ? reason : @"连接中断";
+        [self appendLog:@"[Net] 连接中断，本句未完成"];
+        [self playFeedbackError];
+        [self updateStatus];
+    }
+}
+
 - (void)netClient:(ADNetClient *)client didReceiveResult:(NSDictionary *)result {
     BOOL ok = [[result objectForKey:@"ok"] boolValue];
     NSString *text = [result objectForKey:@"text"];
     NSString *err = [result objectForKey:@"err"];
     NSNumber *ms = [result objectForKey:@"ms"];
     if (ok && [text isKindOfClass:[NSString class]] && text.length > 0) {
+        self.lastResultText = text;
+        self.lastErrorText = nil;
+        self.utteranceState = ADUtteranceOK;
         [self appendLog:[NSString stringWithFormat:@"%@ (%@ms)", text, ms ?: @0]];
     } else {
         NSString *reason = [err isKindOfClass:[NSString class]] && err.length ? err : @"未知错误";
+        self.lastErrorText = reason;
+        self.utteranceState = ADUtteranceFailed;
+        [self playFeedbackError];
         [self appendLog:[NSString stringWithFormat:@"失败: %@", reason]];
+    }
+    [self updateStatus];
+}
+
+- (void)playFeedbackError {
+    NSDictionary *prefs = ADLoadPrefs();
+    if ([[prefs objectForKey:ADKeyHapticOnStart] boolValue]) {
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    }
+    if ([[prefs objectForKey:ADKeySoundOnStart] boolValue]) {
+        AudioServicesPlaySystemSound(1053);
     }
 }
 
@@ -671,9 +842,15 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     ADTrace("startRecording calling recorder start");
     if ([self.recorder start]) {
         self.recording = YES;
+        self.touchCancelArmed = NO;
+        self.utteranceState = ADUtteranceRecording;
+        self.lastErrorText = nil;
+        [self hideDimOverlay];
+        [self stopDimTimer];
+        [self startUITimer];
         [self setPTTActive:YES];
         [self appendLog:[NSString stringWithFormat:@"[Audio] 开始 (%@)", source]];
-        if (self.netState == ADNetStateConnected) {
+        if (self.netState == ADNetStateConnected && self.handshaked) {
             [self.net sendAudioStart];
             self.audioSessionOpen = YES;
         } else {
@@ -687,6 +864,36 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self endRecordingWithReason:source ?: @"Stop"];
 }
 
+- (void)cancelRecording {
+    if (!self.recording) return;
+    if (self.endingRecording) return;
+    self.endingRecording = YES;
+    BOOL wasOpen = self.audioSessionOpen;
+    self.audioSessionOpen = NO;
+    if (self.recorder.recording) {
+        [self.recorder stop];
+    }
+    self.recording = NO;
+    self.touchRecording = NO;
+    self.touchCancelArmed = NO;
+    self.homeRecording = NO;
+    self.lastBytes = 0;
+    self.lastDuration = 0;
+    self.utteranceState = ADUtteranceIdle;
+    [self stopUITimer];
+    [self setPTTActive:NO];
+    if (wasOpen) {
+        // Spec §4: a second AUDIO_START discards buffered PCM on the PC; an
+        // immediate AUDIO_STOP returns cleanly to idle with zero ASR/injection.
+        [self.net sendAudioStart];
+        [self.net sendAudioStop];
+    }
+    self.endingRecording = NO;
+    [self appendLog:@"[Touch] 已取消"];
+    [self resetDimTimer];
+    [self updateStatus];
+}
+
 /// The single exit from a recording. Called for user release/tap, the 60 s
 /// limit (recorder stops itself and calls back into recorderDidStop), recorder
 /// failure, audio interruptions and route loss. `audioSessionOpen` flips to NO
@@ -694,6 +901,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 - (void)endRecordingWithReason:(NSString *)reason {
     if (self.endingRecording) return;
     self.endingRecording = YES;
+    BOOL wasOpen = self.audioSessionOpen;
     if (self.recorder.recording) {
         // Synchronous: recorderDidStop re-enters this method, which returns
         // immediately because of the guard; the outer call finishes the work.
@@ -701,14 +909,31 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     }
     self.recording = NO;
     self.touchRecording = NO;
+    self.touchCancelArmed = NO;
     self.homeRecording = NO;
+    [self stopUITimer];
     [self setPTTActive:NO];
     if (self.audioSessionOpen) {
         self.audioSessionOpen = NO;
         [self.net sendAudioStop];
         ADTrace("AUDIO_STOP reason=%s", reason ? [reason UTF8String] : "?");
     }
+    if ([[ADLoadPrefs() objectForKey:ADKeySoundOnStart] boolValue]) {
+        AudioServicesPlaySystemSound(1114);
+    }
+    if (self.lastBytes > 0) {
+        if ([reason isEqualToString:@"Failed"]) {
+            self.utteranceState = ADUtteranceFailed;
+        } else if (wasOpen) {
+            self.utteranceState = ADUtteranceWaiting;
+        } else {
+            self.utteranceState = ADUtteranceLocalOnly;
+        }
+    } else if (self.utteranceState == ADUtteranceRecording) {
+        self.utteranceState = ADUtteranceIdle;
+    }
     self.endingRecording = NO;
+    [self resetDimTimer];
     [self updateStatus];
 }
 
@@ -746,28 +971,42 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)recorderDidStreamPCM:(NSData *)pcm {
     static int chunkCount = 0;
-    if (++chunkCount % 10 == 1) {
+    if (++chunkCount % 20 == 1) {
         ADTrace("pcm chunk #%d len=%lu net=%d", chunkCount, (unsigned long)pcm.length, (int)self.netState);
     }
-    if (self.netState == ADNetStateConnected) {
+    if (self.netState == ADNetStateConnected && self.handshaked && self.audioSessionOpen) {
         [self.net sendPCM:pcm];
     }
 }
 
 - (void)recorderDidUpdateLevel:(float)level elapsed:(NSTimeInterval)elapsed {
+    [self recorderDidUpdateRMS:level clipped:NO elapsed:elapsed];
+}
+
+- (void)recorderDidUpdateRMS:(float)rms clipped:(BOOL)clipped elapsed:(NSTimeInterval)elapsed {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (clipped) {
+        self.clipFlashUntil = now + 1.0;
+    }
     CGFloat trackW = self.meterTrack.frame.size.width;
-    CGFloat w = trackW * MAX(0.0, MIN(1.0, level * 2.2));
+    // RMS values sit lower than peak; scale 3.6x so far-field speech reads clearly.
+    CGFloat w = trackW * MAX(0.0, MIN(1.0, rms * 3.6));
     CGRect f = self.meterFill.frame;
     f.size.width = w;
     self.meterFill.frame = f;
-    self.meterFill.backgroundColor = level > 0.75
-        ? [UIColor colorWithRed:0.82 green:0.27 blue:0.22 alpha:1.0]
+    BOOL flashRed = (now < self.clipFlashUntil) || (rms > 0.60);
+    self.meterFill.backgroundColor = flashRed
+        ? [UIColor colorWithRed:0.86 green:0.20 blue:0.18 alpha:1.0]
         : [UIColor colorWithRed:0.20 green:0.65 blue:0.35 alpha:1.0];
 }
 
 - (void)recorderDidFail:(ADRecorder *)recorder message:(NSString *)message {
     self.recording = NO;
+    self.lastErrorText = message;
+    self.utteranceState = ADUtteranceFailed;
+    [self stopUITimer];
     [self setPTTActive:NO];
+    [self playFeedbackError];
     ADTrace("recorderDidFail: %s", message ? [message UTF8String] : "?");
     [self appendLog:[NSString stringWithFormat:@"[Audio] 失败 %@", message]];
     self.homeRecording = NO;
@@ -824,13 +1063,12 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
         }
     } else if (type == AVAudioSessionInterruptionTypeEnded) {
         NSInteger options = [[info objectForKey:AVAudioSessionInterruptionOptionKey] integerValue];
-        BOOL shouldResume = self.interruptedRecording && !self.recording &&
-            (options & AVAudioSessionInterruptionOptionShouldResume);
+        BOOL wasInterrupted = self.interruptedRecording;
         self.interruptedRecording = NO;
         ADTrace("audio interruption ended options=%ld", (long)options);
-        if (shouldResume) {
-            [self appendLog:@"[Audio] 中断结束，恢复录音"];
-            [self startRecordingFrom:@"Resume"];
+        if (wasInterrupted && !self.recording) {
+            // Do not auto-open the mic after a phone call / alarm ends.
+            [self appendLog:@"[Audio] 中断结束，请手动重新开始录音"];
         }
     }
 }
@@ -863,39 +1101,107 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 #pragma mark - 定时刷新
 
+- (void)startUITimer {
+    if (self.uiTimer != nil) return;
+    self.uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                    target:self
+                                                  selector:@selector(onTick:)
+                                                  userInfo:nil
+                                                   repeats:YES];
+}
+
+- (void)stopUITimer {
+    if (self.uiTimer != nil) {
+        [self.uiTimer invalidate];
+        self.uiTimer = nil;
+    }
+}
+
 - (void)onTick:(NSTimer *)timer {
+    if (!self.recording) {
+        [self stopUITimer];
+        return;
+    }
+    if ([self.recorder checkWatchdog]) {
+        return;
+    }
     [self updateStatus];
 }
 
 - (void)updateStatus {
+    UIColor *green = [UIColor colorWithRed:0.15 green:0.60 blue:0.30 alpha:1.0];
+    UIColor *red = [UIColor colorWithRed:0.80 green:0.24 blue:0.20 alpha:1.0];
+    UIColor *amber = [UIColor colorWithRed:0.82 green:0.48 blue:0.10 alpha:1.0];
+
     if (self.recording) {
         self.statusLabel.text = [NSString stringWithFormat:@"录音中 %.1fs", self.recorder.duration];
-        self.statusLabel.textColor = [UIColor colorWithRed:0.80 green:0.24 blue:0.20 alpha:1.0];
-        self.detailLabel.text = [NSString stringWithFormat:@"%lu B · 峰值 %.2f",
-                                 (unsigned long)self.recorder.byteCount, self.recorder.peakLevel];
-    } else if (self.lastBytes > 0) {
-        self.statusLabel.text = [NSString stringWithFormat:@"已发送 %.1fs", self.lastDuration];
-        self.statusLabel.textColor = [UIColor colorWithRed:0.15 green:0.60 blue:0.30 alpha:1.0];
-        self.detailLabel.text = [NSString stringWithFormat:@"%.1f KB · 等待识别", self.lastBytes / 1024.0];
-        CGRect f = self.meterFill.frame; f.size.width = 0; self.meterFill.frame = f;
+        self.statusLabel.textColor = red;
+        self.detailLabel.text = [NSString stringWithFormat:@"%lu B · RMS %.2f",
+                                 (unsigned long)self.recorder.byteCount, self.recorder.rmsLevel];
     } else {
-        self.statusLabel.text = @"待命";
-        self.statusLabel.textColor = [UIColor darkTextColor];
-        self.detailLabel.text = ADTriggerModeDetail(self.triggerMode);
+        CGRect f = self.meterFill.frame;
+        if (f.size.width > 0) {
+            f.size.width = 0;
+            self.meterFill.frame = f;
+        }
+        switch (self.utteranceState) {
+            case ADUtteranceLocalOnly:
+                self.statusLabel.text = [NSString stringWithFormat:@"离线未发送 %.1fs", self.lastDuration];
+                self.statusLabel.textColor = amber;
+                self.detailLabel.text = [NSString stringWithFormat:@"%.1f KB · 未连接 PC", self.lastBytes / 1024.0];
+                break;
+            case ADUtteranceWaiting:
+                self.statusLabel.text = [NSString stringWithFormat:@"已发送 %.1fs", self.lastDuration];
+                self.statusLabel.textColor = green;
+                self.detailLabel.text = [NSString stringWithFormat:@"%.1f KB · 等待识别…", self.lastBytes / 1024.0];
+                break;
+            case ADUtteranceOK:
+                self.statusLabel.text = @"识别完成";
+                self.statusLabel.textColor = green;
+                self.detailLabel.text = self.lastResultText.length ? self.lastResultText : @"";
+                break;
+            case ADUtteranceFailed:
+                self.statusLabel.text = @"识别失败";
+                self.statusLabel.textColor = red;
+                self.detailLabel.text = self.lastErrorText.length ? self.lastErrorText : @"未知错误";
+                break;
+            case ADUtteranceInterrupted:
+                self.statusLabel.text = @"本句已中断";
+                self.statusLabel.textColor = amber;
+                self.detailLabel.text = self.lastErrorText.length ? self.lastErrorText : @"连接断开";
+                break;
+            default:
+                self.statusLabel.text = @"待命";
+                self.statusLabel.textColor = [UIColor darkTextColor];
+                self.detailLabel.text = ADTriggerModeDetail(self.triggerMode);
+                break;
+        }
     }
 
     NSString *link;
     switch (self.netState) {
-        case ADNetStateConnected:  link = @"PC 已连接"; break;
-        case ADNetStateConnecting: link = @"PC 连接中…"; break;
-        case ADNetStateStopped:    link = @"已停止重连（点「重连」）"; break;
-        default:                   link = @"PC 离线（自动重连）"; break;
+        case ADNetStateConnected:
+            if (self.netRttMs >= 0.0) {
+                link = [NSString stringWithFormat:@"PC 已连接 · %.0fms", self.netRttMs];
+            } else {
+                link = @"PC 已连接";
+            }
+            break;
+        case ADNetStateConnecting:
+            link = [self.netDetail isEqualToString:@"handshaking"] ? @"PC 握手中…" : @"PC 连接中…";
+            break;
+        case ADNetStateStopped:
+            link = [self.netDetail isEqualToString:@"wifi_off"]
+                ? @"Wi-Fi 未连接"
+                : @"已停止重连（点「重连」）";
+            break;
+        default:
+            link = @"PC 离线（自动重连）";
+            break;
     }
     self.linkLabel.text = [NSString stringWithFormat:@"%@ · %@:%ld",
                            link, self.net.host, (long)self.net.port];
-    self.linkLabel.textColor = self.netState == ADNetStateConnected
-        ? [UIColor colorWithRed:0.15 green:0.60 blue:0.30 alpha:1.0]
-        : [UIColor grayColor];
+    self.linkLabel.textColor = (self.netState == ADNetStateConnected) ? green : [UIColor grayColor];
 
     BOOL ready = (self.netState == ADNetStateConnected && self.handshaked);
     CGFloat alpha = ready ? 1.0 : 0.55;
@@ -975,6 +1281,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 #pragma mark - 触屏按住
 
 - (void)onPTTTouchDown:(id)sender {
+    [self resetDimTimer];
     if (self.recording) {
         // Always let the on-screen button stop an active recording, whether it
         // was started by Touch, Hold-Home, or Toggle-Home.
@@ -984,13 +1291,38 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
         return;
     }
     self.touchRecording = YES;
+    self.touchCancelArmed = NO;
     [self startRecordingFrom:@"Touch"];
 }
 
-- (void)onPTTTouchUp:(id)sender {
+- (void)onPTTDragExit:(id)sender {
+    if (!self.touchRecording || !self.recording) return;
+    self.touchCancelArmed = YES;
+    self.pttButton.backgroundColor = [UIColor colorWithRed:0.82 green:0.48 blue:0.10 alpha:1.0];
+    self.pttTitle.text = @"松手取消";
+}
+
+- (void)onPTTDragEnter:(id)sender {
+    if (!self.touchRecording || !self.recording) return;
+    self.touchCancelArmed = NO;
+    [self setPTTActive:YES];
+}
+
+- (void)onPTTTouchUpInside:(id)sender {
     if (!self.touchRecording) return;
     self.touchRecording = NO;
+    self.touchCancelArmed = NO;
     [self stopRecordingFrom:@"Touch"];
+}
+
+- (void)onPTTTouchUpOutside:(id)sender {
+    if (!self.touchRecording) return;
+    if (self.touchCancelArmed) {
+        [self cancelRecording];
+    } else {
+        self.touchRecording = NO;
+        [self stopRecordingFrom:@"Touch"];
+    }
 }
 
 #pragma mark - 日志

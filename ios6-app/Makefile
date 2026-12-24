@@ -16,7 +16,7 @@ AgentDeck_INSTALL_PATH = /var/mobile/LegacyApps
 AgentDeck_FILES = src/main.m src/ADAppDelegate.m src/ADRootViewController.m \
                   src/ADSettingsViewController.m src/ADRecorder.m src/ADNetClient.m \
                   src/ADSettings.m
-AgentDeck_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore AudioToolbox AVFoundation
+AgentDeck_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore AudioToolbox AVFoundation SystemConfiguration
 AgentDeck_CFLAGS = -fobjc-arc -I$(CURDIR)/src -Wall -Wextra -Wno-unused-parameter
 
 include $(THEOS_MAKE_PATH)/application.mk

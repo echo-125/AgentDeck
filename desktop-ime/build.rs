@@ -13,6 +13,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=app.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     // `rc.exe` only exists on Windows; there is nothing to embed elsewhere.
@@ -43,7 +44,16 @@ fn main() {
         .canonicalize()
         .unwrap_or_else(|e| panic!("cannot resolve app.manifest: {e}"));
     let manifest_path = rc_path_string(&canonical);
-    let rc = format!("1 24 \"{manifest_path}\"\n");
+    let mut rc = format!("1 24 \"{manifest_path}\"\n");
+    let icon = PathBuf::from("app.ico");
+    if icon.exists() {
+        let icon_canonical = icon
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("cannot resolve app.ico: {e}"));
+        let icon_path = rc_path_string(&icon_canonical);
+        // Resource id 1 is used for Explorer, taskbar, title bar and tray.
+        rc.push_str(&format!("1 ICON \"{icon_path}\"\n"));
+    }
     std::fs::write(&rc_path, rc)
         .unwrap_or_else(|e| panic!("could not write {}: {e}", rc_path.display()));
 

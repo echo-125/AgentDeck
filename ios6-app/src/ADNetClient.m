@@ -23,6 +23,10 @@
 #import <netinet/tcp.h>
 #import <arpa/inet.h>
 #import <netdb.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <mach/mach_time.h>
 #import <poll.h>
 #import <unistd.h>
 #import <fcntl.h>
@@ -74,6 +78,24 @@ static NSTimeInterval ADNow(void) {
     return [NSDate timeIntervalSinceReferenceDate];
 }
 
+static uint64_t ADMonotonicMs(void) {
+    static mach_timebase_info_data_t info;
+    if (info.denom == 0) mach_timebase_info(&info);
+    uint64_t t = mach_absolute_time();
+    return (t * info.numer) / (info.denom * 1000000ULL);
+}
+
+static NSData *ADPingPayload(void) {
+    uint64_t nowMs = ADMonotonicMs();
+    return [NSData dataWithBytes:&nowMs length:sizeof(nowMs)];
+}
+
+static const char *kDiscoveryMagic = "AGENTDECK_DISCOVER_V1";
+
+static void ADReachabilityCallback(SCNetworkReachabilityRef target,
+                                   SCNetworkReachabilityFlags flags,
+                                   void *info);
+
 /// Builds one wire frame: 1-byte type + 4-byte big-endian length + payload.
 static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     NSUInteger n = payload.length;
@@ -99,6 +121,9 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     NSString *_deviceNameValue;
     NSUInteger _maxAutoRetriesValue;
     ADNetState _state;
+    double _rttMs;
+    BOOL _networkReachable;
+    SCNetworkReachabilityRef _reachability;
     /// Complete frames waiting to be transmitted.
     NSMutableArray *_txQueue;
     NSUInteger _txBytes;
@@ -163,6 +188,9 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         _portValue = 7801;
         _deviceNameValue = @"iPhone 4s";
         _maxAutoRetriesValue = kDefaultMaxAutoRetries;
+        _rttMs = -1.0;
+        _networkReachable = YES;
+        _reachability = NULL;
     }
     return self;
 }
@@ -238,6 +266,72 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     pthread_mutex_unlock(&_lock);
 }
 
+- (double)rttMs {
+    pthread_mutex_lock(&_lock);
+    double v = _rttMs;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (BOOL)networkReachable {
+    pthread_mutex_lock(&_lock);
+    BOOL v = _networkReachable;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (void)_handleReachabilityFlags:(SCNetworkReachabilityFlags)flags {
+    BOOL reachable = (flags & kSCNetworkReachabilityFlagsReachable) != 0 &&
+                     (flags & kSCNetworkReachabilityFlagsConnectionRequired) == 0;
+    BOOL changed = NO;
+    BOOL becameReachable = NO;
+    pthread_mutex_lock(&_lock);
+    if (_networkReachable != reachable) {
+        _networkReachable = reachable;
+        changed = YES;
+        if (reachable) {
+            becameReachable = YES;
+            _reconnectRequested = YES;
+        }
+        [self _wakeWorkerLocked];
+    }
+    pthread_mutex_unlock(&_lock);
+    if (changed && !becameReachable) {
+        [self _setState:ADNetStateStopped detail:@"wifi_off"];
+    }
+}
+
+- (void)_startReachability {
+    if (_reachability != NULL) return;
+    struct sockaddr_in zero;
+    memset(&zero, 0, sizeof(zero));
+    zero.sin_len = sizeof(zero);
+    zero.sin_family = AF_INET;
+    SCNetworkReachabilityRef ref = SCNetworkReachabilityCreateWithAddress(
+        kCFAllocatorDefault, (const struct sockaddr *)&zero);
+    if (ref == NULL) return;
+    SCNetworkReachabilityContext ctx = { 0, (__bridge void *)self, NULL, NULL, NULL };
+    if (SCNetworkReachabilitySetCallback(ref, ADReachabilityCallback, &ctx) &&
+        SCNetworkReachabilityScheduleWithRunLoop(ref, CFRunLoopGetMain(), kCFRunLoopCommonModes)) {
+        _reachability = ref;
+        SCNetworkReachabilityFlags flags = 0;
+        if (SCNetworkReachabilityGetFlags(ref, &flags)) {
+            [self _handleReachabilityFlags:flags];
+        }
+    } else {
+        CFRelease(ref);
+    }
+}
+
+- (void)_stopReachability {
+    SCNetworkReachabilityRef ref = _reachability;
+    _reachability = NULL;
+    if (ref != NULL) {
+        SCNetworkReachabilityUnscheduleFromRunLoop(ref, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        CFRelease(ref);
+    }
+}
+
 #pragma mark - lifecycle
 
 - (void)_wakeWorkerLocked {
@@ -279,6 +373,8 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     _workerThreadValid = NO;
     pthread_mutex_unlock(&_lock);
 
+    [self _startReachability];
+
     NSThread *thread = [[NSThread alloc] initWithTarget:self
                                                selector:@selector(_threadMain)
                                                  object:nil];
@@ -286,6 +382,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 }
 
 - (void)stop {
+    [self _stopReachability];
     pthread_mutex_lock(&_lock);
     if (!_workerRunning) {
         pthread_mutex_unlock(&_lock);
@@ -675,6 +772,25 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 
 - (void)_handleFrameType:(uint8_t)type payload:(NSData *)payload {
     if (type == kFramePong) {
+        if (payload.length == sizeof(uint64_t)) {
+            uint64_t sentMs = 0;
+            memcpy(&sentMs, payload.bytes, sizeof(sentMs));
+            uint64_t nowMs = ADMonotonicMs();
+            if (nowMs >= sentMs) {
+                double sample = (double)(nowMs - sentMs);
+                if (sample <= 60000.0) {
+                    pthread_mutex_lock(&_lock);
+                    double smoothed = (_rttMs < 0.0) ? sample : (_rttMs * 0.7 + sample * 0.3);
+                    _rttMs = smoothed;
+                    pthread_mutex_unlock(&_lock);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if ([self.delegate respondsToSelector:@selector(netClient:didUpdateRTT:)]) {
+                            [self.delegate netClient:self didUpdateRTT:smoothed];
+                        }
+                    });
+                }
+            }
+        }
         return;
     }
     if (type == kFramePing) {
@@ -696,10 +812,16 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         }
         // A malformed ACK is not a handshake; the handshake timeout retries.
         if (json == nil) return;
+        NSString *hostCopy = self.host;
         pthread_mutex_lock(&_lock);
         _handshaked = YES;
         NSUInteger gen = _connectionGeneration;
         pthread_mutex_unlock(&_lock);
+        // Only report Connected after HELLO_ACK so the UI never shows a fake
+        // "connected" state on a half-open or wrong-protocol socket.
+        [self _setState:ADNetStateConnected detail:hostCopy];
+        // Fire one immediate RTT probe after handshake.
+        [self _enqueueFrameType:kFramePing payload:ADPingPayload()];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![self _isCurrentGeneration:gen]) return;
             if ([self.delegate respondsToSelector:@selector(netClient:didHandshake:)]) {
@@ -775,6 +897,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         close(_sock);
         _sock = -1;
     }
+    BOOL hadAwaiting = (_awaitingResults > 0);
     _txCurrent = nil;
     _txOffset = 0;
     _awaitingResults = 0;
@@ -782,14 +905,23 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     _peerClosed = NO;
     [_rx setLength:0];
     pthread_mutex_lock(&_lock);
+    BOOL interrupted = (_audioOpen || hadAwaiting);
     _connected = NO;
     _handshaked = NO;
     _audioOpen = NO;
+    _rttMs = -1.0;
     // Unsent frames belong to the dead connection: never replay old PCM or a
     // stale AUDIO_STOP after a reconnect (the next connection starts with HELLO).
     [_txQueue removeAllObjects];
     _txBytes = 0;
     pthread_mutex_unlock(&_lock);
+    if (interrupted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([self.delegate respondsToSelector:@selector(netClient:didInterruptUtterance:)]) {
+                [self.delegate netClient:self didInterruptUtterance:@"连接中断"];
+            }
+        });
+    }
 }
 
 #pragma mark - worker
@@ -808,8 +940,23 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         @autoreleasepool {
             pthread_mutex_lock(&_lock);
             BOOL stop = _stopRequested;
+            BOOL reachable = _networkReachable;
             pthread_mutex_unlock(&_lock);
             if (stop) break;
+
+            if (!reachable) {
+                [self _setState:ADNetStateStopped detail:@"wifi_off"];
+                [self _waitUntilWoken];
+                pthread_mutex_lock(&_lock);
+                if (_reconnectRequested) {
+                    _reconnectRequested = NO;
+                    attempts = 0;
+                }
+                stop = _stopRequested;
+                pthread_mutex_unlock(&_lock);
+                if (stop) break;
+                continue;
+            }
 
             NSString *host = self.host;
             NSInteger port = self.port;
@@ -886,7 +1033,9 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
             _peerClosed = NO;
             [_rx setLength:0];
 
-            [self _setState:ADNetStateConnected detail:host];
+            // Stay in Connecting until HELLO_ACK arrives and proves the peer
+            // speaks voice-device-v2.
+            [self _setState:ADNetStateConnecting detail:@"handshaking"];
 
             NSTimeInterval connectedAt = ADNow();
             NSTimeInterval lastRx = connectedAt;
@@ -914,7 +1063,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 
                 if (handshaked && now - lastPing > kPingSeconds) {
                     lastPing = now;
-                    [self _enqueueFrameType:kFramePing payload:nil];
+                    [self _enqueueFrameType:kFramePing payload:ADPingPayload()];
                 }
 
                 BOOL wantWrite = (_txCurrent != nil);
@@ -987,4 +1136,124 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     pthread_mutex_unlock(&_lock);
 }
 
+#pragma mark - LAN UDP discovery
+
++ (void)discoverServersOnPort:(NSInteger)port
+                   completion:(void (^)(NSArray *servers))completion {
+    NSInteger targetPort = (port > 0 && port <= 65535) ? port : 7801;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSMutableArray *found = [NSMutableArray array];
+        NSMutableSet *seen = [NSMutableSet set];
+
+        int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (fd < 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(@[]);
+            });
+            return;
+        }
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        // Enumerate IPv4 broadcast targets from active interfaces plus global fallback.
+        NSMutableArray *targets = [NSMutableArray array];
+        struct ifaddrs *ifaddr = NULL;
+        if (getifaddrs(&ifaddr) == 0 && ifaddr != NULL) {
+            for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+                if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) continue;
+                if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+                if ((ifa->ifa_flags & IFF_BROADCAST) != 0 && ifa->ifa_broadaddr != NULL &&
+                    ifa->ifa_broadaddr->sa_family == AF_INET) {
+                    struct sockaddr_in *b = (struct sockaddr_in *)ifa->ifa_broadaddr;
+                    char ip[INET_ADDRSTRLEN] = { 0 };
+                    if (inet_ntop(AF_INET, &b->sin_addr, ip, sizeof(ip)) != NULL) {
+                        NSString *s = [NSString stringWithUTF8String:ip];
+                        if (s.length > 0 && ![targets containsObject:s]) {
+                            [targets addObject:s];
+                        }
+                    }
+                }
+            }
+            freeifaddrs(ifaddr);
+        }
+        if (![targets containsObject:@"255.255.255.255"]) {
+            [targets addObject:@"255.255.255.255"];
+        }
+
+        size_t magicLen = strlen(kDiscoveryMagic);
+        for (NSString *addrStr in targets) {
+            struct sockaddr_in dst;
+            memset(&dst, 0, sizeof(dst));
+            dst.sin_len = sizeof(dst);
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons((uint16_t)targetPort);
+            if (inet_pton(AF_INET, [addrStr UTF8String], &dst.sin_addr) == 1) {
+                sendto(fd, kDiscoveryMagic, magicLen, 0,
+                       (const struct sockaddr *)&dst, sizeof(dst));
+            }
+        }
+
+        NSTimeInterval deadline = ADNow() + 1.2;
+        for (;;) {
+            NSTimeInterval left = deadline - ADNow();
+            if (left <= 0) break;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int ms = (int)(left * 1000.0);
+            if (ms < 1) ms = 1;
+            int rc = poll(&pfd, 1, ms);
+            if (rc <= 0) {
+                if (rc < 0 && errno == EINTR) continue;
+                break;
+            }
+            if ((pfd.revents & POLLIN) == 0) continue;
+            uint8_t buf[512];
+            struct sockaddr_in src;
+            socklen_t srcLen = sizeof(src);
+            ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
+                                 (struct sockaddr *)&src, &srcLen);
+            if (n <= 0) continue;
+            id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:buf length:(NSUInteger)n]
+                                                     options:0
+                                                       error:NULL];
+            if (![obj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *dict = (NSDictionary *)obj;
+            NSInteger replyPort = [[dict objectForKey:@"port"] integerValue];
+            if (replyPort <= 0 || replyPort > 65535) continue;
+            char hostBuf[INET_ADDRSTRLEN] = { 0 };
+            if (inet_ntop(AF_INET, &src.sin_addr, hostBuf, sizeof(hostBuf)) == NULL) continue;
+            NSString *host = [NSString stringWithUTF8String:hostBuf];
+            NSString *server = [dict objectForKey:@"server"];
+            if (![server isKindOfClass:[NSString class]] || server.length == 0) {
+                server = @"AgentDeck IME";
+            }
+            NSString *key = [NSString stringWithFormat:@"%@:%ld", host, (long)replyPort];
+            if ([seen containsObject:key]) continue;
+            [seen addObject:key];
+            [found addObject:@{
+                @"host": host,
+                @"port": @(replyPort),
+                @"server": server,
+            }];
+        }
+        close(fd);
+        NSArray *result = [found copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(result);
+        });
+    });
+}
+
 @end
+
+static void ADReachabilityCallback(SCNetworkReachabilityRef target,
+                                   SCNetworkReachabilityFlags flags,
+                                   void *info) {
+    if (info == NULL) return;
+    ADNetClient *client = (__bridge ADNetClient *)info;
+    [client _handleReachabilityFlags:flags];
+}

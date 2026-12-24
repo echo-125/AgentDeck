@@ -52,6 +52,7 @@ pub mod id {
     pub const MON_BTN_CLEAR: i32 = 310;
     pub const MON_BTN_MIC: i32 = 311;
     pub const MON_BTN_WAV: i32 = 312;
+    pub const MON_BTN_TOGGLE_HIST: i32 = 313;
 
     // Tab 2: models
     pub const MOD_LIST: i32 = 400;
@@ -120,11 +121,11 @@ pub fn param_grid_columns(
 /// Column widths for the history list. The text column absorbs the remaining
 /// width at relayout time, so these are the *minimum* widths for the fixed ones.
 pub const HISTORY_COLUMNS: [(&str, i32); 5] = [
-    ("时间", 68),
-    ("设备", 96),
-    ("时长", 52),
-    ("耗时", 58),
-    ("文本", 260),
+    ("时间", 64),
+    ("设备", 84),
+    ("时长", 48),
+    ("耗时", 54),
+    ("文本", 200),
 ];
 
 #[cfg(test)]
@@ -172,6 +173,7 @@ mod tests {
             id::MON_BTN_CLEAR,
             id::MON_BTN_MIC,
             id::MON_BTN_WAV,
+            id::MON_BTN_TOGGLE_HIST,
             id::MOD_LIST,
             id::MOD_NOTE,
             id::MOD_BTN_START,
