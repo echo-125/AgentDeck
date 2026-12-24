@@ -3,6 +3,12 @@
 AgentDeck 是局域网语音输入工具：iPhone 4s / iOS 6 负责录音并通过 TCP 发送 PCM，
 Windows 桌面端用本地 `whisper-server` 识别，再把文本粘贴到当前光标位置。
 
+## 界面预览
+
+| Windows 桌面端（紧凑模式，历史记录可折叠） | iPhone 4s / iOS 6 客户端 |
+| :---: | :---: |
+| <img src="docs/images/desktop.png" alt="AgentDeck Windows 桌面端" width="460" /> | <img src="docs/images/ios6.png" alt="AgentDeck iOS 6 客户端" width="240" /> |
+
 | 路径 | 内容 |
 | --- | --- |
 | `desktop-ime/` | Rust + 原生 Win32 桌面端（正式实现） |
