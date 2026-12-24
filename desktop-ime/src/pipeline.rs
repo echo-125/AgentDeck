@@ -7,11 +7,28 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::asr::{AsrEngine, AsrError, WhisperHttp};
+use crate::asr::{AsrEngine, AsrError, LlamaHttp, WhisperHttp};
 use crate::audio;
+use crate::config::AsrBackend;
 use crate::correct;
+use crate::engine::EngineStatus;
 use crate::state::{AppState, Notify};
 use crate::store::Record;
+
+fn make_asr_engine(status: &EngineStatus) -> Box<dyn AsrEngine> {
+    match status.backend {
+        AsrBackend::Whisper => Box::new(WhisperHttp::new(
+            "127.0.0.1",
+            status.port,
+            status.model.clone(),
+        )),
+        AsrBackend::Llama => Box::new(LlamaHttp::new(
+            "127.0.0.1",
+            status.port,
+            status.model.clone(),
+        )),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -71,7 +88,7 @@ impl Pipeline {
         }
 
         let engine_status = self.state.engine.status();
-        let engine = WhisperHttp::new("127.0.0.1", engine_status.port, engine_status.model.clone());
+        let engine = make_asr_engine(&engine_status);
         let started = Instant::now();
         let result = engine.transcribe(&wav_bytes, &cfg.asr.decode());
         let elapsed_ms = started.elapsed().as_millis() as i64;
@@ -184,7 +201,7 @@ impl Pipeline {
         if !engine_status.running {
             return Err("ASR 服务未启动".into());
         }
-        let engine = WhisperHttp::new("127.0.0.1", engine_status.port, engine_status.model.clone());
+        let engine = make_asr_engine(&engine_status);
         let started = Instant::now();
         let raw = engine
             .transcribe(&rec.wav(), &cfg.asr.decode())

@@ -192,7 +192,7 @@ fn http_post(
             Ok(n) => {
                 if raw.len() + n > MAX_RESPONSE_BYTES {
                     return Err(AsrError::Http(format!(
-                        "whisper-server 响应超过 {} MiB 上限，已中止读取",
+                        "ASR 服务响应超过 {} MiB 上限，已中止读取",
                         MAX_RESPONSE_BYTES / (1024 * 1024)
                     )));
                 }
@@ -277,6 +277,114 @@ impl AsrEngine for WhisperHttp {
     }
 }
 
+/// `llama.cpp` (`llama-server`) multimodal audio endpoint using the
+/// OpenAI-compatible `POST /v1/audio/transcriptions` API (e.g. Qwen3-ASR).
+pub struct LlamaHttp {
+    host: String,
+    port: u16,
+    label: String,
+}
+
+impl LlamaHttp {
+    pub fn new(host: impl Into<String>, port: u16, label: impl Into<String>) -> Self {
+        LlamaHttp {
+            host: host.into(),
+            port,
+            label: label.into(),
+        }
+    }
+
+    fn build_body(wav: &[u8], opts: &DecodeOptions, model: &str, boundary: &str) -> Vec<u8> {
+        fn field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+            );
+            body.extend_from_slice(value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+
+        let mut body = Vec::with_capacity(wav.len() + 1024);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n",
+        );
+        body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+        body.extend_from_slice(wav);
+        body.extend_from_slice(b"\r\n");
+
+        let model_name = if model.trim().is_empty() {
+            "qwen3-asr"
+        } else {
+            model.trim()
+        };
+        field(&mut body, boundary, "model", model_name);
+        field(&mut body, boundary, "response_format", "json");
+        field(
+            &mut body,
+            boundary,
+            "temperature",
+            &format!("{:.2}", opts.temperature),
+        );
+        let lang = opts.language.trim();
+        if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+            field(&mut body, boundary, "language", lang);
+        }
+        if !opts.initial_prompt.trim().is_empty() {
+            field(&mut body, boundary, "prompt", &opts.initial_prompt);
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    }
+}
+
+impl AsrEngine for LlamaHttp {
+    fn name(&self) -> String {
+        if self.label.is_empty() {
+            "llama.cpp".into()
+        } else {
+            format!("llama.cpp / {}", self.label)
+        }
+    }
+
+    fn transcribe(&self, wav: &[u8], opts: &DecodeOptions) -> Result<String, AsrError> {
+        if wav.is_empty() {
+            return Err(AsrError::Input("WAV 数据为空".into()));
+        }
+        if wav.len() > MAX_WAV_BYTES {
+            return Err(AsrError::Input(format!(
+                "WAV 数据 {:.1} MiB 超过 {} MiB 上限",
+                wav.len() as f64 / (1024.0 * 1024.0),
+                MAX_WAV_BYTES / (1024 * 1024)
+            )));
+        }
+        let boundary = WhisperHttp::boundary();
+        let body = Self::build_body(wav, opts, &self.label, &boundary);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let raw = http_post(
+            &self.host,
+            self.port,
+            "/v1/audio/transcriptions",
+            &body,
+            &content_type,
+            Duration::from_secs(120),
+        )?;
+
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            text: String,
+        }
+        let parsed: Resp = serde_json::from_str(&raw).map_err(|e| {
+            AsrError::Decode(format!(
+                "{e}: {}",
+                raw.chars().take(200).collect::<String>()
+            ))
+        })?;
+        Ok(parsed.text.trim().to_string())
+    }
+}
+
 /// Cheap liveness probe used by the GUI status light.
 pub fn probe(host: &str, port: u16, timeout: Duration) -> bool {
     let addr = format!("{host}:{port}");
@@ -335,6 +443,28 @@ mod tests {
         };
         let body = WhisperHttp::build_body(b"x", &opts, "B");
         assert!(!String::from_utf8_lossy(&body).contains("name=\"prompt\""));
+    }
+
+    #[test]
+    fn llama_multipart_body_targets_openai_transcription_fields() {
+        let opts = DecodeOptions {
+            language: "auto".into(),
+            temperature: 0.0,
+            best_of: 2,
+            beam_size: -1,
+            initial_prompt: "AgentDeck".into(),
+        };
+        let body = LlamaHttp::build_body(b"RIFF", &opts, "Qwen3-ASR-0.6B-Q8_0.gguf", "B");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"model\"\r\n\r\nQwen3-ASR-0.6B-Q8_0.gguf"));
+        assert!(text.contains("name=\"response_format\"\r\n\r\njson"));
+        assert!(text.contains("name=\"prompt\"\r\n\r\nAgentDeck"));
+        // `auto` should be omitted so llama-server auto-detects language.
+        assert!(!text.contains("name=\"language\""));
+        assert_eq!(
+            LlamaHttp::new("127.0.0.1", 8181, "qwen3").name(),
+            "llama.cpp / qwen3"
+        );
     }
 
     #[test]

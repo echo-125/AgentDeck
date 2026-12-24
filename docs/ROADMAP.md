@@ -73,3 +73,8 @@
 - [x] **紧凑窗口 + 可折叠历史**：`windows_subsystem = "windows"` 去除黑色终端框；默认 `512×224` 单行粗体状态顶栏 + 白底标签页 + 原生进度条电平 + 默认折叠的历史记录抽屉（展开 `512×540`）。
 - [x] **一键打包与安装器**：新增 `scripts/package-windows.ps1` 与 `scripts/installer/AgentDeckSetup.cs`，生成绿色版 `dist/AgentDeck/AgentDeck.exe` 与独立安装器 `dist/AgentDeck-Setup.exe`（桌面/开始菜单快捷方式、保留配置升级、支持 `/S` 与 `--uninstall`）。
 
+## 双后端扩展：`llama-server`（Qwen3-ASR）
+- [x] **`config.rs` / `asr.rs` / `engine.rs` / `pipeline.rs`**：新增 `AsrBackend`（`whisper` / `llama`）、`llama_exe` 配置项、`LlamaHttp`（`POST /v1/audio/transcriptions`）、`find_mmproj()` 自动配对 `mmproj*.gguf` 侧车文件并从列表隐藏。
+- [x] **UI 切换**：模型管理页新增「后端: whisper / 后端: llama」按钮，选中 `.gguf` / `.bin` 启动或重启时自动匹配对应后端并持久化。
+- [x] **实测验证**：下载官方 `ggml-org/Qwen3-ASR-0.6B-GGUF`（`Q8_0` + `mmproj-Q8_0`）并在 RTX 3070 Laptop CUDA 上跑通；详见 [MODEL_RECOMMENDATIONS.md](MODEL_RECOMMENDATIONS.md)。
+

@@ -32,6 +32,42 @@ pub fn default_whisper_exe() -> String {
         .to_string()
 }
 
+/// Default `llama-server` location, relative to the executable.
+pub fn default_llama_exe() -> String {
+    Config::base_dir()
+        .join("runtime")
+        .join("llama-cuda")
+        .join("llama-server.exe")
+        .display()
+        .to_string()
+}
+
+/// Managed local ASR server backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AsrBackend {
+    #[default]
+    Whisper,
+    Llama,
+}
+
+impl AsrBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            AsrBackend::Whisper => "whisper-server",
+            AsrBackend::Llama => "llama-server",
+        }
+    }
+
+    pub fn for_model_name(name: &str) -> Self {
+        if name.to_ascii_lowercase().ends_with(".gguf") {
+            AsrBackend::Llama
+        } else {
+            AsrBackend::Whisper
+        }
+    }
+}
+
 /// `f32::clamp` lets NaN through and leaves infinities at the boundaries, so a
 /// hand-edited `nan`/`inf` in TOML could poison audio math and model flags.
 fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -198,7 +234,9 @@ impl AsrSettings {
 #[serde(default)]
 pub struct Config {
     pub listen_port: u16,
+    pub asr_backend: AsrBackend,
     pub whisper_exe: String,
+    pub llama_exe: String,
     pub whisper_port: u16,
     pub model_dir: String,
     pub autostart_engine: bool,
@@ -239,7 +277,9 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             listen_port: DEFAULT_LISTEN_PORT,
+            asr_backend: AsrBackend::Whisper,
             whisper_exe: default_whisper_exe(),
+            llama_exe: default_llama_exe(),
             whisper_port: DEFAULT_WHISPER_PORT,
             model_dir: default_model_dir(),
             autostart_engine: true,
@@ -361,6 +401,9 @@ impl Config {
         if self.whisper_exe.trim().is_empty() {
             self.whisper_exe = default_whisper_exe();
         }
+        if self.llama_exe.trim().is_empty() {
+            self.llama_exe = default_llama_exe();
+        }
         self.restore_delay_ms = self.restore_delay_ms.clamp(20, 2000);
         self.paste_delay_ms = self.paste_delay_ms.clamp(10, 2000);
         self.asr.silence_rms =
@@ -402,6 +445,20 @@ impl Config {
             Self::base_dir().join("finetune")
         } else {
             PathBuf::from(self.export_dir.trim())
+        }
+    }
+
+    pub fn active_server_exe(&self) -> PathBuf {
+        match self.asr_backend {
+            AsrBackend::Whisper => PathBuf::from(&self.whisper_exe),
+            AsrBackend::Llama => PathBuf::from(&self.llama_exe),
+        }
+    }
+
+    pub fn server_exe_for(&self, backend: AsrBackend) -> PathBuf {
+        match backend {
+            AsrBackend::Whisper => PathBuf::from(&self.whisper_exe),
+            AsrBackend::Llama => PathBuf::from(&self.llama_exe),
         }
     }
 }

@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::AsrSettings;
+use crate::config::{AsrBackend, AsrSettings};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
@@ -27,13 +27,60 @@ impl ModelInfo {
     }
 }
 
-/// ASR model files worth offering. Instruct GGUFs are chat models, not ASR.
+/// ASR model files worth offering. Instruct GGUFs are chat models, and
+/// `mmproj*.gguf` files are projector sidecars paired automatically.
 pub fn is_asr_model(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("instruct") {
+    if lower.contains("instruct") || lower.contains("mmproj") {
         return false;
     }
     lower.ends_with(".bin") || lower.ends_with(".gguf") || lower.ends_with(".onnx")
+}
+
+/// Finds the best matching multimodal projector sidecar (`mmproj*.gguf`) next
+/// to a GGUF audio model such as `Qwen3-ASR-0.6B-Q8_0.gguf`.
+pub fn find_mmproj(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let stem = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(i32, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".gguf") || !lower.contains("mmproj") {
+            continue;
+        }
+        let mut score = 0i32;
+        let base_stem = stem
+            .trim_end_matches("-q8_0")
+            .trim_end_matches(".q8_0")
+            .trim_end_matches("-q4_k_m")
+            .trim_end_matches(".q4_k_m")
+            .trim_end_matches("-bf16")
+            .trim_end_matches("-f16");
+        if !base_stem.is_empty() && lower.contains(base_stem) {
+            score += 100;
+        }
+        for q in ["q8_0", "bf16", "f16", "q4_k_m"] {
+            if stem.contains(q) && lower.contains(q) {
+                score += 10;
+            }
+        }
+        if best.as_ref().is_none() || best.as_ref().is_some_and(|(s, _)| score > *s) {
+            best = Some((score, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 pub fn scan_models(dir: &Path) -> Result<Vec<ModelInfo>, String> {
@@ -97,9 +144,39 @@ pub fn select_model(models: &[ModelInfo], configured: &str) -> Result<Option<Mod
         .ok_or_else(|| format!("配置的 ASR 模型不存在: {wanted}"))
 }
 
+/// Like [`select_model`], filtering default auto-pick to files matching the
+/// requested backend (`.gguf` for `llama-server`, `.bin` for `whisper-server`).
+pub fn select_model_for_backend(
+    models: &[ModelInfo],
+    configured: &str,
+    backend: AsrBackend,
+) -> Result<Option<ModelInfo>, String> {
+    let wanted = configured.trim();
+    if !wanted.is_empty() {
+        return select_model(models, wanted);
+    }
+    let filtered: Vec<ModelInfo> = models
+        .iter()
+        .filter(|m| {
+            let lower = m.name.to_ascii_lowercase();
+            match backend {
+                AsrBackend::Llama => lower.ends_with(".gguf"),
+                AsrBackend::Whisper => lower.ends_with(".bin"),
+            }
+        })
+        .cloned()
+        .collect();
+    let pool = if filtered.is_empty() { models } else { &filtered };
+    let Some(name) = pick_default(pool) else {
+        return Ok(None);
+    };
+    Ok(pool.iter().find(|m| m.name == name).cloned())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineStatus {
     pub running: bool,
+    pub backend: AsrBackend,
     pub model: String,
     pub port: u16,
     pub started_label: String,
@@ -123,6 +200,7 @@ type TestSpawner = dyn Fn(&Path, &[String]) -> std::io::Result<Child> + Send + S
 
 struct EngineState {
     child: Option<Child>,
+    backend: AsrBackend,
     model: String,
     port: u16,
     started: Option<Instant>,
@@ -136,6 +214,7 @@ impl EngineManager {
             lifecycle: Mutex::new(()),
             state: Mutex::new(EngineState {
                 child: None,
+                backend: AsrBackend::Whisper,
                 model: String::new(),
                 port,
                 started: None,
@@ -159,11 +238,12 @@ impl EngineManager {
             if let Ok(Some(code)) = child.try_wait() {
                 st.child = None;
                 st.started = None;
-                st.last_error = format!("whisper-server 已退出 (code {code:?})");
+                st.last_error = format!("{} 已退出 (code {code:?})", st.backend.label());
             }
         }
         EngineStatus {
             running: st.child.is_some(),
+            backend: st.backend,
             model: st.model.clone(),
             port: st.port,
             started_label: st
@@ -224,6 +304,31 @@ impl EngineManager {
         args
     }
 
+    /// Builds the argument vector for `llama-server` multimodal ASR.
+    pub fn llama_args(
+        settings: &AsrSettings,
+        model_path: &Path,
+        mmproj_path: &Path,
+        port: u16,
+    ) -> Vec<String> {
+        vec![
+            "-m".into(),
+            model_path.display().to_string(),
+            "--mmproj".into(),
+            mmproj_path.display().to_string(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "-ngl".into(),
+            "99".into(),
+            "-c".into(),
+            "4096".into(),
+            "-t".into(),
+            settings.threads.to_string(),
+        ]
+    }
+
     /// Records an error and returns it, so the caller can both surface it in
     /// the status light and return `Err` in one step.
     fn fail(&self, msg: String) -> String {
@@ -237,17 +342,29 @@ impl EngineManager {
         model: &ModelInfo,
         settings: &AsrSettings,
     ) -> Result<(), String> {
+        self.start_with_backend(AsrBackend::Whisper, exe, model, settings)
+    }
+
+    pub fn start_with_backend(
+        &self,
+        backend: AsrBackend,
+        exe: &Path,
+        model: &ModelInfo,
+        settings: &AsrSettings,
+    ) -> Result<(), String> {
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        self.start_locked(exe, model, settings)
+        self.start_locked(backend, exe, model, settings)
     }
 
     /// Caller holds `lifecycle`.
     fn start_locked(
         &self,
+        backend: AsrBackend,
         exe: &Path,
         model: &ModelInfo,
         settings: &AsrSettings,
     ) -> Result<(), String> {
+        let label = backend.label();
         // Short state-lock section: reap a dead child or bail out when one is
         // already alive. No process or filesystem work happens under it.
         let check_error = {
@@ -258,10 +375,10 @@ impl EngineManager {
                     Ok(Some(code)) => {
                         st.child = None;
                         st.started = None;
-                        st.last_error = format!("whisper-server 已退出 (code {code:?})");
+                        st.last_error = format!("{} 已退出 (code {code:?})", st.backend.label());
                     }
                     Ok(None) => return Ok(()),
-                    Err(e) => error = Some(format!("检查 whisper-server 状态失败: {e}")),
+                    Err(e) => error = Some(format!("检查 {} 状态失败: {e}", st.backend.label())),
                 }
             }
             error
@@ -272,7 +389,7 @@ impl EngineManager {
             return Err(self.fail(msg));
         }
         if !exe.is_file() {
-            return Err(self.fail(format!("找不到 whisper-server: {}", exe.display())));
+            return Err(self.fail(format!("找不到 {label}: {}", exe.display())));
         }
         if !model.path.is_file() {
             return Err(self.fail(format!("找不到模型文件: {}", model.path.display())));
@@ -285,11 +402,22 @@ impl EngineManager {
         // owns the port and let the user decide.
         if let Some(owner) = describe_port_owner(port) {
             return Err(self.fail(format!(
-                "无法启动 whisper-server: 端口 {port} 已被 {owner} 占用，请关闭该程序或修改 whisper_port 配置"
+                "无法启动 {label}: 端口 {port} 已被 {owner} 占用，请关闭该程序或修改 whisper_port 配置"
             )));
         }
 
-        let args = Self::args(settings, &model.path, port);
+        let args = match backend {
+            AsrBackend::Whisper => Self::args(settings, &model.path, port),
+            AsrBackend::Llama => {
+                let Some(mmproj) = find_mmproj(&model.path) else {
+                    return Err(self.fail(format!(
+                        "在 {} 同目录找不到匹配的 mmproj*.gguf 音频投影文件",
+                        model.name
+                    )));
+                };
+                Self::llama_args(settings, &model.path, &mmproj, port)
+            }
+        };
         let mut cmd = Command::new(exe);
         cmd.args(&args)
             .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
@@ -305,7 +433,7 @@ impl EngineManager {
         };
         #[cfg(not(test))]
         let spawned = cmd.spawn();
-        let child = spawned.map_err(|e| self.fail(format!("启动 whisper-server 失败: {e}")))?;
+        let child = spawned.map_err(|e| self.fail(format!("启动 {label} 失败: {e}")))?;
         let pid = child.id();
         // Bind the child to this process so a hard kill cannot leave it running
         // and holding VRAM while the next launch starts a second copy.
@@ -313,11 +441,13 @@ impl EngineManager {
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.child = Some(child);
+        st.backend = backend;
         st.model = model.name.clone();
         st.started = Some(Instant::now());
         st.last_error.clear();
         st.log_tail.clear();
-        st.log_tail.push(format!("started pid={pid} port={port}"));
+        st.log_tail
+            .push(format!("started {label} pid={pid} port={port}"));
         if !adopted {
             st.log_tail
                 .push("warning: job object adoption failed".into());
@@ -375,6 +505,16 @@ impl EngineManager {
         model: &ModelInfo,
         settings: &AsrSettings,
     ) -> Result<(), String> {
+        self.restart_with_backend(AsrBackend::Whisper, exe, model, settings)
+    }
+
+    pub fn restart_with_backend(
+        &self,
+        backend: AsrBackend,
+        exe: &Path,
+        model: &ModelInfo,
+        settings: &AsrSettings,
+    ) -> Result<(), String> {
         // One critical section for stop + start, so another caller cannot
         // sneak a start in between them.
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -382,7 +522,7 @@ impl EngineManager {
         // Give the OS a moment to release the listening socket before the new
         // process binds it. No state lock is held here.
         std::thread::sleep(Duration::from_millis(250));
-        self.start_locked(exe, model, settings)
+        self.start_locked(backend, exe, model, settings)
     }
 
     /// Polls the inference port until the server accepts connections.
@@ -621,8 +761,37 @@ mod tests {
         assert!(is_asr_model("model.gguf"));
         assert!(is_asr_model("sensevoice.onnx"));
         assert!(!is_asr_model("qwen2.5-3b-instruct-q4_k_m.gguf"));
+        assert!(!is_asr_model("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"));
         assert!(!is_asr_model("notes.txt"));
         assert!(!is_asr_model("readme.md"));
+    }
+
+    #[test]
+    fn find_mmproj_prefers_matching_stem_and_quant() {
+        let dir = test_dir("mmproj");
+        let main = dir.join("Qwen3-ASR-0.6B-Q8_0.gguf");
+        let other = dir.join("mmproj-other-f16.gguf");
+        let exact = dir.join("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf");
+        std::fs::write(&main, b"").unwrap();
+        std::fs::write(&other, b"").unwrap();
+        std::fs::write(&exact, b"").unwrap();
+        assert_eq!(find_mmproj(&main), Some(exact));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llama_args_include_mmproj_and_gpu_offload() {
+        let args = EngineManager::llama_args(
+            &AsrSettings::default(),
+            Path::new("Qwen3-ASR-0.6B-Q8_0.gguf"),
+            Path::new("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
+            8181,
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--mmproj", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"]));
+        assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "8181"]));
     }
 
     #[test]

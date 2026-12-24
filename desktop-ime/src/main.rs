@@ -127,8 +127,12 @@ fn main() {
                 }
             };
             // Respect an explicitly configured `asr.model`; only an empty
-            // setting falls back to the automatic "turbo / largest" pick.
-            let model = match engine::select_model(&models, &cfg.asr.model) {
+            // setting falls back to the backend-matched default pick.
+            let model = match engine::select_model_for_backend(
+                &models,
+                &cfg.asr.model,
+                cfg.asr_backend,
+            ) {
                 Ok(Some(model)) => model,
                 Ok(None) => {
                     engine.note_error(format!("模型目录里没有可用的 ASR 模型: {}", dir.display()));
@@ -141,8 +145,9 @@ fn main() {
                     return;
                 }
             };
-            let exe = std::path::PathBuf::from(&cfg.whisper_exe);
-            if let Err(e) = engine.start(&exe, &model, &cfg.asr) {
+            let backend = config::AsrBackend::for_model_name(&model.name);
+            let exe = cfg.server_exe_for(backend);
+            if let Err(e) = engine.start_with_backend(backend, &exe, &model, &cfg.asr) {
                 engine.note_error(e);
             } else {
                 let _ = engine.wait_ready(std::time::Duration::from_secs(120));

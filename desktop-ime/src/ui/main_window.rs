@@ -936,16 +936,25 @@ fn layout_models(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     place(
         ui,
         id::MOD_BTN_IMPORT,
-        Rect::new(x + 3 * (bw + gap), cy, bw, row),
+        Rect::new(x + 3 * (bw + gap), cy, w - 3 * (bw + gap), row),
         dpi,
     );
     cy += row + gap / 2;
 
-    place(ui, id::MOD_NOTE, Rect::new(x, cy, w - bw - gap, row), dpi);
+    let back_w = scale(124, dpi);
+    let save_w = scale(76, dpi);
+    let note_w = (w - back_w - save_w - gap * 2).max(scale(80, dpi));
+    place(ui, id::MOD_BTN_BACKEND, Rect::new(x, cy, back_w, row), dpi);
+    place(
+        ui,
+        id::MOD_NOTE,
+        Rect::new(x + back_w + gap, cy, note_w, row),
+        dpi,
+    );
     place(
         ui,
         id::MOD_BTN_SAVE_NOTE,
-        Rect::new(x + w - bw, cy, bw, row),
+        Rect::new(x + w - save_w, cy, save_w, row),
         dpi,
     );
 }
@@ -1321,6 +1330,7 @@ fn build_controls(ui: &mut Ui) {
         (id::MOD_BTN_STOP, "停止服务"),
         (id::MOD_BTN_RESTART, "重启服务"),
         (id::MOD_BTN_IMPORT, "导入模型…"),
+        (id::MOD_BTN_BACKEND, "后端: whisper"),
         (id::MOD_BTN_SAVE_NOTE, "保存备注"),
     ] {
         models.push(create_child(
@@ -1559,6 +1569,7 @@ fn all_control_ids() -> Vec<i32> {
         id::MOD_BTN_STOP,
         id::MOD_BTN_RESTART,
         id::MOD_BTN_IMPORT,
+        id::MOD_BTN_BACKEND,
         id::MOD_BTN_SAVE_NOTE,
         id::MOD_STATUS,
         id::PAR_LANG,
@@ -1890,15 +1901,21 @@ fn refresh_status(ui: &mut Ui) {
             .find(|l| !l.trim().is_empty())
             .map(|l| format!("\n日志: {}", l.trim()))
             .unwrap_or_default();
+        let backend_label = match st.config().asr_backend {
+            crate::config::AsrBackend::Whisper => "后端: whisper",
+            crate::config::AsrBackend::Llama => "后端: llama",
+        };
+        ui.set_text(id::MOD_BTN_BACKEND, backend_label);
         ui.set_text(
             id::MOD_STATUS,
             &format!(
-                "{}\n端口 {} · {} · {}{}",
+                "{} · {}\n端口 {} · {} · {}{}",
                 if engine.running {
                     "服务运行中"
                 } else {
                     "服务已停止"
                 },
+                engine.backend.label(),
                 engine.port,
                 if engine.model.is_empty() {
                     "未选模型"
@@ -2156,6 +2173,7 @@ fn on_command(ui: &mut Ui, ctrl: i32, code: u32) {
         id::MOD_BTN_STOP if clicked => stop_engine(ui),
         id::MOD_BTN_RESTART if clicked => restart_engine(ui),
         id::MOD_BTN_IMPORT if clicked => import_model(ui),
+        id::MOD_BTN_BACKEND if clicked => toggle_backend(ui),
         id::MOD_BTN_SAVE_NOTE if clicked => save_note(ui),
         id::PAR_BTN_APPLY if clicked => apply_params(ui),
         id::PAR_BTN_SAVE_PRESET if clicked => save_preset(ui),
@@ -2340,6 +2358,20 @@ fn save_correction(ui: &mut Ui) {
     }
 }
 
+fn toggle_backend(ui: &mut Ui) {
+    use crate::config::AsrBackend;
+    let next = match ui.state.config().asr_backend {
+        AsrBackend::Whisper => AsrBackend::Llama,
+        AsrBackend::Llama => AsrBackend::Whisper,
+    };
+    let _ = ui.state.mutate_config(|c| c.asr_backend = next);
+    ui.state.set_last_inject(format!(
+        "默认后端已切为 {}，选中模型后点「重启服务」生效",
+        next.label()
+    ));
+    refresh_status(ui);
+}
+
 fn start_engine(ui: &mut Ui) {
     let cfg = ui.state.config();
     let Some(idx) = selected_model_index(ui) else {
@@ -2349,18 +2381,23 @@ fn start_engine(ui: &mut Ui) {
     let Some(model) = ui.models.get(idx).cloned() else {
         return;
     };
-    let exe = std::path::PathBuf::from(&cfg.whisper_exe);
+    let backend = crate::config::AsrBackend::for_model_name(&model.name);
+    let _ = ui.state.mutate_config(|c| {
+        c.asr_backend = backend;
+        c.asr.model = model.name.clone();
+    });
+    let exe = cfg.server_exe_for(backend);
     let settings = cfg.asr.clone();
     let engine = ui.state.engine.clone();
     let state = ui.state.clone();
 
     std::thread::spawn(move || {
-        match engine.start(&exe, &model, &settings) {
+        match engine.start_with_backend(backend, &exe, &model, &settings) {
             Ok(()) => {
-                state.set_last_inject(format!("正在加载 {} …", model.name));
+                state.set_last_inject(format!("正在加载 {} ({}) …", model.name, backend.label()));
                 let ready = engine.wait_ready(std::time::Duration::from_secs(120));
                 state.set_last_inject(if ready {
-                    format!("ASR 服务就绪: {}", model.name)
+                    format!("ASR 服务就绪: {} ({})", model.name, backend.label())
                 } else {
                     "ASR 服务启动超时".into()
                 });
@@ -2369,7 +2406,8 @@ fn start_engine(ui: &mut Ui) {
         }
         state.notify(Notify::Status);
     });
-    ui.state.set_last_inject("正在启动 ASR 服务…");
+    ui.state
+        .set_last_inject(format!("正在启动 {}…", backend.label()));
 }
 
 fn restart_engine(ui: &mut Ui) {
@@ -2381,16 +2419,21 @@ fn restart_engine(ui: &mut Ui) {
     let Some(model) = ui.models.get(idx).cloned() else {
         return;
     };
-    let exe = std::path::PathBuf::from(&cfg.whisper_exe);
+    let backend = crate::config::AsrBackend::for_model_name(&model.name);
+    let _ = ui.state.mutate_config(|c| {
+        c.asr_backend = backend;
+        c.asr.model = model.name.clone();
+    });
+    let exe = cfg.server_exe_for(backend);
     let settings = cfg.asr.clone();
     let engine = ui.state.engine.clone();
     let state = ui.state.clone();
     std::thread::spawn(move || {
-        match engine.restart(&exe, &model, &settings) {
+        match engine.restart_with_backend(backend, &exe, &model, &settings) {
             Ok(()) => {
                 let ready = engine.wait_ready(std::time::Duration::from_secs(120));
                 state.set_last_inject(if ready {
-                    "ASR 服务已重启".to_string()
+                    format!("ASR 服务已重启 ({})", backend.label())
                 } else {
                     "重启超时".to_string()
                 });

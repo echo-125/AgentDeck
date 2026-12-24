@@ -1,7 +1,7 @@
 # AgentDeck v1
 
 AgentDeck 是局域网语音输入工具：iPhone 4s / iOS 6 负责录音并通过 TCP 发送 PCM，
-Windows 桌面端用本地 `whisper-server` 识别，再把文本粘贴到当前光标位置。
+Windows 桌面端支持本地 **`whisper-server`（Whisper GGML）** 与 **`llama-server`（Qwen3-ASR GGUF + mmproj）** 双后端识别，再把文本粘贴到当前光标位置。
 
 ## 界面预览
 
@@ -39,9 +39,11 @@ cargo build --release
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
-首次启动会在可执行文件旁写 `config.toml`。默认模型和 ASR 程序位于 exe 同目录的
-`models\` 与 `runtime\whisper-cuda\Release\whisper-server.exe`；已有配置里的自定义
-路径不会被覆盖。ASR 模型本身仍需用户自行准备，放入模型目录并在界面选择。
+首次启动会在可执行文件旁写 `config.toml`。默认支持两个本地 ASR 后端（可在「模型管理」页自由切换，详情与实测对比见 [docs/MODEL_RECOMMENDATIONS.md](docs/MODEL_RECOMMENDATIONS.md)）：
+- `whisper-server`（默认）：加载 `ggml-*.bin` Whisper 模型（调用 `POST /inference`）。
+- `llama-server`（可选）：加载 `*.gguf` 多模态语音模型并自动配对同目录 `mmproj*.gguf`（如 `Qwen3-ASR-0.6B-Q8_0.gguf`，调用 `POST /v1/audio/transcriptions`）。
+
+默认模型和 ASR 程序位于 exe 同目录的 `models\` 与 `runtime\`；已有配置里的自定义路径不会被覆盖。ASR 模型本身仍需用户自行准备，放入模型目录并在界面选择。
 
 快速检查：
 

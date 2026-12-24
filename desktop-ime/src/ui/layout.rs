@@ -63,6 +63,7 @@ pub mod id {
     pub const MOD_BTN_IMPORT: i32 = 405;
     pub const MOD_BTN_SAVE_NOTE: i32 = 407;
     pub const MOD_STATUS: i32 = 408;
+    pub const MOD_BTN_BACKEND: i32 = 409;
 
     // Tab 3: parameters
     pub const PAR_LANG: i32 = 500;
@@ -182,6 +183,7 @@ mod tests {
             id::MOD_BTN_IMPORT,
             id::MOD_BTN_SAVE_NOTE,
             id::MOD_STATUS,
+            id::MOD_BTN_BACKEND,
             id::PAR_LANG,
             id::PAR_TEMP,
             id::PAR_BEST_OF,
