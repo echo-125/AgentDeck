@@ -4,6 +4,9 @@
 //! to the v1 PoC, so a device that never sends `HELLO` keeps working.
 
 use std::io::{self, Read};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub const FRAME_AUDIO_START: u8 = 0x01;
 pub const FRAME_AUDIO_PCM: u8 = 0x02;
@@ -27,6 +30,10 @@ pub struct Frame {
 pub enum FrameError {
     Io(io::Error),
     PayloadTooLarge(u32),
+    /// The wall-clock budget for receiving this frame ran out.
+    Timeout,
+    /// The owning connection was kicked or the server is stopping.
+    Cancelled,
 }
 
 impl std::fmt::Display for FrameError {
@@ -36,6 +43,8 @@ impl std::fmt::Display for FrameError {
             FrameError::PayloadTooLarge(n) => {
                 write!(f, "frame payload {n} exceeds {MAX_PAYLOAD} bytes")
             }
+            FrameError::Timeout => f.write_str("frame receive deadline exceeded"),
+            FrameError::Cancelled => f.write_str("connection cancelled while reading"),
         }
     }
 }
@@ -70,7 +79,10 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<Frame>, FrameError> {
     if !payload.is_empty() {
         r.read_exact(&mut payload)?;
     }
-    Ok(Some(Frame { kind: header[0], payload }))
+    Ok(Some(Frame {
+        kind: header[0],
+        payload,
+    }))
 }
 
 /// Distinguishes "peer closed cleanly" from "peer closed mid-header".
@@ -95,6 +107,192 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
     Ok(true)
 }
 
+/// A reader whose blocking `read` can be bounded by a wall-clock deadline.
+///
+/// The socket timeout is re-armed before *every* read using the time that is
+/// actually left, so a peer that dribbles one byte at a time can never extend
+/// a frame's total deadline.
+pub trait TimedRead: Read {
+    /// Sets the read timeout so the next blocking read cannot outlive `deadline`.
+    fn set_read_deadline(&mut self, deadline: Instant) -> io::Result<()>;
+}
+
+/// Blocking socket reads are sliced to at most this long so a cancelled
+/// connection is noticed promptly even on Windows, where `shutdown` does not
+/// reliably wake a thread already blocked in `recv`. Expiry of a slice is not
+/// an error: the caller re-checks wall-clock/cancellation and reads again.
+const READ_POLL_SLICE: Duration = Duration::from_millis(50);
+
+fn timeout_for(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "frame receive deadline elapsed",
+        ));
+    }
+    // A zero timeout means "block forever" for `TcpStream`, so never round down
+    // to zero. Anything under a millisecond is still checked wall-clock below.
+    Ok(remaining.min(READ_POLL_SLICE).max(Duration::from_millis(1)))
+}
+
+impl TimedRead for TcpStream {
+    fn set_read_deadline(&mut self, deadline: Instant) -> io::Result<()> {
+        let timeout = timeout_for(deadline)?;
+        TcpStream::set_read_timeout(self, Some(timeout))
+    }
+}
+
+impl TimedRead for &TcpStream {
+    fn set_read_deadline(&mut self, deadline: Instant) -> io::Result<()> {
+        let timeout = timeout_for(deadline)?;
+        TcpStream::set_read_timeout(self, Some(timeout))
+    }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn read_exact_timed<R: TimedRead + ?Sized>(
+    r: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), FrameError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if is_cancelled(cancel) {
+            return Err(FrameError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(FrameError::Timeout);
+        }
+        match r.set_read_deadline(deadline) {
+            Ok(()) => {}
+            Err(e) if is_timeout(&e) => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(FrameError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed mid-frame",
+                )));
+            }
+            Ok(n) => {
+                filled += n;
+                // A read can succeed with a partial chunk at the very edge of
+                // the deadline; check wall-clock, not the socket's own timer.
+                if filled < buf.len() && Instant::now() >= deadline {
+                    return Err(FrameError::Timeout);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // A poll slice expired. The loop head checks cancellation and the
+            // real wall-clock deadline before trying again.
+            Err(e) if is_timeout(&e) => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Reads one frame under a *total* wall-clock budget.
+///
+/// * Waiting for the first byte of the frame is bounded by
+///   `first_byte_deadline`.
+/// * Once the first byte has arrived, the complete frame must arrive within
+///   `frame_timeout`; `hard_deadline` (when given) caps both phases, which is
+///   how the 3 s first-frame budget covers partial HELLOs too.
+///
+/// Returns `Ok(None)` for a clean EOF before the first byte. A peer that sends
+/// slowly one byte at a time is cut off with [`FrameError::Timeout`] once the
+/// budget is spent, because the socket timeout is re-armed before every read.
+pub fn read_frame_timed<R: TimedRead + ?Sized>(
+    r: &mut R,
+    first_byte_deadline: Instant,
+    frame_timeout: Duration,
+    hard_deadline: Option<Instant>,
+) -> Result<Option<Frame>, FrameError> {
+    read_frame_timed_cancellable(r, first_byte_deadline, frame_timeout, hard_deadline, None)
+}
+
+/// Like [`read_frame_timed`], but `cancel` is polled at least every
+/// [`READ_POLL_SLICE`] while waiting. This lets a kicked connection or a
+/// stopping server abort a blocked read promptly on every platform.
+pub fn read_frame_timed_cancellable<R: TimedRead + ?Sized>(
+    r: &mut R,
+    first_byte_deadline: Instant,
+    frame_timeout: Duration,
+    hard_deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Frame>, FrameError> {
+    let mut first_deadline = first_byte_deadline;
+    if let Some(hard) = hard_deadline {
+        first_deadline = first_deadline.min(hard);
+    }
+
+    let mut first = [0u8; 1];
+    loop {
+        if is_cancelled(cancel) {
+            return Err(FrameError::Cancelled);
+        }
+        if Instant::now() >= first_deadline {
+            return Err(FrameError::Timeout);
+        }
+        match r.set_read_deadline(first_deadline) {
+            Ok(()) => {}
+            Err(e) if is_timeout(&e) => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+        match r.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+
+    let mut deadline = Instant::now() + frame_timeout;
+    if let Some(hard) = hard_deadline {
+        deadline = deadline.min(hard);
+    }
+
+    let mut header = [0u8; 5];
+    header[0] = first[0];
+    read_exact_timed(r, &mut header[1..], deadline, cancel)?;
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(FrameError::PayloadTooLarge(len as u32));
+    }
+
+    // Grow with the bytes that actually arrive: a peer that announces a 4 MiB
+    // payload and then stalls cannot make us allocate 4 MiB up front.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(chunk.len());
+        read_exact_timed(r, &mut chunk[..n], deadline, cancel)?;
+        payload.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+
+    Ok(Some(Frame {
+        kind: header[0],
+        payload,
+    }))
+}
+
 /// Parsed `AUDIO_START` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioStart {
@@ -104,7 +302,10 @@ pub struct AudioStart {
 
 impl Default for AudioStart {
     fn default() -> Self {
-        AudioStart { rate: 16_000, channels: 1 }
+        AudioStart {
+            rate: 16_000,
+            channels: 1,
+        }
     }
 }
 
@@ -144,7 +345,7 @@ impl AudioStart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, Write};
 
     #[test]
     fn header_is_big_endian_and_five_bytes() {
@@ -215,5 +416,136 @@ mod tests {
         assert_eq!(AudioStart::from_json(br#"{"rate":1000}"#).rate, 16_000);
         // Three channels is not a thing we support; take the first one.
         assert_eq!(AudioStart::from_json(br#"{"ch":6}"#).channels, 1);
+    }
+
+    fn loopback() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        (writer, reader)
+    }
+
+    #[test]
+    fn timed_read_accepts_a_prompt_frame() {
+        let (mut writer, stream) = loopback();
+        writer.write_all(&encode(FRAME_PING, b"hi")).unwrap();
+        let now = Instant::now();
+        let mut reader = &stream;
+        let frame = read_frame_timed(
+            &mut reader,
+            now + Duration::from_secs(1),
+            Duration::from_secs(1),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame.kind, FRAME_PING);
+        assert_eq!(frame.payload, b"hi");
+        drop(writer);
+    }
+
+    #[test]
+    fn timed_read_reports_clean_eof_before_the_first_byte() {
+        let (writer, stream) = loopback();
+        drop(writer);
+        let now = Instant::now();
+        let mut reader = &stream;
+        let got = read_frame_timed(
+            &mut reader,
+            now + Duration::from_secs(1),
+            Duration::from_secs(1),
+            None,
+        )
+        .unwrap();
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn timed_read_bounds_waiting_for_the_first_byte() {
+        let (_writer, stream) = loopback();
+        let started = Instant::now();
+        let mut reader = &stream;
+        let got = read_frame_timed(
+            &mut reader,
+            started + Duration::from_millis(120),
+            Duration::from_secs(5),
+            None,
+        );
+        assert!(matches!(got, Err(FrameError::Timeout)), "{got:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(100), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn timed_read_rejects_a_frame_dribbled_past_its_total_deadline() {
+        let (mut writer, stream) = loopback();
+        let bytes = encode(FRAME_PING, &[7u8; 32]);
+        let sender = std::thread::spawn(move || {
+            // One byte every 60 ms: every individual read is prompt, yet the
+            // complete frame takes far longer than its 250 ms budget.
+            for b in bytes {
+                if writer.write_all(&[b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let started = Instant::now();
+        let mut reader = &stream;
+        let got = read_frame_timed(
+            &mut reader,
+            started + Duration::from_secs(2),
+            Duration::from_millis(250),
+            None,
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(got, Err(FrameError::Timeout)), "{got:?}");
+        assert!(elapsed >= Duration::from_millis(220), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        let _ = sender.join();
+    }
+
+    #[test]
+    fn timed_read_hard_deadline_covers_a_slow_first_frame() {
+        let (mut writer, stream) = loopback();
+        let sender = std::thread::spawn(move || {
+            let bytes = encode(FRAME_HELLO, &[b'x'; 64]);
+            for b in bytes {
+                if writer.write_all(&[b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let hard = started + Duration::from_millis(200);
+        let mut reader = &stream;
+        let got = read_frame_timed(&mut reader, hard, Duration::from_secs(15), Some(hard));
+        let elapsed = started.elapsed();
+        assert!(matches!(got, Err(FrameError::Timeout)), "{got:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        let _ = sender.join();
+    }
+
+    #[test]
+    fn timed_read_rejects_an_announced_payload_without_buffering_it() {
+        let (mut writer, stream) = loopback();
+        let mut header = vec![FRAME_AUDIO_PCM];
+        header.extend_from_slice(&(MAX_PAYLOAD as u32 + 1).to_be_bytes());
+        writer.write_all(&header).unwrap();
+        let now = Instant::now();
+        let mut reader = &stream;
+        let got = read_frame_timed(
+            &mut reader,
+            now + Duration::from_secs(1),
+            Duration::from_secs(1),
+            None,
+        );
+        assert!(
+            matches!(got, Err(FrameError::PayloadTooLarge(_))),
+            "{got:?}"
+        );
     }
 }

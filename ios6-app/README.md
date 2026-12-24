@@ -61,7 +61,8 @@ su mobile -c /usr/bin/uicache      # 必须用 mobile 身份，root 会报 "inco
 | 安装后 `uiopen agentdeck://` 静默失败 | `Info.plist` 没有 `CFBundleURLTypes`，LaunchServices 找不到 scheme | 补 URL scheme |
 | `uicache` 报 `cannot open cache file. incorrect user?` | 以 root 运行 | 用 `su mobile -c /usr/bin/uicache` |
 | 按住说话按钮被裁到屏幕外 | 用了 `bounds.size.height`（460），但导航栏占 44pt | 改用 `contentTop` + `contentHeight`，在 `viewWillAppear` 布局 |
-| 录音启动后无回调 | `ADRecorder` 里加了 pthread 互斥锁，回调路径重入 | 去掉锁；所有缓冲访问本来就在主线程 |
+| 快速停启录音崩溃 / 旧音频串入新录音 | 回调把 `AudioQueueBufferRef` 异步交给主线程，队列销毁后仍被访问 | 回调内复制 PCM 并标记代数，主线程只消费副本；队列的停用与销毁在锁外串行执行 |
+| PC 断连时 App 被系统杀掉 | 向已关闭 socket 写会触发 `SIGPIPE` | 进程忽略 `SIGPIPE`，socket 同时设置无 SIGPIPE 写；单工作线程持有 fd 并处理部分写/EINTR |
 
 ## 自检
 
@@ -70,7 +71,7 @@ su mobile -c /usr/bin/uicache      # 必须用 mobile 身份，root 会报 "inco
 ```bash
 # 1. 启动
 su mobile -c "/usr/bin/uiopen agentdeck://"
-# 2. 切到长按模式
+# 2. 切到长按模式（仅 Debug 构建提供调试深链）
 su mobile -c "/usr/bin/uiopen agentdeck://mode0"
 # 3. 模拟一次 3 秒长按（ad_notify 需先装到 /usr/bin）
 ad_notify hold 3
@@ -81,10 +82,13 @@ cat /var/mobile/agentdeck_tweak.log
 
 App 日志应依次出现 `recorderDidStart` → `pcm chunk #N` → `recorderDidStop bytes=... peak=...`。
 
-深链一览：`agentdeck://`（主界面）、`settings`、`capture`（截图到 `/var/mobile/agentdeck_screenshot.png`）、`rec`（直接开始录音）、`mode0|1|2`、`nohaptic`。
+Debug 构建的深链：`agentdeck://`（主界面）、`settings`、`capture`（截图到
+`/var/mobile/agentdeck_screenshot.png`）、`rec`（直接开始录音）、`mode0|1|2`、
+`nohaptic`。Release 包只保留普通打开与 `settings`，不会自动截图。
 
 ## 已知限制
 
 - **麦克风灵敏度**：iPhone 4s 内置麦在安静房间里峰值只有 0.15 左右，whisper 会判成“静音或过短”。正常说话（靠近手机）没问题；环境太静时属预期行为。
-- **PC 重启后重连**：Tweak 侧无状态；App 侧靠 8 秒 PING + 22 秒无数据判定断链，然后按 1s/3s 退避无限重连。PoC 的“PC 重启后不自动重连”已修掉。
+- **PC 重启后重连**：Tweak 侧无状态；App 侧靠 8 秒 PING + 22 秒无数据判定断链，然后按 1s/3s 退避无限重连。重连先发 HELLO，旧连接上未发送的 PCM 不会带入新会话。
+- **录音收尾**：手动松开、录满 60 秒、音频中断和路由丢失都走同一个收尾入口，每次已发送的 `AUDIO_START` 只对应一次 `AUDIO_STOP`。
 - **iOS 6 的 `NSUserDefaults` 没有 `initWithSuiteName:`**（那是 iOS 7 的 API）。App 和 Tweak 直接读写同一个 plist 文件。

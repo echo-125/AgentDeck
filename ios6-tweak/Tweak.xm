@@ -29,11 +29,13 @@
 #import <objc/message.h>
 #import <notify.h>
 #import <substrate.h>
+#import <pthread.h>
 #import <sys/stat.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <stdarg.h>
 #import <stdio.h>
+#import <string.h>
 
 #define AD_BUNDLE          @"com.he2000.agentdeck"
 #define AD_OFF             "/var/mobile/agentdeck_tweak.off"
@@ -52,12 +54,12 @@ static void ADLog(const char *fmt, ...) {
     if (gLogFd < 0) return;
     char buf[256];
     va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
-    buf[n++] = '\n';
-    ssize_t w = write(gLogFd, buf, (size_t)n);
+    size_t len = strnlen(buf, sizeof(buf) - 1);
+    buf[len++] = '\n';
+    ssize_t w = write(gLogFd, buf, len);
     (void)w;
 }
 
@@ -78,24 +80,32 @@ static NSString *const ADPrefsPath =
 
 static NSDictionary *gCachedPrefs = nil;
 static NSTimeInterval gCachedAt = 0;
+static pthread_mutex_t gPrefsLock = PTHREAD_MUTEX_INITIALIZER;
 
 static NSDictionary *ADPrefs(void) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     // The Home key is a hot path: cache the parse briefly rather than hitting
     // the filesystem on every event. `ADInvalidatePrefs` clears it the moment
     // the app says the settings changed.
+    pthread_mutex_lock(&gPrefsLock);
     if (gCachedPrefs != nil && now - gCachedAt < 1.0) {
-        return gCachedPrefs;
+        NSDictionary *snapshot = gCachedPrefs;
+        pthread_mutex_unlock(&gPrefsLock);
+        return snapshot;
     }
     NSDictionary *loaded = [NSDictionary dictionaryWithContentsOfFile:ADPrefsPath];
     gCachedPrefs = [loaded isKindOfClass:[NSDictionary class]] ? loaded : @{};
     gCachedAt = now;
-    return gCachedPrefs;
+    NSDictionary *snapshot = gCachedPrefs;
+    pthread_mutex_unlock(&gPrefsLock);
+    return snapshot;
 }
 
 static void ADInvalidatePrefs(void) {
+    pthread_mutex_lock(&gPrefsLock);
     gCachedPrefs = nil;
     gCachedAt = 0;
+    pthread_mutex_unlock(&gPrefsLock);
 }
 
 /// 0 = hold, 1 = toggle, 2 = touch.
@@ -146,6 +156,48 @@ static BOOL ADIsOurAppFront(id sb) {
     return bid != nil && [bid isEqualToString:AD_BUNDLE];
 }
 
+/// Probes optional call-state selectors without linking private frameworks:
+/// the iOS 6.1 SDK shipped without CoreTelephony headers, and SpringBoard's
+/// own telephony selectors vary between firmware builds.
+static BOOL ADSelectorReturnsTrue(id target, NSArray *selectors) {
+    if (target == nil) return NO;
+    for (NSString *name in selectors) {
+        SEL sel = NSSelectorFromString(name);
+        if ([target respondsToSelector:sel] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(target, sel)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Reads call state strictly in-process via SpringBoard's `SBTelephonyManager`
+/// singleton. Do NOT allocate `CTCallCenter` here: under ARC `objc_msgSend` on
+/// `alloc`/`init` leaks the +1 instance and opens CommCenter IPC from SpringBoard.
+static BOOL ADCallActive(void) {
+    Class telephony = objc_getClass("SBTelephonyManager");
+    if (telephony != nil) {
+        SEL sharedSel = NSSelectorFromString(@"sharedTelephonyManager");
+        if (class_getClassMethod(telephony, sharedSel)) {
+            id manager = ((id (*)(id, SEL))objc_msgSend)((id)telephony, sharedSel);
+            NSArray *names = @[ @"inCall", @"hasIncomingCall", @"callInProgress",
+                                @"isInCall", @"isCalling" ];
+            if (ADSelectorReturnsTrue(manager, names)) return YES;
+        }
+    }
+    return NO;
+}
+
+/// Lock-screen and call state are read defensively. Private SpringBoard
+/// selectors differ between firmware builds and are only called after probing.
+static BOOL ADDeviceBusy(id sb) {
+    SEL lockSel = NSSelectorFromString(@"isLocked");
+    if (sb != nil && [sb respondsToSelector:lockSel]) {
+        if (((BOOL (*)(id, SEL))objc_msgSend)(sb, lockSel)) return YES;
+    }
+    return ADCallActive();
+}
+
 static void (*origMenuDown)(id, SEL, void *);
 static void (*origMenuUp)(id, SEL, void *);
 static void (*origMenuHeld)(id, SEL);
@@ -161,17 +213,38 @@ static BOOL gHoldActive = NO;
 static BOOL gToggleArmed = NO;
 /// Set for exactly the one `quitTopApplication:` call that ends a handled press.
 static BOOL gSuppressQuitOnce = NO;
+/// The mode captured on down.  A settings change during a press must not turn
+/// the matching up event into a different gesture.
+static int gPressMode = 0;
+static NSTimeInterval gSuppressQuitUntil = 0;
+
+static void ADResetPressState(void) {
+    gDownInOurApp = NO;
+    gHoldActive = NO;
+    gToggleArmed = NO;
+    gSuppressQuitOnce = NO;
+    gSuppressQuitUntil = 0;
+    gPressMode = 0;
+}
 
 // ---------------------------------------------------------------- hooks
 
 static void ADMenuDown(id self, SEL _cmd, void *event) {
-    BOOL killed = ADKilled();
-    BOOL enabled = !killed && ADTweakEnabled();
+    if (ADKilled()) {
+        ADResetPressState();
+        if (origMenuDown) origMenuDown(self, _cmd, event);
+        return;
+    }
+    BOOL enabled = ADTweakEnabled();
     int mode = ADTriggerMode();
 
     // Decide BEFORE the original runs, so any synchronous Siri predicate query
     // inside SpringBoard already sees the right gate.
-    gDownInOurApp = enabled && ADIsOurAppFront(self);
+    gSuppressQuitOnce = NO;
+    gSuppressQuitUntil = 0;
+    gPressMode = mode;
+    gHoldActive = NO;
+    gDownInOurApp = enabled && mode != 2 && ADIsOurAppFront(self) && !ADDeviceBusy(self);
     gToggleArmed = NO;
 
     if (gDownInOurApp && mode == 1) {
@@ -182,45 +255,68 @@ static void ADMenuDown(id self, SEL _cmd, void *event) {
     // RULE 1: the original always runs.
     if (origMenuDown) origMenuDown(self, _cmd, event);
 
-    notify_post(AD_NOTIFY_HOME_DOWN);
+    if (gDownInOurApp && gPressMode != 2) notify_post(AD_NOTIFY_HOME_DOWN);
 }
 
 static void ADMenuUp(id self, SEL _cmd, void *event) {
+    if (ADKilled()) {
+        ADResetPressState();
+        if (origMenuUp) origMenuUp(self, _cmd, event);
+        return;
+    }
+    BOOL enabled = ADTweakEnabled();
+    int mode = ADTriggerMode();
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL hadDown = gDownInOurApp;
+    BOOL wasHold = gHoldActive;
+    BOOL wasToggle = gToggleArmed && gDownInOurApp && gPressMode == 1;
+
+    // SpringBoard calls quitTopApplication: synchronously from inside its own
+    // up handler.  Arm the one-shot suppression before calling the original.
+    if (wasToggle && enabled && mode == 1) {
+        gSuppressQuitOnce = YES;
+        gSuppressQuitUntil = now + 0.35;
+    }
+
     // RULE 1: the original always runs, first.
     if (origMenuUp) origMenuUp(self, _cmd, event);
 
-    BOOL killed = ADKilled();
-    BOOL enabled = !killed && ADTweakEnabled();
-    int mode = ADTriggerMode();
+    // The press ends here.  A synchronous quit callback has consumed and
+    // cleared the flag; clear any unconsumed flag before returning.
+    gHoldActive = NO;
+    gToggleArmed = NO;
+    gDownInOurApp = NO;
+    if (gSuppressQuitOnce) {
+        gSuppressQuitOnce = NO;
+        gSuppressQuitUntil = 0;
+    }
 
-    if (gHoldActive) {
-        gHoldActive = NO;
+    if (wasHold) {
         notify_post(AD_NOTIFY_PTT_STOP);
         ADLog("up -> ptt.stop");
     }
 
-    if (gToggleArmed) {
-        gToggleArmed = NO;
-        if (enabled && mode == 1 && gDownInOurApp) {
-            // Suppress the home-button "quit to springboard" for this one press.
-            gSuppressQuitOnce = YES;
-            notify_post(AD_NOTIFY_TOGGLE_FLIP);
-            ADLog("up -> toggle.flip");
-        }
+    if (wasToggle && enabled && mode == 1) {
+        notify_post(AD_NOTIFY_TOGGLE_FLIP);
+        ADLog("up -> toggle.flip");
     }
 
-    gDownInOurApp = NO;
-    notify_post(AD_NOTIFY_HOME_UP);
+    if (hadDown && gPressMode != 2) notify_post(AD_NOTIFY_HOME_UP);
 }
 
 /// SpringBoard calls this itself once the native hold time expires. No custom
 /// timer, so the timing is exactly the system's.
 static void ADMenuHeld(id self, SEL _cmd) {
-    BOOL killed = ADKilled();
-    BOOL enabled = !killed && ADTweakEnabled();
+    if (ADKilled()) {
+        ADResetPressState();
+        if (origMenuHeld) origMenuHeld(self, _cmd);
+        return;
+    }
+    BOOL enabled = ADTweakEnabled();
     int mode = ADTriggerMode();
 
-    if (enabled && mode == 0 && gDownInOurApp && !gHoldActive) {
+    if (enabled && mode == 0 && gPressMode == 0 && gDownInOurApp &&
+        !gHoldActive && !ADDeviceBusy(self)) {
         gHoldActive = YES;
         // A hold is not a toggle: make sure the up event does not also flip.
         gToggleArmed = NO;
@@ -236,17 +332,24 @@ static void ADMenuHeld(id self, SEL _cmd) {
 /// else — the double-press multitask gesture, a press outside our app — passes
 /// through untouched.
 static void ADQuitTopApplication(id self, SEL _cmd, id application) {
-    if (gSuppressQuitOnce) {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (gSuppressQuitOnce && now <= gSuppressQuitUntil && !ADKilled() &&
+        ADTweakEnabled() && ADTriggerMode() == 1 && gPressMode == 1 &&
+        gDownInOurApp) {
         gSuppressQuitOnce = NO;
+        gSuppressQuitUntil = 0;
         ADLog("quitTopApplication suppressed once");
         return;
     }
+    gSuppressQuitOnce = NO;
+    gSuppressQuitUntil = 0;
     if (origQuitTop) origQuitTop(self, _cmd, application);
 }
 
 static BOOL ADShouldAssistant(id self, SEL _cmd) {
-    BOOL killed = ADKilled();
-    if (!killed && ADTweakEnabled() && (gDownInOurApp || gHoldActive || gToggleArmed)) {
+    if (ADKilled()) return origShouldAssistant ? origShouldAssistant(self, _cmd) : NO;
+    if (ADTweakEnabled() && ADTriggerMode() != 2 && gPressMode != 2 &&
+        (gDownInOurApp || gHoldActive || gToggleArmed)) {
         ADLog("suppress Siri predicate");
         return NO;
     }
@@ -254,8 +357,9 @@ static BOOL ADShouldAssistant(id self, SEL _cmd) {
 }
 
 static BOOL ADShouldVoiceControl(id self, SEL _cmd) {
-    BOOL killed = ADKilled();
-    if (!killed && ADTweakEnabled() && (gDownInOurApp || gHoldActive || gToggleArmed)) {
+    if (ADKilled()) return origShouldVoiceControl ? origShouldVoiceControl(self, _cmd) : NO;
+    if (ADTweakEnabled() && ADTriggerMode() != 2 && gPressMode != 2 &&
+        (gDownInOurApp || gHoldActive || gToggleArmed)) {
         ADLog("suppress VoiceControl predicate");
         return NO;
     }

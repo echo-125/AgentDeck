@@ -9,6 +9,7 @@
 
 #import "ADSettingsViewController.h"
 #import "ADSettings.h"
+#import "ADRootViewController.h"
 
 typedef NS_ENUM(NSInteger, ADSettingsSection) {
     ADSettingsSectionConnection = 0,
@@ -22,9 +23,8 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
 
 @interface ADSettingsViewController () <UITextFieldDelegate, UIAlertViewDelegate>
 @property (nonatomic, strong) NSMutableDictionary *prefs;
-/// Which field the IP / port / name editor is currently editing.
-@property (nonatomic, assign) NSInteger editingField;
-@property (nonatomic, strong) UITextField *alertField;
+/// Which key the IP / port / name editor is currently editing.
+@property (nonatomic, copy) NSString *editingKey;
 @end
 
 @implementation ADSettingsViewController
@@ -54,9 +54,13 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
     self.tableView.sectionFooterHeight = UITableViewAutomaticDimension;
 }
 
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    ADSavePrefs(self.prefs);
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // Pick up changes other components made while this screen was hidden (for
+    // example a freshly persisted `deviceId`); never write this snapshot back
+    // wholesale on exit.
+    self.prefs = [NSMutableDictionary dictionaryWithDictionary:ADLoadPrefs()];
+    [self.tableView reloadData];
 }
 
 #pragma mark - 数据
@@ -73,12 +77,13 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
 
 - (void)setBool:(BOOL)value forKey:(NSString *)key {
     [self.prefs setObject:@(value) forKey:key];
-    ADSavePrefs(self.prefs);
+    // Merge only this key into the latest file so keys owned elsewhere survive.
+    ADMergePrefs(@{ key: @(value) });
 }
 
 - (void)setObject:(id)value forKey:(NSString *)key {
     [self.prefs setObject:value forKey:key];
-    ADSavePrefs(self.prefs);
+    ADMergePrefs(@{ key: value });
 }
 
 #pragma mark - Table
@@ -241,11 +246,22 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
             else if (indexPath.row == 1) [self editText:ADKeyPCPort title:@"端口" keyboard:UIKeyboardTypeNumberPad];
             else if (indexPath.row == 2) [self editText:ADKeyDeviceName title:@"设备名称" keyboard:UIKeyboardTypeDefault];
             else {
-                // The app re-reads preferences on the next settings-changed
-                // notification; posting one is enough to make the link retry.
-                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                     (__bridge CFStringRef)ADNotifySettingsChanged,
-                                                     NULL, NULL, true);
+                // Force an actual reconnect even if host/port did not change.
+                ADRootViewController *root = nil;
+                for (UIViewController *vc in self.navigationController.viewControllers) {
+                    if ([vc isKindOfClass:[ADRootViewController class]]) {
+                        root = (ADRootViewController *)vc;
+                        break;
+                    }
+                }
+                if (root != nil) {
+                    [root requestReconnect];
+                } else {
+                    // Should not happen, but still trigger a settings re-read.
+                    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                         (__bridge CFStringRef)ADNotifySettingsChanged,
+                                                         NULL, NULL, true);
+                }
             }
             break;
 
@@ -296,8 +312,7 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
     field.autocorrectionType = UITextAutocorrectionTypeNo;
     id current = [self.prefs objectForKey:key];
     field.text = [current isKindOfClass:[NSString class]] ? current : [current description];
-    self.editingField = (key == ADKeyPCHost) ? 0 : ((key == ADKeyPCPort) ? 1 : 2);
-    self.alertField = field;
+    self.editingKey = key;
     [alert show];
 }
 
@@ -306,15 +321,17 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
     NSString *raw = [[alertView textFieldAtIndex:0].text
                      stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 
-    if (self.editingField == 0) {
+    if ([self.editingKey isEqualToString:ADKeyPCHost]) {
         NSString *host = ADSanitizeHost(raw);
         [self setObject:host forKey:ADKeyPCHost];
-    } else if (self.editingField == 1) {
+    } else if ([self.editingKey isEqualToString:ADKeyPCPort]) {
         NSInteger port = ADSanitizePort([raw integerValue]);
         [self setObject:@(port) forKey:ADKeyPCPort];
-    } else {
+    } else if ([self.editingKey isEqualToString:ADKeyDeviceName]) {
         NSString *name = ADSanitizeDeviceName(raw);
         [self setObject:name forKey:ADKeyDeviceName];
+    } else {
+        return;
     }
     [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ADSettingsSectionConnection]
                   withRowAnimation:UITableViewRowAnimationNone];

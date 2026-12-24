@@ -199,7 +199,10 @@ impl TestWindow {
             }
         });
 
-        let raw = ready_rx.recv_timeout(Duration::from_secs(5)).ok().flatten()?;
+        let raw = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .ok()
+            .flatten()?;
         Some(TestWindow {
             hwnd: HWND(raw as *mut std::ffi::c_void),
             tx,
@@ -290,10 +293,17 @@ fn paste_lands_in_the_focused_edit_control_and_the_clipboard_is_restored() {
     }
 
     assert_eq!(report.chord, Chord::CtrlV, "a plain EDIT takes Ctrl+V");
-    assert!(report.restored, "the previous clipboard text must be put back");
+    assert!(
+        report.restored,
+        "the previous clipboard text must be put back"
+    );
 
     std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(window.text(), typed, "the transcript must land at the caret");
+    assert_eq!(
+        window.text(),
+        typed,
+        "the transcript must land at the caret"
+    );
 
     assert_eq!(
         inject::read_text(window.hwnd),
@@ -337,15 +347,11 @@ fn injection_is_refused_while_a_fullscreen_app_owns_the_foreground() {
         eprintln!("no fullscreen app in front; guard not exercised");
         return;
     }
-    let report = inject::deliver_with(
-        HWND::default(),
-        "should not be pasted",
-        false,
-        120,
-        60,
-        &[],
+    let report = inject::deliver_with(HWND::default(), "should not be pasted", false, 120, 60, &[]);
+    assert!(
+        !report.delivered,
+        "must refuse to paste into a fullscreen app"
     );
-    assert!(!report.delivered, "must refuse to paste into a fullscreen app");
     assert!(
         report.summary().contains("全屏"),
         "the refusal must name the reason, got: {}",
@@ -357,7 +363,10 @@ fn injection_is_refused_while_a_fullscreen_app_owns_the_foreground() {
 fn terminal_executables_select_the_shift_variant() {
     // Pure function, no desktop needed.
     let apps = agentdeck_ime::config::default_ctrl_shift_v_apps();
-    assert_eq!(inject::chord_for("WindowsTerminal.exe", &apps), Chord::CtrlShiftV);
+    assert_eq!(
+        inject::chord_for("WindowsTerminal.exe", &apps),
+        Chord::CtrlShiftV
+    );
     assert_eq!(inject::chord_for("chrome.exe", &apps), Chord::CtrlV);
 }
 

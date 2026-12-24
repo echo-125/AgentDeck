@@ -3,25 +3,51 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <math.h>
 #import <string.h>
+#import <pthread.h>
 
 #define AD_SAMPLE_RATE 16000.0
 #define AD_MAX_SECONDS 60.0
 #define AD_MAX_BYTES ((NSUInteger)(AD_SAMPLE_RATE * 2 * AD_MAX_SECONDS))
+#define AD_BUFFER_COUNT 3
+#define AD_BUFFER_BYTES 3200
 
-// All buffer access happens on the main thread: the audio callback hands its
-// buffer over with `performSelectorOnMainThread:waitUntilDone:NO`, so there is
-// no cross-thread access to guard. An earlier version added a pthread mutex
-// here and it deadlocked the first time a buffer arrived, because the enqueue
-// path re-entered the same lock on the main thread.
+// Threading:
+//  * The audio thread never hands an AudioQueueBufferRef to another thread.
+//    ADInputCallback copies the samples into an NSData (inside an
+//    @autoreleasepool), tags them with the current capture generation, appends
+//    them to `_pending` under `_callbackLock`, and re-enqueues the queue buffer
+//    synchronously while that lock is held. The buffer is dead to us as soon as
+//    the callback returns.
+//  * `stop` / `_disposeQueue` first invalidate the generation and detach
+//    `_queue` under the lock, then call AudioQueueStop/Dispose outside the
+//    lock. A callback that is already past the lock check may still be
+//    enqueueing; AudioQueueStop(q, true) waits for it. No lock is held across
+//    the AudioQueue calls, so that wait cannot deadlock.
+//  * The main thread drains `_pending` in `_drainPending` and drops every entry
+//    whose generation is not the current one, so a quick stop -> start cannot
+//    leak old audio into the new recording.
 @interface ADRecorder () {
     AudioQueueRef _queue;
-    AudioQueueBufferRef _buffers[3];
+    AudioQueueBufferRef _buffers[AD_BUFFER_COUNT];
     NSMutableData *_pcm;
     NSTimeInterval _startedAt;
     BOOL _recording;
     float _peak;
     NSTimeInterval _lastDuration;
+
+    pthread_mutex_t _callbackLock;
+    /// Main-thread owned, but also read by _drainPending. Incremented on every
+    /// arm/disarm; always mutated under `_callbackLock`.
+    NSUInteger _generation;
+    /// Non-zero only while the current queue accepts buffers (under lock).
+    NSUInteger _activeGeneration;
+    /// Array of @[ @(generation), NSData ] written by the audio thread.
+    NSMutableArray *_pending;
+    BOOL _drainScheduled;
+    OSStatus _callbackEnqueueError;
 }
+- (void)_handleInputBuffer:(AudioQueueBufferRef)inBuffer queue:(AudioQueueRef)inAQ;
+- (void)_drainPending;
 @end
 
 static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
@@ -29,10 +55,10 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
                             const AudioTimeStamp *inStartTime,
                             UInt32 inNumberPacketDescriptions,
                             const AudioStreamPacketDescription *inPacketDescs) {
-    ADRecorder *recorder = (__bridge ADRecorder *)inUserData;
-    [recorder performSelectorOnMainThread:@selector(_consumeBuffer:)
-                               withObject:[NSValue valueWithPointer:inBuffer]
-                            waitUntilDone:NO];
+    @autoreleasepool {
+        ADRecorder *recorder = (__bridge ADRecorder *)inUserData;
+        [recorder _handleInputBuffer:inBuffer queue:inAQ];
+    }
 }
 
 @implementation ADRecorder
@@ -40,17 +66,23 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
 - (id)init {
     self = [super init];
     if (self) {
+        pthread_mutex_init(&_callbackLock, NULL);
         _pcm = [[NSMutableData alloc] initWithCapacity:AD_MAX_BYTES];
+        _pending = [[NSMutableArray alloc] init];
+        _queue = NULL;
+        memset(_buffers, 0, sizeof(_buffers));
+        _generation = 0;
+        _activeGeneration = 0;
+        _drainScheduled = NO;
+        _callbackEnqueueError = noErr;
     }
     return self;
 }
 
 - (void)dealloc {
-    if (_queue) {
-        AudioQueueStop(_queue, true);
-        AudioQueueDispose(_queue, true);
-        _queue = NULL;
-    }
+    _recording = NO;
+    [self _disposeQueue];
+    pthread_mutex_destroy(&_callbackLock);
 }
 
 - (BOOL)recording { return _recording; }
@@ -64,26 +96,169 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
 
 - (float)peakLevel { return _peak; }
 
+#pragma mark - audio thread
+
+- (void)_handleInputBuffer:(AudioQueueBufferRef)inBuffer queue:(AudioQueueRef)inAQ {
+    NSData *chunk = nil;
+    if (inBuffer != NULL && inBuffer->mAudioData != NULL) {
+        NSUInteger n = (NSUInteger)inBuffer->mAudioDataByteSize;
+        NSUInteger cap = (NSUInteger)inBuffer->mAudioDataBytesCapacity;
+        if (cap > 0 && n > cap) n = cap;
+        if (n > 0) chunk = [NSData dataWithBytes:inBuffer->mAudioData length:n];
+    }
+
+    BOOL schedule = NO;
+    pthread_mutex_lock(&_callbackLock);
+    NSUInteger gen = _activeGeneration;
+    if (gen != 0 && inAQ == _queue) {
+        if (chunk != nil) {
+            [_pending addObject:@[ @(gen), chunk ]];
+        }
+        if (!_drainScheduled) {
+            _drainScheduled = YES;
+            schedule = YES;
+        }
+        if (inBuffer != NULL) {
+            OSStatus st = AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+            if (st != noErr && _callbackEnqueueError == noErr) {
+                _callbackEnqueueError = st;
+            }
+        }
+    }
+    pthread_mutex_unlock(&_callbackLock);
+
+    if (schedule) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self _drainPending];
+        });
+    }
+}
+
+#pragma mark - main thread
+
+/// Invalidates the current generation and detaches the queue before stopping
+/// and destroying it. Main thread only. Never holds the lock across AudioQueue.
+- (void)_disposeQueue {
+    pthread_mutex_lock(&_callbackLock);
+    _generation++;
+    _activeGeneration = 0;
+    AudioQueueRef q = _queue;
+    _queue = NULL;
+    // Drop anything the audio thread had queued for the dead generation so it
+    // cannot be appended after a quick stop -> start, and free it immediately.
+    [_pending removeAllObjects];
+    _drainScheduled = NO;
+    pthread_mutex_unlock(&_callbackLock);
+    if (q != NULL) {
+        AudioQueueStop(q, true);
+        AudioQueueDispose(q, true);
+    }
+    memset(_buffers, 0, sizeof(_buffers));
+}
+
+- (void)_failStartWithMessage:(NSString *)message {
+    [self _disposeQueue];
+    [[AVAudioSession sharedInstance] setActive:NO error:NULL];
+    [self.delegate recorderDidFail:self message:message];
+}
+
+- (void)_abortWithStatus:(OSStatus)status {
+    if (!_recording) return;
+    _recording = NO;
+    _lastDuration = [NSDate timeIntervalSinceReferenceDate] - _startedAt;
+    [self _disposeQueue];
+    [[AVAudioSession sharedInstance] setActive:NO error:NULL];
+    [self.delegate recorderDidFail:self
+                           message:[NSString stringWithFormat:@"EnqueueBuffer %ld", (long)status]];
+}
+
+- (void)_drainPending {
+    NSMutableArray *entries = nil;
+    OSStatus enqueueErr = noErr;
+    pthread_mutex_lock(&_callbackLock);
+    entries = [NSMutableArray arrayWithArray:_pending];
+    [_pending removeAllObjects];
+    _drainScheduled = NO;
+    enqueueErr = _callbackEnqueueError;
+    _callbackEnqueueError = noErr;
+    pthread_mutex_unlock(&_callbackLock);
+
+    NSUInteger curGen = _generation;
+    BOOL reachedLimit = NO;
+    if (_recording) {
+        for (NSArray *entry in entries) {
+            if (![entry isKindOfClass:[NSArray class]] || entry.count < 2) continue;
+            NSUInteger gen = [[entry objectAtIndex:0] unsignedIntegerValue];
+            id dataObj = [entry objectAtIndex:1];
+            // Old-generation audio is dropped here on the main thread.
+            if (gen != curGen || ![dataObj isKindOfClass:[NSData class]]) continue;
+            if (reachedLimit) continue;
+            NSData *chunk = (NSData *)dataObj;
+            NSUInteger n = chunk.length;
+            if (n == 0) continue;
+
+            NSUInteger room = ([_pcm length] < AD_MAX_BYTES) ? (AD_MAX_BYTES - [_pcm length]) : 0;
+            NSUInteger take = (n > room) ? room : n;
+            if (take > 0) {
+                [_pcm appendBytes:chunk.bytes length:take];
+                const SInt16 *samples = (const SInt16 *)chunk.bytes;
+                NSUInteger count = take / 2;
+                float localPeak = 0.0f;
+                for (NSUInteger i = 0; i < count; i++) {
+                    float v = fabsf((float)samples[i] / 32768.0f);
+                    if (v > localPeak) localPeak = v;
+                }
+                if (localPeak > _peak) _peak = localPeak;
+                [self.delegate recorderDidUpdateLevel:localPeak elapsed:self.duration];
+
+                // Forward the captured slice for network streaming. The
+                // delegate copies it into the socket client's bounded queue.
+                NSData *slice = [NSData dataWithBytes:chunk.bytes length:take];
+                [self.delegate recorderDidStreamPCM:slice];
+            }
+            if ([_pcm length] >= AD_MAX_BYTES) reachedLimit = YES;
+        }
+    }
+
+    if (enqueueErr != noErr) {
+        // The queue ran out of buffers because a re-enqueue failed: fail the
+        // capture cleanly instead of leaving a half-dead AudioQueue behind.
+        [self _abortWithStatus:enqueueErr];
+        return;
+    }
+    if (reachedLimit && _recording) {
+        // 60 s limit reached. Stops the queue and reports via recorderDidStop;
+        // the controller's unified end path sends AUDIO_STOP exactly once.
+        [self stop];
+    }
+}
+
+#pragma mark - public
+
 - (BOOL)start {
     if (_recording) return YES;
+    // Defensive: a previous attempt must never leave a live queue behind.
+    if (_queue != NULL) [self _disposeQueue];
+    pthread_mutex_lock(&_callbackLock);
+    [_pending removeAllObjects];
+    _drainScheduled = NO;
+    _callbackEnqueueError = noErr;
+    pthread_mutex_unlock(&_callbackLock);
     [_pcm setLength:0];
     _peak = 0.0f;
+    _lastDuration = 0;
 
     NSError *error = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryRecord error:&error];
-    if (error != nil) {
-        [self.delegate recorderDidFail:self
-                               message:[NSString stringWithFormat:@"setCategory: %@",
-                                        [error localizedDescription]]];
+    if (![session setCategory:AVAudioSessionCategoryRecord error:&error]) {
+        [self _failStartWithMessage:[NSString stringWithFormat:@"setCategory: %@",
+                                     error ? [error localizedDescription] : @"error"]];
         return NO;
     }
     error = nil;
-    [session setActive:YES error:&error];
-    if (error != nil) {
-        [self.delegate recorderDidFail:self
-                               message:[NSString stringWithFormat:@"setActive: %@",
-                                        [error localizedDescription]]];
+    if (![session setActive:YES error:&error]) {
+        [self _failStartWithMessage:[NSString stringWithFormat:@"setActive: %@",
+                                     error ? [error localizedDescription] : @"error"]];
         return NO;
     }
 
@@ -98,90 +273,57 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
     fmt.mChannelsPerFrame = 1;
     fmt.mBitsPerChannel = 16;
 
+    AudioQueueRef queue = NULL;
     OSStatus st = AudioQueueNewInput(&fmt, ADInputCallback, (__bridge void *)self,
-                                     NULL, kCFRunLoopCommonModes, 0, &_queue);
-    if (st != noErr) {
-        [self.delegate recorderDidFail:self
-                               message:[NSString stringWithFormat:@"AudioQueueNewInput %ld", (long)st]];
+                                     NULL, kCFRunLoopCommonModes, 0, &queue);
+    if (st != noErr || queue == NULL) {
+        [self _failStartWithMessage:[NSString stringWithFormat:@"AudioQueueNewInput %ld", (long)st]];
         return NO;
     }
+    pthread_mutex_lock(&_callbackLock);
+    _queue = queue;
+    pthread_mutex_unlock(&_callbackLock);
+    memset(_buffers, 0, sizeof(_buffers));
 
-    UInt32 bufferBytes = 3200; // 100 ms
-    for (int i = 0; i < 3; i++) {
-        OSStatus allocSt = AudioQueueAllocateBuffer(_queue, bufferBytes, &_buffers[i]);
+    for (int i = 0; i < AD_BUFFER_COUNT; i++) {
+        OSStatus allocSt = AudioQueueAllocateBuffer(queue, AD_BUFFER_BYTES, &_buffers[i]);
         if (allocSt != noErr) {
-            [self.delegate recorderDidFail:self
-                                   message:[NSString stringWithFormat:@"AllocateBuffer %ld", (long)allocSt]];
+            [self _failStartWithMessage:[NSString stringWithFormat:@"AllocateBuffer %ld", (long)allocSt]];
             return NO;
         }
-        OSStatus enqSt = AudioQueueEnqueueBuffer(_queue, _buffers[i], 0, NULL);
+        OSStatus enqSt = AudioQueueEnqueueBuffer(queue, _buffers[i], 0, NULL);
         if (enqSt != noErr) {
-            [self.delegate recorderDidFail:self
-                                   message:[NSString stringWithFormat:@"EnqueueBuffer %ld", (long)enqSt]];
+            [self _failStartWithMessage:[NSString stringWithFormat:@"EnqueueBuffer %ld", (long)enqSt]];
             return NO;
         }
     }
 
+    // Arm the generation before the queue can deliver any buffer.
+    pthread_mutex_lock(&_callbackLock);
+    _generation++;
+    _activeGeneration = _generation;
+    pthread_mutex_unlock(&_callbackLock);
+
     _startedAt = [NSDate timeIntervalSinceReferenceDate];
+    _lastDuration = 0;
     _recording = YES;
-    st = AudioQueueStart(_queue, NULL);
+    st = AudioQueueStart(queue, NULL);
     if (st != noErr) {
         _recording = NO;
-        AudioQueueDispose(_queue, true);
-        _queue = NULL;
-        [self.delegate recorderDidFail:self
-                               message:[NSString stringWithFormat:@"AudioQueueStart %ld", (long)st]];
+        [self _failStartWithMessage:[NSString stringWithFormat:@"AudioQueueStart %ld", (long)st]];
         return NO;
     }
     [self.delegate recorderDidStart:self];
     return YES;
 }
 
-- (void)_consumeBuffer:(NSValue *)value {
-    if (!_recording) return;
-    AudioQueueBufferRef buffer = (AudioQueueBufferRef)[value pointerValue];
-    if (buffer == NULL) return;
-
-    NSUInteger n = buffer->mAudioDataByteSize;
-    if (n > 0) {
-        NSUInteger room = AD_MAX_BYTES - [_pcm length];
-        NSUInteger take = n > room ? room : n;
-        if (take > 0) [_pcm appendBytes:buffer->mAudioData length:take];
-    }
-
-    const SInt16 *samples = (const SInt16 *)buffer->mAudioData;
-    NSUInteger count = n / 2;
-    float localPeak = 0.0f;
-    for (NSUInteger i = 0; i < count; i++) {
-        float v = fabsf((float)samples[i] / 32768.0f);
-        if (v > localPeak) localPeak = v;
-    }
-    if (localPeak > _peak) _peak = localPeak;
-    [self.delegate recorderDidUpdateLevel:localPeak elapsed:self.duration];
-
-    // Forward the captured slice for network streaming. The delegate copies it
-    // into the socket queue, so we stay off the audio thread.
-    if (n > 0) {
-        NSData *slice = [NSData dataWithBytes:buffer->mAudioData length:n];
-        [self.delegate recorderDidStreamPCM:slice];
-    }
-
-    if (_recording && [_pcm length] < AD_MAX_BYTES) {
-        AudioQueueEnqueueBuffer(_queue, buffer, 0, NULL);
-    } else if ([_pcm length] >= AD_MAX_BYTES) {
-        [self stop];
-    }
-}
-
 - (void)stop {
     if (!_recording) return;
     _recording = NO;
     _lastDuration = [NSDate timeIntervalSinceReferenceDate] - _startedAt;
-    if (_queue) {
-        AudioQueueStop(_queue, true);
-        AudioQueueDispose(_queue, true);
-        _queue = NULL;
-    }
+    // _disposeQueue invalidates the generation and detaches the queue before
+    // stopping/disposing it, so no late callback can feed this session again.
+    [self _disposeQueue];
     [[AVAudioSession sharedInstance] setActive:NO error:NULL];
     [self.delegate recorderDidStop:self bytes:[_pcm length] duration:_lastDuration peakLevel:_peak];
 }
@@ -212,6 +354,7 @@ static void ADInputCallback(void *inUserData, AudioQueueRef inAQ,
 }
 
 - (void)discard {
+    if (_recording) return;
     [_pcm setLength:0];
     _peak = 0;
     _lastDuration = 0;

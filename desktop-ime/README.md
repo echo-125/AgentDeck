@@ -12,13 +12,16 @@ cargo build --release
 ```
 
 首次启动会在 exe 同目录生成 `config.toml`（所有参数都在里面，可直接编辑）。
-模型和推理二进制路径默认指向 `E:\LlamaModels`，可在「模型管理」页改。
+模型和推理二进制的默认路径分别是 exe 同目录的 `models\` 和
+`runtime\whisper-cuda\Release\whisper-server.exe`，可在「模型管理」页改；已有配置里的
+自定义路径保持不变。
 
 ## 上手测试步骤
 
 1. **确认服务就绪**：窗口顶部状态栏出现 `●就绪 · ggml-large-v3-turbo-q5_0.bin`。
    首次启动要加载 547 MB 模型，约 10–20 秒。
-2. **没有手机也能测**：「监控与记录」页点 **导入 WAV**，选 `desktop-asr/zh-test.wav`。
+2. **没有手机也能测**：「监控与记录」页点 **导入 WAV**，选
+   `tests/fixtures/zh-test.wav`。
    识别结果会出现在历史列表，并自动上屏到当前焦点窗口。
 3. **验证光标上屏**：先点开记事本 / 浏览器输入框 / 终端，再点「导入 WAV」。
    状态栏会显示 `已上屏 → notepad.exe (Ctrl+V)，剪贴板已还原`。
@@ -32,7 +35,7 @@ cargo build --release
 命令行验证（不需要 GUI 交互）：
 
 ```powershell
-pwsh -File scripts/send-wav.ps1 -Wav desktop-asr/zh-test.wav
+pwsh -File scripts/send-wav.ps1 -Wav desktop-ime/tests/fixtures/zh-test.wav
 ```
 
 ## 协议
@@ -54,9 +57,9 @@ pwsh -File scripts/send-wav.ps1 -Wav desktop-asr/zh-test.wav
 ## 已修掉的坑
 
 - **子进程变孤儿**：用 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）绑定
-  `whisper-server`，主进程被强杀 / 控制台关闭 / panic 时子进程一起退出；启动前还会
-  清理占用同一端口的遗留 server。**这一条必须保留**，否则反复重启会累积多个
-  server 把显存吃光。
+  `whisper-server`，主进程被强杀 / 控制台关闭 / panic 时子进程一起退出。端口上的
+  其他进程只做诊断、不再按命令行子串查杀。**这一条必须保留**，否则反复重启会累积
+  多个 server 把显存吃光。
 - **标签页不切换**：`TCM_GETCURSEL` 要发给 tab control，发给 frame 窗口只会拿到 -1。
 - **控件幽灵残影**：`WM_ERASEBKGND` 必须真的擦背景；`WM_CTLCOLORSTATIC` 不能返回
   `HOLLOW_BRUSH`，否则静态控件移动后旧文字会留在屏幕上。
@@ -71,7 +74,8 @@ pwsh -File scripts/send-wav.ps1 -Wav desktop-asr/zh-test.wav
 - 焦点在**桌面 / 任务栏**（`Progman` / `WorkerW` 等）→ 拒绝投递并提示，不盲投。
 - 焦点在**本工具自己的窗口** → 跳过投递（避免覆盖正在校对的文本）。
 - 焦点在**全屏应用**（游戏 / 视频 / 演示）→ 跳过投递，避免 `Ctrl+V` 触发游戏内动作。
-- 剪贴板是**非文本**内容（图片 / 文件）时不覆盖，宁可留下我们的文本也不毁用户内容。
+- 剪贴板是**非文本**内容（图片 / 文件）时先保存可复制格式，再在事务结束后还原；
+  遇到无法无损保存的格式就在覆写前中止，并如实报告未上屏或未还原。
 
 ## 目录
 
@@ -91,7 +95,7 @@ pwsh -File scripts/send-wav.ps1 -Wav desktop-asr/zh-test.wav
 ## 测试
 
 ```powershell
-cargo test --offline                     # 134 单测 + 11 集成
+cargo test --offline                     # 全量离线单测与集成测试
 cargo test --release --test pipeline_live -- --ignored --nocapture   # 真实模型
 cargo clippy --offline --all-targets     # 零警告
 ```

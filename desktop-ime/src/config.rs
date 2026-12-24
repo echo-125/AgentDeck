@@ -2,17 +2,85 @@
 //! value that round-trips through `config.toml` next to the executable.
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::asr::DEFAULT_PROMPT;
 use crate::audio::GateConfig;
 use crate::correct::{default_rules, TermRule};
 
-pub const DEFAULT_MODEL_DIR: &str = r"E:\LlamaModels\models";
-pub const DEFAULT_WHISPER_EXE: &str = r"E:\LlamaModels\runtime\whisper-cuda\Release\whisper-server.exe";
 pub const DEFAULT_LISTEN_PORT: u16 = 7801;
 pub const DEFAULT_WHISPER_PORT: u16 = 8181;
 pub const CONFIG_FILE: &str = "config.toml";
+
+/// Default model folder, relative to the executable so a portable copy of the
+/// app does not depend on another machine's drive layout.
+pub fn default_model_dir() -> String {
+    Config::base_dir().join("models").display().to_string()
+}
+
+/// Default `whisper-server` location, relative to the executable.
+pub fn default_whisper_exe() -> String {
+    Config::base_dir()
+        .join("runtime")
+        .join("whisper-cuda")
+        .join("Release")
+        .join("whisper-server.exe")
+        .display()
+        .to_string()
+}
+
+/// `f32::clamp` lets NaN through and leaves infinities at the boundaries, so a
+/// hand-edited `nan`/`inf` in TOML could poison audio math and model flags.
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+/// Serializes config file saves inside this process: two snapshots can never
+/// interleave their temp-write/rename pairs. This is a file gate only; callers
+/// must release their own config state lock before calling [`Config::save`].
+static SAVE_GATE: Mutex<()> = Mutex::new(());
+
+/// Collision-free temporary path next to `dest`, hence on the same volume so
+/// the final rename is an atomic replace.
+pub(crate) fn unique_temp_path(dest: &Path, tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{name}.{}.{}.{tag}.tmp", std::process::id(), n);
+    match dest.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Renames a fully written temp file over `dest`, retrying briefly when Windows
+/// reports a sharing violation from another writer or a scanner holding it.
+pub(crate) fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5u64 {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_replace_error(&e) && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("the retry loop always records the last transient error"))
+}
+
+fn is_transient_replace_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(32) | Some(33))
+}
 
 /// Named bundle of inference settings so a user can switch between, say,
 /// "中文日常" and "英文命令行" without retyping every field.
@@ -85,17 +153,18 @@ impl Default for AsrSettings {
 impl AsrSettings {
     pub fn gate(&self) -> GateConfig {
         GateConfig {
-            silence_rms: self.silence_rms.clamp(0.0001, 0.5),
-            min_voice_seconds: self.min_voice_seconds.clamp(0.0, 10.0),
+            silence_rms: finite_or(self.silence_rms, crate::audio::SILENCE_RMS).clamp(0.0001, 0.5),
+            min_voice_seconds: finite_or(self.min_voice_seconds, crate::audio::MIN_VOICE_SECONDS)
+                .clamp(0.0, 10.0),
             normalize: self.normalize,
-            max_gain: self.max_gain.clamp(1.0, 32.0),
+            max_gain: finite_or(self.max_gain, crate::audio::MAX_GAIN).clamp(1.0, 32.0),
         }
     }
 
     pub fn decode(&self) -> crate::asr::DecodeOptions {
         crate::asr::DecodeOptions {
             language: self.language.clone(),
-            temperature: self.temperature.clamp(0.0, 1.0),
+            temperature: finite_or(self.temperature, 0.0).clamp(0.0, 1.0),
             best_of: self.best_of.min(16),
             beam_size: self.beam_size.clamp(-1, 16),
             initial_prompt: self.initial_prompt.clone(),
@@ -106,7 +175,7 @@ impl AsrSettings {
         Preset {
             name: name.to_string(),
             language: self.language.clone(),
-            temperature: self.temperature,
+            temperature: finite_or(self.temperature, Preset::default().temperature).clamp(0.0, 1.0),
             best_of: self.best_of,
             beam_size: self.beam_size,
             no_fallback: self.no_fallback,
@@ -117,7 +186,7 @@ impl AsrSettings {
     #[allow(dead_code)]
     pub fn apply_preset(&mut self, p: &Preset) {
         self.language = p.language.clone();
-        self.temperature = p.temperature;
+        self.temperature = finite_or(p.temperature, Preset::default().temperature).clamp(0.0, 1.0);
         self.best_of = p.best_of;
         self.beam_size = p.beam_size;
         self.no_fallback = p.no_fallback;
@@ -154,9 +223,9 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             listen_port: DEFAULT_LISTEN_PORT,
-            whisper_exe: DEFAULT_WHISPER_EXE.into(),
+            whisper_exe: default_whisper_exe(),
             whisper_port: DEFAULT_WHISPER_PORT,
-            model_dir: DEFAULT_MODEL_DIR.into(),
+            model_dir: default_model_dir(),
             autostart_engine: true,
             auto_inject: true,
             auto_enter: false,
@@ -204,29 +273,51 @@ impl Config {
     pub fn load(path: &Path) -> (Config, Option<String>) {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (Config::default(), None)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
             Err(e) => return (Config::default(), Some(format!("读取配置失败: {e}"))),
         };
         match toml::from_str::<Config>(&text) {
             Ok(cfg) => (cfg.sanitized(), None),
-            Err(e) => (Config::default(), Some(format!("配置解析失败，已用默认值: {e}"))),
+            Err(e) => (
+                Config::default(),
+                Some(format!("配置解析失败，已用默认值: {e}")),
+            ),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = toml::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
-        if let Some(dir) = path.parent() {
-            if !dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
-            }
+        // Write a normalized snapshot: non-finite values are repaired even if
+        // a caller built the Config in memory instead of loading it from TOML.
+        let clean = self.clone().sanitized();
+        let text = toml::to_string_pretty(&clean).map_err(|e| format!("序列化配置失败: {e}"))?;
+        if path.file_name().is_none() {
+            return Err(format!("配置路径没有文件名: {}", path.display()));
         }
-        std::fs::write(path, text).map_err(|e| format!("写入配置失败: {e}"))
+        // Snapshot/serialize happen before taking the save gate, and no state
+        // lock is held here. The gate only orders temp-write + rename pairs.
+        let _gate = SAVE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        let tmp = unique_temp_path(path, "save");
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            replace_file(&tmp, path)
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入配置失败: {e}"));
+        }
+        Ok(())
     }
 
     /// Clamps everything a hand-edited file could have put out of range.
-    fn sanitized(mut self) -> Config {
+    pub fn sanitized(mut self) -> Config {
         if self.listen_port == 0 {
             self.listen_port = DEFAULT_LISTEN_PORT;
         }
@@ -234,25 +325,30 @@ impl Config {
             self.whisper_port = DEFAULT_WHISPER_PORT;
         }
         if self.model_dir.trim().is_empty() {
-            self.model_dir = DEFAULT_MODEL_DIR.into();
+            self.model_dir = default_model_dir();
         }
         if self.whisper_exe.trim().is_empty() {
-            self.whisper_exe = DEFAULT_WHISPER_EXE.into();
+            self.whisper_exe = default_whisper_exe();
         }
         self.restore_delay_ms = self.restore_delay_ms.clamp(20, 2000);
         self.paste_delay_ms = self.paste_delay_ms.clamp(10, 2000);
-        self.asr.silence_rms = self.asr.silence_rms.clamp(0.0001, 0.5);
-        self.asr.min_voice_seconds = self.asr.min_voice_seconds.clamp(0.0, 10.0);
-        self.asr.max_gain = self.asr.max_gain.clamp(1.0, 32.0);
-        self.asr.temperature = self.asr.temperature.clamp(0.0, 1.0);
+        self.asr.silence_rms =
+            finite_or(self.asr.silence_rms, crate::audio::SILENCE_RMS).clamp(0.0001, 0.5);
+        self.asr.min_voice_seconds =
+            finite_or(self.asr.min_voice_seconds, crate::audio::MIN_VOICE_SECONDS).clamp(0.0, 10.0);
+        self.asr.max_gain = finite_or(self.asr.max_gain, crate::audio::MAX_GAIN).clamp(1.0, 32.0);
+        self.asr.temperature = finite_or(self.asr.temperature, 0.0).clamp(0.0, 1.0);
         self.asr.best_of = self.asr.best_of.min(16);
         self.asr.beam_size = self.asr.beam_size.clamp(-1, 16);
         self.asr.threads = self.asr.threads.clamp(1, 32);
+        let default_temperature = Preset::default().temperature;
+        for preset in &mut self.presets {
+            preset.temperature = finite_or(preset.temperature, default_temperature).clamp(0.0, 1.0);
+            preset.best_of = preset.best_of.min(16);
+            preset.beam_size = preset.beam_size.clamp(-1, 16);
+        }
         if self.presets.is_empty() {
             self.presets.push(Preset::default());
-        }
-        if self.corrections.is_empty() {
-            self.corrections = default_rules();
         }
         self
     }
@@ -283,6 +379,32 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// Workspace-local scratch directory (git-ignored `target/`), unique per
+    /// test so parallel runs and leftover fixed names in %TEMP% cannot clash.
+    fn test_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
     #[test]
     fn defaults_are_self_consistent() {
         let c = Config::default();
@@ -294,11 +416,37 @@ mod tests {
     }
 
     #[test]
+    fn default_model_paths_are_rooted_at_the_executable_folder() {
+        let base = Config::base_dir();
+        assert_eq!(PathBuf::from(default_model_dir()), base.join("models"));
+        assert_eq!(
+            PathBuf::from(default_whisper_exe()),
+            base.join("runtime")
+                .join("whisper-cuda")
+                .join("Release")
+                .join("whisper-server.exe")
+        );
+        // An explicit config path is never overwritten by sanitizing.
+        let c = Config {
+            model_dir: r"D:\custom\models".into(),
+            whisper_exe: r"D:\custom\whisper-server.exe".into(),
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(c.model_dir, r"D:\custom\models");
+        assert_eq!(c.whisper_exe, r"D:\custom\whisper-server.exe");
+    }
+
+    #[test]
     fn config_round_trips_through_toml() {
         let c = Config {
             auto_inject: false,
             auto_enter: true,
-            asr: AsrSettings { language: "en".into(), beam_size: 5, ..AsrSettings::default() },
+            asr: AsrSettings {
+                language: "en".into(),
+                beam_size: 5,
+                ..AsrSettings::default()
+            },
             ..Config::default()
         };
         let text = toml::to_string_pretty(&c).unwrap();
@@ -323,7 +471,12 @@ mod tests {
         let c = Config {
             restore_delay_ms: 0,
             paste_delay_ms: 999_999,
-            asr: AsrSettings { temperature: 9.0, threads: 0, silence_rms: -1.0, ..AsrSettings::default() },
+            asr: AsrSettings {
+                temperature: 9.0,
+                threads: 0,
+                silence_rms: -1.0,
+                ..AsrSettings::default()
+            },
             ..Config::default()
         }
         .sanitized();
@@ -335,41 +488,48 @@ mod tests {
     }
 
     #[test]
-    fn empty_presets_and_corrections_are_repaired() {
+    fn an_empty_preset_list_is_repaired_but_explicitly_empty_rules_are_kept() {
         let mut c = Config::default();
         c.presets.clear();
         c.corrections.clear();
         let c = c.sanitized();
         assert_eq!(c.presets.len(), 1);
-        assert!(!c.corrections.is_empty());
+        // The UI must be able to save an empty rule list. A missing TOML field
+        // still gets default_rules() through serde's field default.
+        assert!(c.corrections.is_empty());
     }
 
     #[test]
     fn a_missing_file_loads_defaults_without_an_error() {
-        let p = std::env::temp_dir().join("agentdeck-ime-does-not-exist.toml");
+        let dir = test_dir("missing");
+        let p = dir.join("does-not-exist.toml");
         let (cfg, err) = Config::load(&p);
         assert!(err.is_none());
         assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_corrupt_file_loads_defaults_and_reports_why() {
-        let p = std::env::temp_dir().join("agentdeck-ime-corrupt-test.toml");
+        let dir = test_dir("corrupt");
+        let p = dir.join("corrupt.toml");
         std::fs::write(&p, "this is not toml {{{").unwrap();
         let (cfg, err) = Config::load(&p);
         assert!(err.is_some());
         assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn save_then_load_returns_the_same_config() {
-        let dir = std::env::temp_dir().join("agentdeck-ime-config-test");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = test_dir("roundtrip");
         let p = dir.join(CONFIG_FILE);
         let c = Config {
             auto_enter: true,
-            asr: AsrSettings { beam_size: 3, ..AsrSettings::default() },
+            asr: AsrSettings {
+                beam_size: 3,
+                ..AsrSettings::default()
+            },
             corrections: vec![TermRule::new("x", "y")],
             ..Config::default()
         };
@@ -377,12 +537,129 @@ mod tests {
         let (back, err) = Config::load(&p);
         assert!(err.is_none());
         assert_eq!(back, c);
+        // Atomic save must not leave its temp file next to config.toml.
+        assert!(
+            tmp_files(&dir).is_empty(),
+            "temp files left behind: {:?}",
+            tmp_files(&dir)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_finite_values_are_normalized_on_load_and_in_gate_and_decode() {
+        let dir = test_dir("non-finite");
+        let p = dir.join(CONFIG_FILE);
+        let text = "\
+[asr]
+temperature = nan
+silence_rms = inf
+min_voice_seconds = -inf
+max_gain = nan
+
+[[presets]]
+name = \"bad\"
+temperature = nan
+";
+        std::fs::write(&p, text).unwrap();
+        let (cfg, err) = Config::load(&p);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert!(cfg.asr.temperature.is_finite());
+        assert!(cfg.asr.silence_rms.is_finite());
+        assert!(cfg.asr.min_voice_seconds.is_finite());
+        assert!(cfg.asr.max_gain.is_finite());
+        assert_eq!(cfg.asr.temperature, 0.0);
+        assert_eq!(cfg.asr.silence_rms, crate::audio::SILENCE_RMS);
+        assert_eq!(cfg.asr.min_voice_seconds, crate::audio::MIN_VOICE_SECONDS);
+        assert_eq!(cfg.asr.max_gain, crate::audio::MAX_GAIN);
+        assert!(cfg.presets.iter().all(|p| p.temperature.is_finite()));
+
+        // Values injected programmatically (not via load) are also safe.
+        let raw = AsrSettings {
+            temperature: f32::NAN,
+            silence_rms: f32::INFINITY,
+            min_voice_seconds: f32::NEG_INFINITY,
+            max_gain: f32::NAN,
+            ..AsrSettings::default()
+        };
+        let gate = raw.gate();
+        assert!(gate.silence_rms.is_finite() && gate.silence_rms > 0.0);
+        assert!(gate.min_voice_seconds.is_finite());
+        assert!(gate.max_gain.is_finite());
+        let decode = raw.decode();
+        assert!(decode.temperature.is_finite());
+        let preset = Preset {
+            temperature: f32::INFINITY,
+            ..Preset::default()
+        };
+        let mut settings = AsrSettings::default();
+        settings.apply_preset(&preset);
+        assert!(settings.temperature.is_finite());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_a_non_finite_config_writes_valid_toml_that_loads_back_finite() {
+        let dir = test_dir("save-non-finite");
+        let p = dir.join(CONFIG_FILE);
+        let c = Config {
+            asr: AsrSettings {
+                temperature: f32::NAN,
+                silence_rms: f32::NEG_INFINITY,
+                ..AsrSettings::default()
+            },
+            ..Config::default()
+        };
+        c.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !text.contains("= nan") && !text.contains("= inf") && !text.contains("= -inf"),
+            "non-finite leaked: {text}"
+        );
+        let (back, err) = Config::load(&p);
+        assert!(err.is_none());
+        assert!(back.asr.temperature.is_finite());
+        assert!(back.asr.silence_rms.is_finite());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_complete_file_and_no_temp_files() {
+        let dir = test_dir("concurrent-save");
+        let p = dir.join(CONFIG_FILE);
+        let handles: Vec<_> = (0..8u16)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let c = Config {
+                        listen_port: 9000 + i,
+                        ..Config::default()
+                    };
+                    c.save(&p)
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let (back, err) = Config::load(&p);
+        assert!(err.is_none(), "final file must parse: {err:?}");
+        assert!((9000..9008).contains(&back.listen_port));
+        assert!(
+            tmp_files(&dir).is_empty(),
+            "temp files left behind: {:?}",
+            tmp_files(&dir)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn presets_capture_and_restore_decode_settings() {
-        let mut c = AsrSettings { language: "en".into(), beam_size: 4, ..AsrSettings::default() };
+        let mut c = AsrSettings {
+            language: "en".into(),
+            beam_size: 4,
+            ..AsrSettings::default()
+        };
         let preset = c.to_preset("英文");
         c.language = "zh".into();
         c.beam_size = -1;

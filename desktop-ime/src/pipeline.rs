@@ -65,7 +65,10 @@ impl Pipeline {
         let engine_status = self.state.engine.status();
         let engine = WhisperHttp::new("127.0.0.1", engine_status.port, engine_status.model.clone());
         let started = Instant::now();
-        let result = engine.transcribe(&audio::pcm_to_wav(&pre.pcm, rate, channels, 16), &cfg.asr.decode());
+        let result = engine.transcribe(
+            &audio::pcm_to_wav(&pre.pcm, rate, channels, 16),
+            &cfg.asr.decode(),
+        );
         let elapsed_ms = started.elapsed().as_millis() as i64;
 
         let (raw, text, err) = match result {
@@ -113,15 +116,25 @@ impl Pipeline {
             self.state.set_last_inject(report.summary());
             self.state.set_level(0.0, "空闲");
         } else {
-            self.state.set_last_inject(format!("仅调试转写（未上屏）: {text}"));
+            self.state
+                .set_last_inject(format!("仅调试转写（未上屏）: {text}"));
             self.state.set_level(0.0, "空闲");
         }
 
         self.state.notify(Notify::History);
         self.state.notify(Notify::Status);
-        self.state.toggles.last_record.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.state
+            .toggles
+            .last_record
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        Outcome { record_id: id, text, elapsed_ms, skipped: false, reason: err }
+        Outcome {
+            record_id: id,
+            text,
+            elapsed_ms,
+            skipped: false,
+            reason: err,
+        }
     }
 
     /// Re-runs a stored record against the *current* model and parameters
@@ -175,7 +188,21 @@ impl Pipeline {
     /// debug path: pick a file, see what the model hears, watch it land in the
     /// focused window.
     pub fn run_wav_file(&self, path: &std::path::Path) -> Result<Outcome, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("读取 WAV 失败: {e}"))?;
+        use std::io::Read as _;
+
+        let file = std::fs::File::open(path).map_err(|e| format!("读取 WAV 失败: {e}"))?;
+        let mut bytes = Vec::new();
+        // Limit while reading instead of trusting metadata or loading first: a
+        // WAV can grow between stat and read, and a FIFO has no useful size.
+        file.take(crate::asr::MAX_WAV_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取 WAV 失败: {e}"))?;
+        if bytes.len() > crate::asr::MAX_WAV_BYTES {
+            return Err(format!(
+                "WAV 文件超过 {} MiB 上限",
+                crate::asr::MAX_WAV_BYTES / (1024 * 1024)
+            ));
+        }
         let info = audio::wav_info(&bytes).map_err(|e| e.to_string())?;
         if info.bits != 16 {
             return Err(format!("只支持 16-bit PCM，该文件是 {}-bit", info.bits));
@@ -198,6 +225,21 @@ mod tests {
     use super::*;
     use crate::engine::EngineManager;
     use crate::state::AppState;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "pipeline-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     /// A state with the engine deliberately pointed at a dead port, so the
     /// "ASR not running" path is what every test exercises. Auto-inject is off
@@ -274,8 +316,7 @@ mod tests {
     fn importing_a_bad_wav_reports_the_problem() {
         let st = state_with();
         let pipe = Pipeline::new(st);
-        let dir = std::env::temp_dir().join("agentdeck-ime-badwav");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = test_dir("bad-wav");
         let p = dir.join("bad.wav");
         std::fs::write(&p, b"definitely not a wav").unwrap();
         assert!(pipe.run_wav_file(&p).is_err());
@@ -283,10 +324,24 @@ mod tests {
     }
 
     #[test]
+    fn importing_an_oversized_wav_is_refused_before_reading_it_all() {
+        let st = state_with();
+        let pipe = Pipeline::new(st);
+        let dir = test_dir("oversized-wav");
+        let p = dir.join("too-big.wav");
+        let file = std::fs::File::create(&p).unwrap();
+        file.set_len(crate::asr::MAX_WAV_BYTES as u64 + 1).unwrap();
+        let err = pipe.run_wav_file(&p).unwrap_err();
+        assert!(err.contains("上限"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn importing_a_missing_file_reports_it() {
         let st = state_with();
         let pipe = Pipeline::new(st);
-        assert!(pipe.run_wav_file(std::path::Path::new(r"E:\nope\none.wav")).is_err());
+        assert!(pipe
+            .run_wav_file(std::path::Path::new(r"E:\nope\none.wav"))
+            .is_err());
     }
-
 }

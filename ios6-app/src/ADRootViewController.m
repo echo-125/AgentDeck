@@ -21,17 +21,57 @@
 #import <fcntl.h>
 #import <stdarg.h>
 #import <dlfcn.h>
+#import <pthread.h>
+#import <stdio.h>
 
 #define AD_MAX_LOG 5
+#define AD_LOG_PATH "/var/mobile/agentdeck_app.log"
+/// Rotate to `<path>.1` once the log grows past this many bytes.
+static const long long AD_MAX_LOG_BYTES = 256 * 1024;
 
 static void ADTrace(const char *fmt, ...) {
-    static int fd = -2;
-    if (fd == -2) fd = open("/var/mobile/agentdeck_app.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
-    char buf[512]; va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap); va_end(ap);
-    if (n <= 0) return; buf[n++] = '\n';
-    ssize_t w = write(fd, buf, (size_t)n); (void)w;
+    static pthread_mutex_t logLock = PTHREAD_MUTEX_INITIALIZER;
+    static int fd = -1;
+    static long long written = 0;
+
+    pthread_mutex_lock(&logLock);
+    if (fd < 0) {
+        fd = open(AD_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            struct stat st;
+            written = (fstat(fd, &st) == 0) ? (long long)st.st_size : 0;
+        }
+    }
+    if (fd < 0) {
+        pthread_mutex_unlock(&logLock);
+        return;
+    }
+
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        pthread_mutex_unlock(&logLock);
+        return;
+    }
+    // vsnprintf returns the length that *would* have been written. Clamp it to
+    // what actually fit in the stack buffer before appending the newline (C9).
+    if ((size_t)n > sizeof(buf) - 2) n = (int)(sizeof(buf) - 2);
+    buf[n++] = '\n';
+    ssize_t w = write(fd, buf, (size_t)n);
+    if (w > 0) {
+        written += (long long)w;
+        if (written > AD_MAX_LOG_BYTES) {
+            close(fd);
+            fd = -1;
+            rename(AD_LOG_PATH, AD_LOG_PATH ".1");
+            fd = open(AD_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            written = 0;
+        }
+    }
+    pthread_mutex_unlock(&logLock);
 }
 
 /// Darwin-notification trampoline. Declared up front because `registerNotifications`
@@ -39,7 +79,7 @@ static void ADTrace(const char *fmt, ...) {
 static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringRef name,
                        const void *object, CFDictionaryRef info);
 
-@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate>
+@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate, AVAudioPlayerDelegate>
 @property (nonatomic, strong) UILabel *statusLabel;@property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UILabel *linkLabel;
 @property (nonatomic, strong) UILabel *modeLabel;
@@ -68,6 +108,11 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 @property (nonatomic, assign) NSUInteger lastBytes;
 @property (nonatomic, assign) ADTriggerMode triggerMode;
 @property (nonatomic, assign) int toggleToken;
+/// Guards the unified end-of-recording path against re-entry from the
+/// synchronous recorderDidStop callback.
+@property (nonatomic, assign) BOOL endingRecording;
+@property (nonatomic, assign) BOOL interruptedRecording;
+@property (nonatomic, assign) BOOL lastRecordingKept;
 @end
 
 @implementation ADRootViewController
@@ -76,11 +121,11 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    ADTrace("viewDidLoad %.0fx%.0f nav=%.0f status=%.0f frame=%@",
+    ADTrace("viewDidLoad %.0fx%.0f nav=%.0f status=%.0f frame=%s",
             self.view.bounds.size.width, self.view.bounds.size.height,
             self.navigationController.navigationBar.frame.size.height,
             [UIApplication sharedApplication].statusBarFrame.size.height,
-            NSStringFromCGRect(self.view.frame));
+            [NSStringFromCGRect(self.view.frame) UTF8String]);
 
     self.title = @"语音输入";
     self.view.backgroundColor = [UIColor colorWithRed:0.94 green:0.94 blue:0.95 alpha:1.0];
@@ -105,6 +150,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self buildLogPanel];
     [self buildPTTButton];
     [self registerNotifications];
+    [self registerAudioNotifications];
     [self applySettings];
     [self startNetwork];
     [self appendLog:@"[App] 就绪"];
@@ -113,12 +159,16 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
                                                   selector:@selector(onTick:)
                                                   userInfo:nil repeats:YES];
 
-    // Write one screenshot shortly after launch so a headless deploy can be
-    // checked without touching the phone.
+    // Debug builds only: write one screenshot shortly after launch so a
+    // headless deploy can be checked without touching the phone. Release
+    // packages never take startup screenshots.
+#if AD_DEBUG
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self captureScreenshot]; });
+#endif
 }
 
+#if AD_DEBUG
 /// Saves the current screen to /var/mobile/agentdeck_screenshot.png.
 ///
 /// `UIGetScreenImage` is the iOS 6 private entry point that includes the status
@@ -150,6 +200,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [png writeToFile:@"/var/mobile/agentdeck_screenshot.png" atomically:YES];
     ADTrace("screenshot %lu bytes", (unsigned long)[png length]);
 }
+#endif
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -203,7 +254,13 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)dealloc {
     [self.uiTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self unregisterNotifications];
+    self.player.delegate = nil;
+    [self.player stop];
+    self.player = nil;
+    self.recorder.delegate = nil;
+    if (self.recorder.recording) [self.recorder stop];
     [self.net stop];
     [UIApplication sharedApplication].idleTimerDisabled = NO;
 }
@@ -399,10 +456,12 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self updateStatus];
 }
 
+#if AD_DEBUG
 - (void)forceStartRecording {
     ADTrace("forceStartRecording");
     [self startRecordingFrom:@"Force"];
 }
+#endif
 
 - (void)onSettings:(id)sender {
     ADSettingsViewController *vc = [[ADSettingsViewController alloc] init];
@@ -474,8 +533,12 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 }
 
 - (void)handlePTTStop {
-    if (self.triggerMode != ADTriggerModeHold) return;
-    if (!self.homeRecording && !self.recording) return;
+    ADTrace("handlePTTStop mode=%d home=%d rec=%d",
+            (int)self.triggerMode, (int)self.homeRecording, (int)self.recording);
+    // Do not re-check the trigger mode here: if the user switched modes while
+    // holding Home, the tweak still posts ptt.stop and the hold-started
+    // recording must end. `homeRecording` remembers that Home started it.
+    if (!self.homeRecording) return;
     self.homeRecording = NO;
     [self stopRecordingFrom:@"Home"];
 }
@@ -505,8 +568,16 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 }
 
 - (void)onReconnect:(id)sender {
-    [self appendLog:@"[Net] 手动重连"];
+    [self requestReconnect];
+}
+
+/// Used by the settings screen's "重新连接" row and by the main screen button.
+/// Pulls in pending endpoint edits and always forces a reconnect, even when the
+/// address did not change.
+- (void)requestReconnect {
+    [self applySettings];
     [self.net reconnectNow];
+    [self appendLog:@"[Net] 手动重连"];
 }
 
 - (void)netClient:(ADNetClient *)client didChangeState:(ADNetState)state detail:(NSString *)detail {
@@ -522,7 +593,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 - (void)netClient:(ADNetClient *)client didHandshake:(NSDictionary *)ack {
     NSString *session = [ack objectForKey:@"session"];
     if ([session isKindOfClass:[NSString class]] && session.length > 0) {
-        ADTrace("handshake session=%s", [session UTF8String]);
+        ADTrace("handshake session=%s", session.length ? [session UTF8String] : "?");
     }
 }
 
@@ -543,9 +614,17 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)startRecordingFrom:(NSString *)source {
     ADTrace("startRecording enter src=%s rec=%d", [source UTF8String], (int)self.recording);
-    if (self.recording) return;
+    if (self.recording || self.recorder.recording) return;
     self.lastBytes = 0;
     self.lastDuration = 0;
+
+    // Playback and recording share the one audio session: stop the player and
+    // let the recorder switch the category to Record.
+    if (self.player != nil) {
+        self.player.delegate = nil;
+        [self.player stop];
+        self.player = nil;
+    }
 
     NSDictionary *prefs = ADLoadPrefs();
     ADTrace("startRecording prefs ok");
@@ -565,21 +644,40 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
         if (self.netState == ADNetStateConnected) {
             [self.net sendAudioStart];
             self.audioSessionOpen = YES;
+        } else {
+            self.audioSessionOpen = NO;
         }
         [self updateStatus];
     }
 }
 
 - (void)stopRecordingFrom:(NSString *)source {
-    if (!self.recording) return;
-    [self.recorder stop];
+    [self endRecordingWithReason:source ?: @"Stop"];
+}
+
+/// The single exit from a recording. Called for user release/tap, the 60 s
+/// limit (recorder stops itself and calls back into recorderDidStop), recorder
+/// failure, audio interruptions and route loss. `audioSessionOpen` flips to NO
+/// before sending, so AUDIO_STOP goes out exactly once per AUDIO_START.
+- (void)endRecordingWithReason:(NSString *)reason {
+    if (self.endingRecording) return;
+    self.endingRecording = YES;
+    if (self.recorder.recording) {
+        // Synchronous: recorderDidStop re-enters this method, which returns
+        // immediately because of the guard; the outer call finishes the work.
+        [self.recorder stop];
+    }
     self.recording = NO;
+    self.touchRecording = NO;
+    self.homeRecording = NO;
     [self setPTTActive:NO];
     if (self.audioSessionOpen) {
-        [self.net sendAudioStop];
         self.audioSessionOpen = NO;
+        [self.net sendAudioStop];
+        ADTrace("AUDIO_STOP reason=%s", reason ? [reason UTF8String] : "?");
     }
-    (void)source;
+    self.endingRecording = NO;
+    [self updateStatus];
 }
 
 - (void)setPTTActive:(BOOL)active {
@@ -602,9 +700,21 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
             (unsigned long)bytes, duration, peak);
     self.lastBytes = bytes;
     self.lastDuration = duration;
+    // `ADKeyKeepLastRecording` decides whether the WAV stays playable. The
+    // counts above are kept so the status line still reports what was sent.
+    BOOL keep = [[ADLoadPrefs() objectForKey:ADKeyKeepLastRecording] boolValue];
+    if (keep) {
+        self.lastRecordingKept = YES;
+    } else {
+        self.lastRecordingKept = NO;
+        [self.recorder discard];
+    }
     self.recording = NO;
     [self setPTTActive:NO];
     [self appendLog:[NSString stringWithFormat:@"[Audio] %.1f KB / %.1f s", bytes / 1024.0, duration]];
+    // Covers the 60 s automatic stop as well as explicit stops: the recorder
+    // has already stopped its queue, so this goes straight to AUDIO_STOP.
+    [self endRecordingWithReason:@"Recorder"];
     [self updateStatus];
 }
 
@@ -632,9 +742,88 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 - (void)recorderDidFail:(ADRecorder *)recorder message:(NSString *)message {
     self.recording = NO;
     [self setPTTActive:NO];
-    ADTrace("recorderDidFail: %s", [message UTF8String]);
+    ADTrace("recorderDidFail: %s", message ? [message UTF8String] : "?");
     [self appendLog:[NSString stringWithFormat:@"[Audio] 失败 %@", message]];
+    self.homeRecording = NO;
+    self.touchRecording = NO;
+    // If this happened mid-recording, still close the audio session on the PC.
+    [self endRecordingWithReason:@"Failed"];
     [self updateStatus];
+}
+
+#pragma mark - 音频中断与路由
+
+- (void)registerAudioNotifications {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self
+           selector:@selector(onAudioSessionInterruption:)
+               name:AVAudioSessionInterruptionNotification
+             object:nil];
+    [nc addObserver:self
+           selector:@selector(onAudioRouteChange:)
+               name:AVAudioSessionRouteChangeNotification
+             object:nil];
+}
+
+- (void)onAudioSessionInterruption:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self onAudioSessionInterruption:note];
+        });
+        return;
+    }
+    NSDictionary *info = [note userInfo];
+    NSInteger type = [[info objectForKey:AVAudioSessionInterruptionTypeKey] integerValue];
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        ADTrace("audio interruption began");
+        if (self.player.isPlaying) [self.player pause];
+        if (self.recording) {
+            // The OS has already taken the audio session; stop the queue and
+            // close the utterance on the PC with AUDIO_STOP.
+            self.interruptedRecording = YES;
+            [self appendLog:@"[Audio] 被系统中断"];
+            [self endRecordingWithReason:@"Interruption"];
+        }
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        NSInteger options = [[info objectForKey:AVAudioSessionInterruptionOptionKey] integerValue];
+        BOOL shouldResume = self.interruptedRecording && !self.recording &&
+            (options & AVAudioSessionInterruptionOptionShouldResume);
+        self.interruptedRecording = NO;
+        ADTrace("audio interruption ended options=%ld", (long)options);
+        if (shouldResume) {
+            [self appendLog:@"[Audio] 中断结束，恢复录音"];
+            [self startRecordingFrom:@"Resume"];
+        }
+    }
+}
+
+- (void)onAudioRouteChange:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self onAudioRouteChange:note];
+        });
+        return;
+    }
+    NSDictionary *info = [note userInfo];
+    NSInteger reason = [[info objectForKey:AVAudioSessionRouteChangeReasonKey] integerValue];
+    if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+        ADTrace("audio route lost");
+        if (self.recording) {
+            [self appendLog:@"[Audio] 设备断开，停止录音"];
+            [self endRecordingWithReason:@"RouteChange"];
+        } else if (self.player.isPlaying) {
+            [self.player pause];
+            [self appendLog:@"[Play] 设备断开，已暂停"];
+        }
+    } else if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable) {
+        ADTrace("audio route added");
+    } else if ((reason == AVAudioSessionRouteChangeReasonNoSuitableRouteForCategory || reason == 8) &&
+               self.recording) {
+        // No usable input route (or, on iOS 7+, a route reconfiguration, which
+        // has no constant in the iOS 6 SDK): end the capture cleanly.
+        ADTrace("audio route reconfigured");
+        [self endRecordingWithReason:@"RouteChange"];
+    }
 }
 
 #pragma mark - 定时刷新
@@ -676,20 +865,62 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 #pragma mark - 按钮
 
 - (void)onPlay:(id)sender {
-    if (self.lastBytes == 0) {
+    if (self.recording) {
+        [self appendLog:@"[Play] 录音中无法回放"];
+        return;
+    }
+    if (self.lastBytes == 0 || !self.lastRecordingKept) {
         [self appendLog:@"[Play] 还没有录音"];
         return;
     }
     NSData *wav = [self.recorder wavData];
-    NSError *error = nil;
-    self.player = [[AVAudioPlayer alloc] initWithData:wav error:&error];
-    if (self.player == nil) {
-        [self appendLog:[NSString stringWithFormat:@"[Play] 失败 %@", [error localizedDescription]]];
+    if (wav.length <= 44) {
+        [self appendLog:@"[Play] 还没有录音"];
         return;
     }
+    // Playback needs its own category: the recorder leaves the session in
+    // Record, which routes output to the earpiece (or nowhere on an iPod).
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *error = nil;
+    if (![session setCategory:AVAudioSessionCategoryPlayback error:&error]) {
+        [self appendLog:[NSString stringWithFormat:@"[Play] 会话失败 %@",
+                         error ? [error localizedDescription] : @"error"]];
+        return;
+    }
+    error = nil;
+    if (![session setActive:YES error:&error]) {
+        [self appendLog:[NSString stringWithFormat:@"[Play] 激活失败 %@",
+                         error ? [error localizedDescription] : @"error"]];
+        return;
+    }
+    self.player = [[AVAudioPlayer alloc] initWithData:wav error:&error];
+    if (self.player == nil) {
+        [self appendLog:[NSString stringWithFormat:@"[Play] 失败 %@",
+                         error ? [error localizedDescription] : @"error"]];
+        [session setActive:NO error:NULL];
+        return;
+    }
+    self.player.delegate = self;
     [self.player setVolume:1.0];
-    [self.player prepareToPlay];
-    [self.player play];
+    if (![self.player prepareToPlay] || ![self.player play]) {
+        [self appendLog:@"[Play] 播放失败"];
+        self.player = nil;
+        [session setActive:NO error:NULL];
+    }
+}
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+    ADTrace("playback finished ok=%d", (int)flag);
+    if (player == self.player) self.player = nil;
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:NULL];
+}
+
+- (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
+    ADTrace("playback decode error: %s", error ? [[error localizedDescription] UTF8String] : "?");
+    if (player == self.player) self.player = nil;
+    [[AVAudioSession sharedInstance] setActive:NO error:NULL];
 }
 
 #pragma mark - 触屏按住

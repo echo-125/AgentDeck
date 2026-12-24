@@ -14,13 +14,11 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
 static JOB: OnceLock<Option<usize>> = OnceLock::new();
 
@@ -73,10 +71,7 @@ mod tests {
         let second = job_handle();
         assert_eq!(first.is_some(), second.is_some());
         // Same handle both times: the OnceLock must not build a second job.
-        assert_eq!(
-            first.map(|h| h.0 as usize),
-            second.map(|h| h.0 as usize)
-        );
+        assert_eq!(first.map(|h| h.0 as usize), second.map(|h| h.0 as usize));
     }
 
     #[test]

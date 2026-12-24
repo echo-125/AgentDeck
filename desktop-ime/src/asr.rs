@@ -8,11 +8,22 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// Largest WAV payload accepted by one transcript request: 32 MiB is about
+/// 17 minutes of 16 kHz mono 16-bit audio. Bigger inputs are rejected before
+/// the multipart body is built instead of inflating memory without bound.
+pub const MAX_WAV_BYTES: usize = 32 * 1024 * 1024;
+
+/// Largest HTTP response read from `whisper-server`. A response over this
+/// limit is reported as an explicit error, never parsed from a truncated body.
+pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug)]
 pub enum AsrError {
     Unreachable(String),
     Http(String),
     Decode(String),
+    /// The request itself is unusable (empty or oversized audio).
+    Input(String),
     Timeout,
 }
 
@@ -22,6 +33,7 @@ impl std::fmt::Display for AsrError {
             AsrError::Unreachable(e) => write!(f, "ASR 服务不可达: {e}"),
             AsrError::Http(e) => write!(f, "ASR 返回错误: {e}"),
             AsrError::Decode(e) => write!(f, "ASR 响应无法解析: {e}"),
+            AsrError::Input(e) => write!(f, "ASR 输入无效: {e}"),
             AsrError::Timeout => f.write_str("ASR 请求超时"),
         }
     }
@@ -74,13 +86,20 @@ pub struct WhisperHttp {
 
 impl WhisperHttp {
     pub fn new(host: impl Into<String>, port: u16, label: impl Into<String>) -> Self {
-        WhisperHttp { host: host.into(), port, label: label.into() }
+        WhisperHttp {
+            host: host.into(),
+            port,
+            label: label.into(),
+        }
     }
 
     fn boundary() -> String {
-        // Fixed: the request is built and parsed within one function call, so
-        // there is nothing to collide with.
-        "----agentdeckime7MA4YWxkTrZu0gW".to_string()
+        // Unique per request: a constant boundary can theoretically appear in
+        // the audio or the user's hotword prompt and split the multipart body.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        format!("----agentdeckime{:08x}{:016x}", std::process::id(), n)
     }
 
     fn build_body(wav: &[u8], opts: &DecodeOptions, boundary: &str) -> Vec<u8> {
@@ -102,14 +121,24 @@ impl WhisperHttp {
         body.extend_from_slice(wav);
         body.extend_from_slice(b"\r\n");
 
-        field(&mut body, boundary, "temperature", &format!("{:.2}", opts.temperature));
+        field(
+            &mut body,
+            boundary,
+            "temperature",
+            &format!("{:.2}", opts.temperature),
+        );
         field(&mut body, boundary, "response_format", "json");
         field(&mut body, boundary, "language", &opts.language);
         if opts.best_of > 0 {
             field(&mut body, boundary, "best_of", &opts.best_of.to_string());
         }
         if opts.beam_size > 0 {
-            field(&mut body, boundary, "beam_size", &opts.beam_size.to_string());
+            field(
+                &mut body,
+                boundary,
+                "beam_size",
+                &opts.beam_size.to_string(),
+            );
         }
         if !opts.initial_prompt.trim().is_empty() {
             field(&mut body, boundary, "prompt", &opts.initial_prompt);
@@ -122,15 +151,22 @@ impl WhisperHttp {
 /// Minimal HTTP/1.1 POST over loopback: no chunked responses, no TLS, no
 /// redirects. That is all `whisper-server` ever answers with, and it keeps the
 /// binary free of an HTTP stack.
-fn http_post(host: &str, port: u16, path: &str, body: &[u8], content_type: &str, timeout: Duration) -> Result<String, AsrError> {
+fn http_post(
+    host: &str,
+    port: u16,
+    path: &str,
+    body: &[u8],
+    content_type: &str,
+    timeout: Duration,
+) -> Result<String, AsrError> {
     let addr = format!("{host}:{port}");
     let sock = addr
         .to_socket_addrs()
         .map_err(|e| AsrError::Unreachable(e.to_string()))?
         .next()
         .ok_or_else(|| AsrError::Unreachable(format!("no address for {addr}")))?;
-    let mut stream =
-        TcpStream::connect_timeout(&sock, Duration::from_secs(3)).map_err(|e| AsrError::Unreachable(e.to_string()))?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+        .map_err(|e| AsrError::Unreachable(e.to_string()))?;
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| AsrError::Unreachable(e.to_string()))?;
@@ -154,12 +190,18 @@ fn http_post(host: &str, port: u16, path: &str, body: &[u8], content_type: &str,
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.len() > 8 << 20 {
-                    break;
+                if raw.len() + n > MAX_RESPONSE_BYTES {
+                    return Err(AsrError::Http(format!(
+                        "whisper-server 响应超过 {} MiB 上限，已中止读取",
+                        MAX_RESPONSE_BYTES / (1024 * 1024)
+                    )));
                 }
+                raw.extend_from_slice(&buf[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
                 return Err(AsrError::Timeout);
             }
             Err(e) => return Err(AsrError::Unreachable(e.to_string())),
@@ -198,6 +240,16 @@ impl AsrEngine for WhisperHttp {
     }
 
     fn transcribe(&self, wav: &[u8], opts: &DecodeOptions) -> Result<String, AsrError> {
+        if wav.is_empty() {
+            return Err(AsrError::Input("WAV 数据为空".into()));
+        }
+        if wav.len() > MAX_WAV_BYTES {
+            return Err(AsrError::Input(format!(
+                "WAV 数据 {:.1} MiB 超过 {} MiB 上限",
+                wav.len() as f64 / (1024.0 * 1024.0),
+                MAX_WAV_BYTES / (1024 * 1024)
+            )));
+        }
         let boundary = Self::boundary();
         let body = Self::build_body(wav, opts, &boundary);
         let content_type = format!("multipart/form-data; boundary={boundary}");
@@ -215,8 +267,12 @@ impl AsrEngine for WhisperHttp {
             #[serde(default)]
             text: String,
         }
-        let parsed: Resp = serde_json::from_str(&raw)
-            .map_err(|e| AsrError::Decode(format!("{e}: {}", raw.chars().take(200).collect::<String>())))?;
+        let parsed: Resp = serde_json::from_str(&raw).map_err(|e| {
+            AsrError::Decode(format!(
+                "{e}: {}",
+                raw.chars().take(200).collect::<String>()
+            ))
+        })?;
         Ok(parsed.text.trim().to_string())
     }
 }
@@ -263,14 +319,20 @@ mod tests {
 
     #[test]
     fn positive_beam_size_is_forwarded() {
-        let opts = DecodeOptions { beam_size: 5, ..DecodeOptions::default() };
+        let opts = DecodeOptions {
+            beam_size: 5,
+            ..DecodeOptions::default()
+        };
         let body = WhisperHttp::build_body(b"x", &opts, "B");
         assert!(String::from_utf8_lossy(&body).contains("name=\"beam_size\"\r\n\r\n5"));
     }
 
     #[test]
     fn empty_prompt_is_omitted_so_whisper_uses_its_own_default() {
-        let opts = DecodeOptions { initial_prompt: "   ".into(), ..DecodeOptions::default() };
+        let opts = DecodeOptions {
+            initial_prompt: "   ".into(),
+            ..DecodeOptions::default()
+        };
         let body = WhisperHttp::build_body(b"x", &opts, "B");
         assert!(!String::from_utf8_lossy(&body).contains("name=\"prompt\""));
     }
@@ -286,12 +348,71 @@ mod tests {
 
     #[test]
     fn engine_name_includes_the_model_label() {
-        assert_eq!(WhisperHttp::new("127.0.0.1", 1, "turbo").name(), "whisper.cpp / turbo");
+        assert_eq!(
+            WhisperHttp::new("127.0.0.1", 1, "turbo").name(),
+            "whisper.cpp / turbo"
+        );
         assert_eq!(WhisperHttp::new("127.0.0.1", 1, "").name(), "whisper.cpp");
     }
 
     #[test]
     fn probe_fails_fast_on_a_closed_port() {
         assert!(!probe("127.0.0.1", 1, Duration::from_millis(150)));
+    }
+
+    #[test]
+    fn boundaries_are_unique_per_request() {
+        let a = WhisperHttp::boundary();
+        let b = WhisperHttp::boundary();
+        assert_ne!(a, b);
+        assert!(a.starts_with("----agentdeckime"));
+        let body = WhisperHttp::build_body(b"RIFF", &DecodeOptions::default(), &a);
+        assert!(String::from_utf8_lossy(&body).starts_with(&format!("--{a}\r\n")));
+    }
+
+    #[test]
+    fn empty_and_oversized_wavs_are_rejected_before_any_network_io() {
+        // Port 1 is closed: reaching the network would surface as Unreachable.
+        let engine = WhisperHttp::new("127.0.0.1", 1, "");
+        let empty = engine
+            .transcribe(&[], &DecodeOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(empty, AsrError::Input(_)),
+            "unexpected error: {empty}"
+        );
+
+        let oversized = vec![0u8; MAX_WAV_BYTES + 1];
+        let err = engine
+            .transcribe(&oversized, &DecodeOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, AsrError::Input(_)), "unexpected error: {err}");
+        assert!(err.to_string().contains("上限"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn oversized_response_is_reported_instead_of_parsed_from_a_truncated_body() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n");
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..(MAX_RESPONSE_BYTES / chunk.len() + 2) {
+                if conn.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let engine = WhisperHttp::new("127.0.0.1", port, "");
+        let err = engine
+            .transcribe(b"RIFFxxxxWAVE", &DecodeOptions::default())
+            .unwrap_err();
+        let _ = server.join();
+        assert!(matches!(err, AsrError::Http(_)), "unexpected error: {err}");
+        assert!(err.to_string().contains("8 MiB"), "unexpected error: {err}");
     }
 }

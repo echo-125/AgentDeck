@@ -88,10 +88,34 @@ pub mod id {
     pub const TRAY_TOGGLE_INJECT: i32 = 901;
     pub const TRAY_TOGGLE_ENGINE: i32 = 902;
     pub const TRAY_QUIT: i32 = 903;
-
 }
 
 pub const TAB_TITLES: [&str; 3] = ["监控与记录", "模型管理", "参数微调"];
+
+/// Number of columns (1 through `max_cols`, clipped to 3) for the parameter
+/// grid that still leaves every field at least `min_field_w` wide once the
+/// label column and the gaps are reserved.
+///
+/// Fixed three-column tables overlap the neighbouring cell as soon as a DPI or
+/// window width makes `label_w + min_field_w` wider than a cell; deriving the
+/// column count from the measured label width avoids that at every DPI.
+pub fn param_grid_columns(
+    available_w: i32,
+    label_w: i32,
+    min_field_w: i32,
+    gap: i32,
+    max_cols: i32,
+) -> i32 {
+    let max_cols = max_cols.clamp(1, 3);
+    let mut cols = 1;
+    for c in 2..=max_cols {
+        let cell = (available_w - gap * (c - 1)) / c;
+        if cell >= label_w + min_field_w {
+            cols = c;
+        }
+    }
+    cols
+}
 
 /// Column widths for the history list. The text column absorbs the remaining
 /// width at relayout time, so these are the *minimum* widths for the fixed ones.
@@ -131,17 +155,52 @@ mod tests {
     #[test]
     fn control_ids_are_unique() {
         let ids = [
-            id::STATUS, id::BTN_TOGGLE_INJECT, id::BTN_TOGGLE_ENTER, id::TABS,
-            id::MON_DEVICES, id::MON_METER, id::MON_LAST, id::MON_HISTORY, id::MON_TEXT,
-            id::MON_BTN_COPY, id::MON_BTN_PLAY, id::MON_BTN_RERUN, id::MON_BTN_SAVE,
-            id::MON_BTN_EXPORT, id::MON_BTN_CLEAR, id::MON_BTN_MIC, id::MON_BTN_WAV,
-            id::MOD_LIST, id::MOD_NOTE, id::MOD_BTN_START, id::MOD_BTN_STOP, id::MOD_BTN_RESTART,
-            id::MOD_BTN_IMPORT, id::MOD_BTN_SAVE_NOTE, id::MOD_STATUS,
-            id::PAR_LANG, id::PAR_TEMP, id::PAR_BEST_OF, id::PAR_BEAM, id::PAR_THREADS, id::PAR_NF,
-            id::PAR_RMS, id::PAR_MINVOICE, id::PAR_NORM, id::PAR_MAXGAIN, id::PAR_PROMPT,
-            id::PAR_TERMS, id::PAR_PRESET, id::PAR_BTN_APPLY, id::PAR_BTN_SAVE_PRESET,
-            id::PAR_BTN_RESET, id::PAR_CORRECT, id::TRAY_OPEN, id::TRAY_TOGGLE_INJECT,
-            id::TRAY_TOGGLE_ENGINE, id::TRAY_QUIT,
+            id::STATUS,
+            id::BTN_TOGGLE_INJECT,
+            id::BTN_TOGGLE_ENTER,
+            id::TABS,
+            id::MON_DEVICES,
+            id::MON_METER,
+            id::MON_LAST,
+            id::MON_HISTORY,
+            id::MON_TEXT,
+            id::MON_BTN_COPY,
+            id::MON_BTN_PLAY,
+            id::MON_BTN_RERUN,
+            id::MON_BTN_SAVE,
+            id::MON_BTN_EXPORT,
+            id::MON_BTN_CLEAR,
+            id::MON_BTN_MIC,
+            id::MON_BTN_WAV,
+            id::MOD_LIST,
+            id::MOD_NOTE,
+            id::MOD_BTN_START,
+            id::MOD_BTN_STOP,
+            id::MOD_BTN_RESTART,
+            id::MOD_BTN_IMPORT,
+            id::MOD_BTN_SAVE_NOTE,
+            id::MOD_STATUS,
+            id::PAR_LANG,
+            id::PAR_TEMP,
+            id::PAR_BEST_OF,
+            id::PAR_BEAM,
+            id::PAR_THREADS,
+            id::PAR_NF,
+            id::PAR_RMS,
+            id::PAR_MINVOICE,
+            id::PAR_NORM,
+            id::PAR_MAXGAIN,
+            id::PAR_PROMPT,
+            id::PAR_TERMS,
+            id::PAR_PRESET,
+            id::PAR_BTN_APPLY,
+            id::PAR_BTN_SAVE_PRESET,
+            id::PAR_BTN_RESET,
+            id::PAR_CORRECT,
+            id::TRAY_OPEN,
+            id::TRAY_TOGGLE_INJECT,
+            id::TRAY_TOGGLE_ENGINE,
+            id::TRAY_QUIT,
         ];
         let mut seen = std::collections::HashSet::new();
         for v in ids {
@@ -152,6 +211,30 @@ mod tests {
     #[test]
     fn history_columns_fit_the_default_width() {
         let total: i32 = HISTORY_COLUMNS.iter().map(|(_, w)| w).sum();
-        assert!(total <= 560, "columns total {total}px exceeds the default window");
+        assert!(
+            total <= 560,
+            "columns total {total}px exceeds the default window"
+        );
+    }
+
+    #[test]
+    fn parameter_grid_uses_three_columns_at_96_dpi() {
+        // 96 DPI: measured label column ~96 px, minimum field 64 px, gap 8 px.
+        assert_eq!(param_grid_columns(544, 96, 64, 8, 3), 3);
+    }
+
+    #[test]
+    fn parameter_grid_never_crowds_fields_at_144_dpi() {
+        // 144 DPI: measured label column ~146 px, minimum field 96 px, gap 12 px.
+        let cols = param_grid_columns(544, 146, 96, 12, 3);
+        assert_eq!(cols, 2);
+        let cell = (544 - 12 * (cols - 1)) / cols;
+        assert!(cell >= 146 + 96, "cell {cell} cannot hold label + field");
+    }
+
+    #[test]
+    fn parameter_grid_falls_back_to_one_column_when_narrow() {
+        assert_eq!(param_grid_columns(300, 146, 96, 12, 3), 1);
+        assert_eq!(param_grid_columns(200, 100, 60, 8, 1), 1);
     }
 }

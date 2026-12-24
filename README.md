@@ -1,52 +1,78 @@
-# AgentDeck Step 1 — iPhone 4s / iOS 6.1.3 VoiceMic PoC
+# AgentDeck v1
 
-This branch is the clean rewrite. It contains only the step-1 phone PoC:
+AgentDeck 是局域网语音输入工具：iPhone 4s / iOS 6 负责录音并通过 TCP 发送 PCM，
+Windows 桌面端用本地 `whisper-server` 识别，再把文本粘贴到当前光标位置。
 
-| Path | Purpose |
+| 路径 | 内容 |
 | --- | --- |
-| `ios6-poc-app/` | `VoiceMicPoC.app` (Objective-C, iOS 6 SDK, armv7, PIE) |
-| `ios6-poc-tweak/` | SpringBoard Home-key tweak + read-only method-table probe + `vm_notify` CLI |
-| `scripts/` | asset generator, static gates, deploy script |
-| `.evidence/step1/` | device probe dump, screenshots, logs, gate output |
+| `desktop-ime/` | Rust + 原生 Win32 桌面端（正式实现） |
+| `ios6-app/` | iOS 6 App，`com.he2000.agentdeck` |
+| `ios6-tweak/` | SpringBoard Home 键 Tweak，`com.he2000.agentdeck.tweak` |
+| `proto/voice-device-v2.md` | 帧格式、状态转换、容量与超时约定 |
+| `legacy/` | 已归档、不参与构建的 VoiceMic PoC |
+| `scripts/` | 打包辅助、部署与验证脚本 |
+| `MANUAL-TEST.md` | 桌面端与真机验收步骤 |
 
-## Build (WSL2)
+早期根 README 描述的是 VoiceMic PoC；该实现现在仅在 `legacy/` 存档。PoC 和 v1
+Tweak 会同时 hook SpringBoard 且共用默认端口，不能叠加安装。v1 Tweak 包已声明与
+`com.he2000.voicemic.tweak` 冲突；需要清理旧 PoC 时显式传入 `--clean-legacy-poc`。
 
-```bash
-python scripts/make_assets.py
-cd ios6-poc-app && make clean package FINALPACKAGE=1
-cd ../ios6-poc-tweak && make clean package FINALPACKAGE=1
-cd cli && make clean package FINALPACKAGE=1
-cd ../.. && bash scripts/verify-step1.sh
+## 桌面端
+
+需要 Windows 与 Rust 工具链。
+
+```powershell
+cd desktop-ime
+cargo build --release
+.\target\release\agentdeck-ime.exe
 ```
 
-## Deploy
+首次启动会在可执行文件旁写 `config.toml`。默认模型和 ASR 程序位于 exe 同目录的
+`models\` 与 `runtime\whisper-cuda\Release\whisper-server.exe`；已有配置里的自定义
+路径不会被覆盖。ASR 模型本身仍需用户自行准备，放入模型目录并在界面选择。
 
-```bash
-bash scripts/deploy-step1.sh
+快速检查：
+
+```powershell
+cargo test --offline
+cargo clippy --offline --all-targets -- -D warnings
+cargo build --offline --release
 ```
 
-Device: `root@192.168.1.101` (password `alpine`). The script removes the old v0
-tweak, installs app + tweak + CLI, clears icon caches, `uicache`, `sbreload`,
-polls the new SpringBoard PID, launches the app, snapshots the screen, and diffs
-CrashReporter.
+真实模型测试默认 ignored，需要本机 CUDA 模型；交互式剪贴板测试也需要桌面会话。
 
-## Emergency stop
+## iOS 6 端
+
+需要 WSL/Linux 上的 Theos 与 iOS 6.1 SDK。构建产物落在 `packages/`：
 
 ```bash
-ssh root@192.168.1.101 'touch /var/mobile/agentdeck_tweak.off'
-ssh root@192.168.1.101 'killall -9 SpringBoard'   # only if the button is already stuck
+cd ios6-app
+make clean package FINALPACKAGE=1 THEOS=/path/to/theos
+
+cd ../ios6-tweak
+make clean package FINALPACKAGE=1 THEOS=/path/to/theos
+
+cd ..
+bash scripts/verify-step1.sh
 ```
 
-The same switch is on the app screen as `Tweak: 开 / 关`. When OFF exists, both
-hooks check it before anything else and the original implementations run.
+部署脚本默认不运行 `dpkg -r`，升级不会卸载正在使用的 v1 Tweak。它默认严格校验主机
+密钥；旧设备所需的旧 Kex、`ssh-rsa` 和 `scp -O` 仅在
+`DEVICE_PROFILE=ios6-legacy` 时启用。密码通过 `SSHPASS` 或 SSH key/agent 提供，
+不要写进命令行。
 
-## Notes
+```bash
+DEVICE_IP=192.168.1.101 DEVICE_PROFILE=ios6-legacy \
+  bash scripts/deploy-step1.sh [--clean-legacy-poc]
+```
 
-* The Home key is only taken over while `com.he2000.voicemic` is frontmost.
-* Short press, double press and power key are never swallowed: the original
-  `menuButtonDown:` / `menuButtonUp:` are always called first.
-* `quitTopApplication:` is suppressed only during the one up event that ends a
-  PTT hold; otherwise it passes through.
-* Siri/VoiceControl predicates answer NO only while our app is front and the
-  tweak is on; elsewhere they return the stock value.
-* The old monolithic implementation is preserved at tag `archive/v0-monolith`.
+发布构建默认关闭 `capture` 等调试深链，所以部署后的自动截图可能只给出非致命警告。
+完整功能、异常与真机场景见 [MANUAL-TEST.md](MANUAL-TEST.md)。
+
+## 当前约束
+
+- 协议帧布局没有改动；新增的是读取上限、超时、会话归属和错误返回规则。
+- 服务端限制连接数、ASR 并发、单次录音时长与 PCM 总量，慢客户端会被断开。
+- 调试深链、自动截图只在 Debug 构建存在；正式包只保留普通打开与设置入口。
+- 桌面与 iOS 的关键并发路径有单元/集成测试；AudioQueue、麦克风、剪贴板格式、
+  SpringBoard 按键和真机音频中断仍需按 `MANUAL-TEST.md` 在真实设备上验收。

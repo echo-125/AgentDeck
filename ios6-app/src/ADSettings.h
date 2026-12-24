@@ -54,6 +54,18 @@ extern NSString *const ADTweakOffPath;
 NSDictionary *ADLoadPrefs(void);
 void ADSavePrefs(NSDictionary *prefs);
 
+/// Merges only `changes` into the latest on-disk configuration. Keys that other
+/// components maintain (for example the stable `deviceId` written by
+/// ADNetClient) are preserved, so a settings screen that was opened before an
+/// external change cannot overwrite it on exit.
+void ADMergePrefs(NSDictionary *changes);
+
+/// Returns the stable device identity stored in the shared plist, generating
+/// and persisting one on first use. Persisting it is bookkeeping, not a user
+/// setting: this never posts `ADNotifySettingsChanged` and never touches the
+/// other keys in the file. Safe to call from any thread.
+NSString *ADEnsureDeviceId(void);
+
 /// Defaults for keys the user has never set.
 NSDictionary *ADDefaultPrefs(void);
 

@@ -38,11 +38,52 @@ impl Record {
         let secs = self
             .at
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+        let secs = add_local_offset(secs);
+        let day = secs.rem_euclid(86_400);
+        let (h, m, s) = (day / 3600, (day / 60) % 60, day % 60);
         format!("{h:02}:{m:02}:{s:02}")
     }
+}
+
+/// Adds the machine's local UTC offset (including the current DST state) to a
+/// Unix timestamp. `SystemTime` is UTC, and the history column is meant to show
+/// the wall-clock time the user recognizes.
+#[cfg(windows)]
+fn add_local_offset(utc_secs: i64) -> i64 {
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+
+    let local = unsafe { GetLocalTime() };
+    let utc = unsafe { GetSystemTime() };
+    // The two samples are taken back to back and can straddle a second
+    // boundary; timezone offsets are whole minutes, so round to the nearest
+    // minute and the one-second skew cannot leak into the label.
+    let raw = systemtime_secs(&local) - systemtime_secs(&utc);
+    let offset = (raw + 30).div_euclid(60) * 60;
+    utc_secs + offset
+}
+
+#[cfg(not(windows))]
+fn add_local_offset(utc_secs: i64) -> i64 {
+    utc_secs
+}
+
+#[cfg(windows)]
+fn systemtime_secs(t: &windows::Win32::Foundation::SYSTEMTIME) -> i64 {
+    let days = days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64);
+    days * 86_400 + t.wHour as i64 * 3600 + t.wMinute as i64 * 60 + t.wSecond as i64
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 pub struct Store {
@@ -52,7 +93,10 @@ pub struct Store {
 
 impl Store {
     pub fn new() -> Self {
-        Store { inner: Mutex::new(Vec::new()), next_id: Mutex::new(1) }
+        Store {
+            inner: Mutex::new(Vec::new()),
+            next_id: Mutex::new(1),
+        }
     }
 
     /// Newest first. Returns the assigned id.
@@ -78,6 +122,26 @@ impl Store {
             .iter()
             .find(|r| r.id == id)
             .cloned()
+    }
+
+    /// Id of the record at `index` (newest-first order, matching the history
+    /// list rows) without cloning its audio buffer.
+    pub fn id_at(&self, index: usize) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index)
+            .map(|r| r.id)
+    }
+
+    /// Transcript at `index` (newest-first order), for syncing the editor when
+    /// a history row is selected. Avoids cloning the whole list with its PCM.
+    pub fn text_at(&self, index: usize) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index)
+            .map(|r| r.text.clone())
     }
 
     /// Edits the transcript a human corrected. This is what makes a record
@@ -134,7 +198,8 @@ pub fn export_samples(dir: &Path, records: &[Record]) -> Result<ExportReport, St
     for (i, rec) in usable.iter().enumerate() {
         let name = format!("{:04}.wav", i + 1);
         let path = wav_dir.join(&name);
-        std::fs::write(&path, rec.wav()).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+        std::fs::write(&path, rec.wav())
+            .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
 
         let rel = format!("wav/{name}");
         let json = serde_json::json!({
@@ -170,6 +235,21 @@ pub fn export_samples(dir: &Path, records: &[Record]) -> Result<ExportReport, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "store-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn rec(text: &str) -> Record {
         Record {
@@ -231,13 +311,51 @@ mod tests {
 
     #[test]
     fn time_label_is_wall_clock() {
-        assert_eq!(rec("x").time_label(), "01:01:01");
+        // 3661 s after the epoch is 01:01:01 UTC. The label must differ from
+        // that only by the machine's UTC offset, a whole number of minutes.
+        let label = rec("x").time_label();
+        let parts: Vec<i64> = label.split(':').map(|p| p.parse().unwrap()).collect();
+        assert_eq!(parts.len(), 3, "unexpected clock format {label}");
+        assert!(
+            parts[0] < 24 && parts[1] < 60 && parts[2] < 60,
+            "label {label}"
+        );
+        let shown = parts[0] * 3600 + parts[1] * 60 + parts[2];
+        let delta = shown - 3661;
+        assert_eq!(
+            delta % 60,
+            0,
+            "label {label} is not a whole-minute offset from UTC"
+        );
+        assert!(delta.abs() <= 14 * 3600, "label {label} is out of range");
+    }
+
+    #[test]
+    fn days_from_civil_counts_leap_years_and_epoch() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1970, 1, 2), 1);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(
+            days_from_civil(2026, 12, 24) - days_from_civil(2026, 12, 23),
+            1
+        );
+    }
+
+    #[test]
+    fn index_lookups_do_not_need_the_audio() {
+        let s = Store::new();
+        let a = s.add(rec("first"));
+        let b = s.add(rec("second"));
+        assert_eq!(s.id_at(0), Some(b));
+        assert_eq!(s.id_at(1), Some(a));
+        assert_eq!(s.text_at(0).as_deref(), Some("second"));
+        assert_eq!(s.id_at(9), None);
+        assert_eq!(s.text_at(9), None);
     }
 
     #[test]
     fn export_writes_wavs_and_both_metadata_files() {
-        let dir = std::env::temp_dir().join("agentdeck-ime-export-test");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = test_dir("export");
         let records = vec![rec("帮我编译这个项目"), rec("cargo build")];
         let report = export_samples(&dir, &records).unwrap();
         assert_eq!(report.samples, 2);
@@ -260,8 +378,7 @@ mod tests {
 
     #[test]
     fn export_skips_empty_transcripts_and_refuses_when_nothing_is_left() {
-        let dir = std::env::temp_dir().join("agentdeck-ime-export-empty");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = test_dir("export-empty");
         let mut blank = rec("   ");
         blank.text = "   ".into();
         assert!(export_samples(&dir, &[blank]).is_err());
@@ -269,8 +386,7 @@ mod tests {
 
     #[test]
     fn export_flattens_tabs_so_the_tsv_stays_parseable() {
-        let dir = std::env::temp_dir().join("agentdeck-ime-export-tabs");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = test_dir("export-tabs");
         let report = export_samples(&dir, &[rec("a\tb\nc")]).unwrap();
         let tsv = std::fs::read_to_string(&report.tsv).unwrap();
         assert_eq!(tsv.lines().count(), 2);

@@ -6,6 +6,8 @@
 
 use agentdeck_ime::{config, engine, net, state, ui, win};
 
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::MessageBoxW;
 
 use crate::state::AppState;
@@ -26,19 +28,31 @@ fn fatal(title: &str, body: &str) {
     }
 }
 
+/// Owns the single-instance mutex for as long as the app is alive and closes
+/// the kernel handle on every return path (including "already running").
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// A single named mutex keeps a second instance from fighting over the port and
 /// the tray icon.
-fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::System::Threading::CreateMutexW;
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     let name = win::wide("Local\\AgentDeckIME.SingleInstance");
     unsafe {
         let handle = CreateMutexW(None, true, win::pcwstr(&name)).ok()?;
-        if windows::Win32::Foundation::GetLastError()
-            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
-        {
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // This process does not own the mutex; close the handle it opened
+            // so a rejected second launch does not leak it.
+            let _ = CloseHandle(handle);
             return None;
         }
-        Some(handle)
+        Some(SingleInstanceGuard(handle))
     }
 }
 
@@ -47,15 +61,19 @@ fn main() {
     ui::main_window::init_common_controls();
 
     let Some(_guard) = acquire_single_instance() else {
-        fatal("AgentDeck 语音输入法", "已经有一个实例在运行（看系统托盘）。");
+        fatal(
+            "AgentDeck 语音输入法",
+            "已经有一个实例在运行（看系统托盘）。",
+        );
         return;
     };
 
-    let (cfg, cfg_err) = config::Config::load(&config::Config::config_path());
+    let config_path = config::Config::config_path();
+    let (cfg, cfg_err) = config::Config::load(&config_path);
     // Write the file on first run so every knob is discoverable and editable
     // without having to change something in the GUI first.
-    if !config::Config::config_path().exists() {
-        let _ = cfg.save(&config::Config::config_path());
+    if !config_path.exists() {
+        let _ = cfg.save(&config_path);
     }
     let engine = ui::main_window::make_engine(cfg.whisper_port);
     let state = AppState::new(cfg.clone(), engine.clone(), cfg_err);
@@ -69,20 +87,37 @@ fn main() {
     // first paint.
     if cfg.autostart_engine {
         let st = state.clone();
+        let engine = engine.clone();
         std::thread::spawn(move || {
             let cfg = st.config();
             let dir = std::path::PathBuf::from(&cfg.model_dir);
-            let Ok(models) = engine::scan_models(&dir) else {
-                return;
+            let models = match engine::scan_models(&dir) {
+                Ok(models) => models,
+                Err(e) => {
+                    engine.note_error(e);
+                    st.notify(state::Notify::Status);
+                    return;
+                }
             };
-            let Some(name) = engine::pick_default(&models) else {
-                return;
-            };
-            let Some(model) = models.into_iter().find(|m| m.name == name) else {
-                return;
+            // Respect an explicitly configured `asr.model`; only an empty
+            // setting falls back to the automatic "turbo / largest" pick.
+            let model = match engine::select_model(&models, &cfg.asr.model) {
+                Ok(Some(model)) => model,
+                Ok(None) => {
+                    engine.note_error(format!("模型目录里没有可用的 ASR 模型: {}", dir.display()));
+                    st.notify(state::Notify::Status);
+                    return;
+                }
+                Err(e) => {
+                    engine.note_error(e);
+                    st.notify(state::Notify::Status);
+                    return;
+                }
             };
             let exe = std::path::PathBuf::from(&cfg.whisper_exe);
-            if engine.start(&exe, &model, &cfg.asr).is_ok() {
+            if let Err(e) = engine.start(&exe, &model, &cfg.asr) {
+                engine.note_error(e);
+            } else {
                 let _ = engine.wait_ready(std::time::Duration::from_secs(120));
             }
             st.notify(state::Notify::Status);

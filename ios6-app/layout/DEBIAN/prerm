@@ -2,6 +2,15 @@
 # Remove the /Applications symlink so uninstalling does not leave a dangling
 # icon behind. The real bundle under /var/mobile/LegacyApps is removed by dpkg.
 set -e
+case "${1:-remove}" in
+    remove|purge)
+        ;;
+    *)
+        # dpkg invokes prerm upgrade/deconfigure before replacing the bundle.
+        # Leave the launcher and icon alone until the old package is removed.
+        exit 0
+        ;;
+esac
 if [ -L /Applications/AgentDeck.app ]; then
     rm -f /Applications/AgentDeck.app
 fi

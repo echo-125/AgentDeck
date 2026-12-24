@@ -28,8 +28,23 @@ pub enum Notify {
     Level = 4,
 }
 
+/// Identifies one accepted TCP connection. This is deliberately separate from
+/// [`DeviceSession::device_id`]: a reconnecting device keeps its `device_id`
+/// and session slot, but the old connection must never be able to mutate or
+/// delete the slot that the new connection now owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConnectionId(pub u64);
+
+impl std::fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSession {
+    /// The connection that currently owns this session slot.
+    pub connection_id: ConnectionId,
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
@@ -122,6 +137,10 @@ impl Toggles {
 
 pub struct AppState {
     pub config: Mutex<Config>,
+    /// Serializes whole read-modify-save cycles without holding the in-memory
+    /// config lock during disk I/O. Readers can keep taking snapshots while a
+    /// settings save is in progress.
+    config_mutation: Mutex<()>,
     pub store: Store,
     pub engine: Arc<EngineManager>,
     pub devices: Mutex<HashMap<String, DeviceSession>>,
@@ -142,6 +161,7 @@ impl AppState {
         let toggles = Toggles::new(&cfg);
         Arc::new(AppState {
             config: Mutex::new(cfg),
+            config_mutation: Mutex::new(()),
             store: Store::new(),
             engine,
             devices: Mutex::new(HashMap::new()),
@@ -155,22 +175,34 @@ impl AppState {
     }
 
     pub fn config(&self) -> Config {
-        self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_config(&self, cfg: Config) -> Result<(), String> {
+        let _mutation = self
+            .config_mutation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sanitized = cfg.sanitized();
         let path = Config::config_path();
-        cfg.save(&path)?;
-        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+        sanitized.save(&path)?;
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = sanitized;
         Ok(())
     }
 
     pub fn mutate_config(&self, f: impl FnOnce(&mut Config)) -> Result<(), String> {
-        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = cfg.clone();
+        let _mutation = self
+            .config_mutation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = self.config();
         f(&mut next);
-        next.save(&Config::config_path())?;
-        *cfg = next;
+        let sanitized = next.sanitized();
+        sanitized.save(&Config::config_path())?;
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = sanitized;
         Ok(())
     }
 
@@ -186,22 +218,81 @@ impl AppState {
         }
     }
 
-    pub fn upsert_device(&self, session: DeviceSession) {
+    /// Inserts or replaces a session slot keyed by `device_id`.
+    ///
+    /// Returns the previous owner's [`ConnectionId`] when the slot was held by
+    /// a *different* connection, so the caller can kick that old connection.
+    /// Re-registering from the same connection returns `None`.
+    pub fn replace_device(&self, session: DeviceSession) -> Option<ConnectionId> {
+        let new_conn = session.connection_id;
         let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(session.device_id.clone(), session);
+        let previous = map.insert(session.device_id.clone(), session);
+        previous
+            .map(|old| old.connection_id)
+            .filter(|old_conn| *old_conn != new_conn)
     }
 
+    /// Compatibility wrapper for callers that only need to insert a session.
+    pub fn upsert_device(&self, session: DeviceSession) {
+        let _ = self.replace_device(session);
+    }
+
+    /// Updates `last_seen` / `recording` for the slot identified by `id`,
+    /// without checking connection ownership. Kept for UI and older callers.
+    ///
+    /// The utterance counter only advances on a real `recording: true -> false`
+    /// transition; an idle `Some(false)` (for example a stray empty `STOP`) is
+    /// not an utterance.
     pub fn touch_device(&self, id: &str, recording: Option<bool>) {
         let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(d) = map.get_mut(id) {
             d.last_seen = Instant::now();
             if let Some(rec) = recording {
+                let was_recording = d.recording;
                 d.recording = rec;
-                if !rec {
+                if was_recording && !rec {
                     d.utterances += 1;
                 }
             }
         }
+    }
+
+    /// Connection-aware variant of [`AppState::touch_device`]. Returns `false`
+    /// when the slot no longer belongs to `conn`, in which case nothing is
+    /// modified.
+    pub fn touch_connection(&self, conn: ConnectionId, id: &str, recording: Option<bool>) -> bool {
+        let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(d) = map.get_mut(id) else {
+            return false;
+        };
+        if d.connection_id != conn {
+            return false;
+        }
+        d.last_seen = Instant::now();
+        if let Some(rec) = recording {
+            let was_recording = d.recording;
+            d.recording = rec;
+            if was_recording && !rec {
+                d.utterances += 1;
+            }
+        }
+        true
+    }
+
+    /// Marks the slot owned by `conn` as not recording without counting an
+    /// utterance. Used when an utterance is rejected before ASR (empty audio,
+    /// size limit, or a second stop while one is already in flight).
+    pub fn clear_recording(&self, conn: ConnectionId, id: &str) -> bool {
+        let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(d) = map.get_mut(id) else {
+            return false;
+        };
+        if d.connection_id != conn {
+            return false;
+        }
+        d.recording = false;
+        d.last_seen = Instant::now();
+        true
     }
 
     pub fn remove_device(&self, id: &str) {
@@ -209,6 +300,19 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+    }
+
+    /// Removes the slot only when `conn` is still its owner. A kicked old
+    /// connection calling this after its replacement registered is a no-op,
+    /// so cleanup can never delete the new connection's slot.
+    pub fn remove_device_if_owned(&self, conn: ConnectionId, id: &str) -> bool {
+        let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(id).is_some_and(|d| d.connection_id == conn) {
+            map.remove(id);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_level(&self, rms: f32, phase: &str) {
@@ -243,7 +347,7 @@ impl AppState {
 
     /// Posts a repaint request. Safe to call before the window exists.
     pub fn notify(&self, tag: Notify) {
-        let raw = self.hwnd.load(Ordering::Relaxed);
+        let raw = self.hwnd.load(Ordering::Acquire);
         if raw == 0 {
             return;
         }
@@ -270,6 +374,7 @@ mod tests {
     fn session(id: &str, recording: bool) -> DeviceSession {
         let now = Instant::now();
         DeviceSession {
+            connection_id: ConnectionId(1),
             device_id: id.into(),
             device_name: format!("dev-{id}"),
             platform: "ios6".into(),
@@ -291,7 +396,11 @@ mod tests {
 
     #[test]
     fn toggles_start_from_the_config() {
-        let cfg = Config { auto_inject: false, auto_enter: true, ..Config::default() };
+        let cfg = Config {
+            auto_inject: false,
+            auto_enter: true,
+            ..Config::default()
+        };
         let t = Toggles::new(&cfg);
         assert!(!t.auto_inject());
         assert!(t.auto_enter());
@@ -393,5 +502,76 @@ mod tests {
         // An empty phase keeps the previous label.
         st.set_level(0.1, "");
         assert_eq!(st.level().phase, "录音中");
+    }
+
+    #[test]
+    fn idle_touch_without_recording_does_not_count_an_utterance() {
+        let st = state();
+        st.upsert_device(session("a", false));
+        st.touch_device("a", Some(false));
+        assert_eq!(st.device_snapshot().sessions[0].utterances, 0);
+        st.touch_device("a", Some(true));
+        st.touch_device("a", Some(false));
+        st.touch_device("a", Some(false));
+        assert_eq!(st.device_snapshot().sessions[0].utterances, 1);
+    }
+
+    #[test]
+    fn replacing_a_slot_reports_the_previous_connection() {
+        let st = state();
+        let mut first = session("a", false);
+        first.connection_id = ConnectionId(1);
+        assert_eq!(st.replace_device(first), None);
+        let mut second = session("a", false);
+        second.connection_id = ConnectionId(2);
+        assert_eq!(st.replace_device(second), Some(ConnectionId(1)));
+        let mut again = session("a", true);
+        again.connection_id = ConnectionId(2);
+        // Same connection re-registering (e.g. a late HELLO) is not a takeover.
+        assert_eq!(st.replace_device(again), None);
+        assert!(st.device_snapshot().sessions[0].recording);
+    }
+
+    #[test]
+    fn old_connection_cleanup_cannot_delete_the_new_slot() {
+        let st = state();
+        let mut first = session("a", false);
+        first.connection_id = ConnectionId(1);
+        st.upsert_device(first);
+        let mut second = session("a", false);
+        second.connection_id = ConnectionId(2);
+        second.device_name = "new".into();
+        st.upsert_device(second);
+
+        // The kicked connection tries to mutate and then remove "a".
+        assert!(!st.touch_connection(ConnectionId(1), "a", Some(true)));
+        assert!(!st.clear_recording(ConnectionId(1), "a"));
+        assert!(!st.remove_device_if_owned(ConnectionId(1), "a"));
+        let snap = st.device_snapshot();
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].connection_id, ConnectionId(2));
+        assert_eq!(snap.sessions[0].device_name, "new");
+
+        // The owner can still update and remove it.
+        assert!(st.touch_connection(ConnectionId(2), "a", Some(true)));
+        assert!(st.clear_recording(ConnectionId(2), "a"));
+        assert_eq!(st.device_snapshot().sessions[0].utterances, 0);
+        assert!(st.remove_device_if_owned(ConnectionId(2), "a"));
+        assert!(st.device_snapshot().sessions.is_empty());
+    }
+
+    #[test]
+    fn connection_aware_touch_counts_only_real_transitions() {
+        let st = state();
+        let mut s = session("a", false);
+        s.connection_id = ConnectionId(9);
+        st.upsert_device(s);
+        assert!(st.touch_connection(ConnectionId(9), "a", Some(false)));
+        assert_eq!(st.device_snapshot().sessions[0].utterances, 0);
+        assert!(st.touch_connection(ConnectionId(9), "a", Some(true)));
+        assert!(st.touch_connection(ConnectionId(9), "a", Some(false)));
+        assert_eq!(st.device_snapshot().sessions[0].utterances, 1);
+        assert!(st.touch_connection(ConnectionId(9), "a", None));
+        assert_eq!(st.device_snapshot().sessions[0].utterances, 1);
     }
 }

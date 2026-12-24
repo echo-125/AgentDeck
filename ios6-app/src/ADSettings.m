@@ -1,6 +1,8 @@
 #import "ADSettings.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <sys/stat.h>
+#import <pthread.h>
+#import <stdlib.h>
 
 NSString *const ADPrefsSuite = @"com.he2000.agentdeck";
 
@@ -43,6 +45,17 @@ NSString *ADPrefsFilePath(void) {
     return ADPrefsPath;
 }
 
+/// Serialises every in-process read/modify/write of the shared plist. A
+/// recursive lock is used because the helpers below call each other.
+static NSRecursiveLock *ADPrefsLock(void) {
+    static NSRecursiveLock *lock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [[NSRecursiveLock alloc] init];
+    });
+    return lock;
+}
+
 NSDictionary *ADDefaultPrefs(void) {
     return @{
         ADKeyPCHost: ADDefaultHost,
@@ -57,35 +70,109 @@ NSDictionary *ADDefaultPrefs(void) {
     };
 }
 
-NSDictionary *ADLoadPrefs(void) {
-    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:ADDefaultPrefs()];
+/// Reads only what is actually on disk (defaults are not filled in).
+static NSDictionary *ADReadSavedPrefsLocked(void) {
     NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:ADPrefsPath];
-    if ([saved isKindOfClass:[NSDictionary class]]) {
-        for (NSString *key in [out allKeys]) {
-            id value = [saved objectForKey:key];
-            if (value != nil && value != [NSNull null]) {
-                [out setObject:value forKey:key];
-            }
-        }
-    }
-    return out;
+    if (![saved isKindOfClass:[NSDictionary class]]) return nil;
+    return saved;
 }
 
-void ADSavePrefs(NSDictionary *prefs) {
+/// Writes `prefs` as the whole file. Must be called with ADPrefsLock held.
+/// `notify` is NO for internal bookkeeping such as the device identity.
+static BOOL ADWritePrefsLocked(NSDictionary *prefs, BOOL notify) {
+    if (![prefs isKindOfClass:[NSDictionary class]]) return NO;
     NSString *dir = [ADPrefsPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES
                                                attributes:nil
                                                     error:NULL];
-    [prefs writeToFile:ADPrefsPath atomically:YES];
+    BOOL ok = [prefs writeToFile:ADPrefsPath atomically:YES];
+    if (!ok) return NO;
     // Both processes run as users that can read the file, but the app may have
     // created it with a restrictive umask.
     chmod([ADPrefsPath fileSystemRepresentation], 0644);
 
-    // Tell the tweak (a different process) that it should re-read.
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                         (__bridge CFStringRef)ADNotifySettingsChanged,
-                                         NULL, NULL, true);
+    if (notify) {
+        // Tell the tweak (a different process) that it should re-read.
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)ADNotifySettingsChanged,
+                                             NULL, NULL, true);
+    }
+    return YES;
+}
+
+NSDictionary *ADLoadPrefs(void) {
+    [ADPrefsLock() lock];
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:ADDefaultPrefs()];
+    NSDictionary *saved = ADReadSavedPrefsLocked();
+    // Merge everything that is on disk, not only the keys with defaults:
+    // `deviceId` (and any future key) must survive a settings save.
+    for (id key in saved) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        id value = [saved objectForKey:key];
+        if (value != nil && ![value isKindOfClass:[NSNull class]]) {
+            [out setObject:value forKey:key];
+        }
+    }
+    NSDictionary *result = [out copy];
+    [ADPrefsLock() unlock];
+    return result;
+}
+
+void ADSavePrefs(NSDictionary *prefs) {
+    if (![prefs isKindOfClass:[NSDictionary class]]) return;
+    [ADPrefsLock() lock];
+    ADWritePrefsLocked(prefs, YES);
+    [ADPrefsLock() unlock];
+}
+
+void ADMergePrefs(NSDictionary *changes) {
+    if (![changes isKindOfClass:[NSDictionary class]] || changes.count == 0) return;
+    [ADPrefsLock() lock];
+    // Start from the latest on-disk state (including keys we do not know
+    // about), then apply only what the caller actually changed.
+    NSDictionary *latest = ADLoadPrefs();
+    NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:latest];
+    for (id key in changes) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        id value = [changes objectForKey:key];
+        if (value != nil && ![value isKindOfClass:[NSNull class]]) {
+            [merged setObject:value forKey:key];
+        }
+    }
+    ADWritePrefsLocked(merged, YES);
+    [ADPrefsLock() unlock];
+}
+
+NSString *ADEnsureDeviceId(void) {
+    static NSString *cached = nil;
+    [ADPrefsLock() lock];
+    if (cached != nil && cached.length > 0) {
+        NSString *result = cached;
+        [ADPrefsLock() unlock];
+        return result;
+    }
+    NSDictionary *saved = ADReadSavedPrefsLocked();
+    id existing = [saved objectForKey:@"deviceId"];
+    if ([existing isKindOfClass:[NSString class]] && [(NSString *)existing length] > 0) {
+        cached = [existing copy];
+        NSString *result = cached;
+        [ADPrefsLock() unlock];
+        return result;
+    }
+    NSString *generated = [NSString stringWithFormat:@"iphone4s-%08x",
+                           (unsigned)(arc4random() & 0xFFFFFFFF)];
+    // Preserve every other key that is already in the file; fill in defaults
+    // only in memory, never in the file.
+    NSMutableDictionary *raw = saved ? [NSMutableDictionary dictionaryWithDictionary:saved]
+                                     : [NSMutableDictionary dictionary];
+    [raw setObject:generated forKey:@"deviceId"];
+    // Bookkeeping must not look like a user setting change: no Darwin post.
+    ADWritePrefsLocked(raw, NO);
+    cached = generated;
+    NSString *result = cached;
+    [ADPrefsLock() unlock];
+    return result;
 }
 
 ADSettingsSnapshot ADReadSettingsSnapshot(void) {
@@ -127,10 +214,29 @@ NSString *ADSanitizeDeviceName(NSString *name) {
     NSString *trimmed = [name stringByTrimmingCharactersInSet:
                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0) return ADDefaultDeviceName;
-    // The protocol caps this at 128 bytes; clip here so the handshake cannot be
-    // rejected for length.
-    if (trimmed.length > 64) trimmed = [trimmed substringToIndex:64];
-    return trimmed;
+    // The wire format caps the name at 128 UTF-8 *bytes* (and the server clips
+    // to 128 characters). Clipping by UTF-16 units either lets a Chinese name
+    // exceed the byte budget or splits a surrogate pair; walk composed
+    // character sequences and stop before the next one would overflow.
+    const NSUInteger maxBytes = 128;
+    if ([trimmed lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= maxBytes) return trimmed;
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger used = 0;
+    NSUInteger idx = 0;
+    while (idx < trimmed.length) {
+        NSRange r = [trimmed rangeOfComposedCharacterSequenceAtIndex:idx];
+        if (r.length == 0) break;
+        NSString *ch = [trimmed substringWithRange:r];
+        NSUInteger bytes = [ch lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (bytes == 0) bytes = 1; // un-encodable units: count conservatively
+        if (used + bytes > maxBytes) break;
+        [out appendString:ch];
+        used += bytes;
+        idx = NSMaxRange(r);
+    }
+    // A name consisting solely of over-long clusters falls back to the default.
+    if (out.length == 0) return ADDefaultDeviceName;
+    return out;
 }
 
 ADTriggerMode ADSanitizeTriggerMode(NSInteger mode) {

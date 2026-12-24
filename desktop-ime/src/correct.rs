@@ -15,7 +15,10 @@ pub struct TermRule {
 
 impl TermRule {
     pub fn new(from: impl Into<String>, to: impl Into<String>) -> Self {
-        TermRule { from: from.into(), to: to.into() }
+        TermRule {
+            from: from.into(),
+            to: to.into(),
+        }
     }
 }
 
@@ -56,45 +59,94 @@ pub fn default_rules() -> Vec<TermRule> {
     .collect()
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_word_char(c: char) -> bool {
+    // Keep the original identifier-like boundary rule: only ASCII letters,
+    // digits and `_` glue a term together. CJK text often has no spaces around
+    // English technical terms, so those must still act as boundaries.
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Lowercase `s` character by character. Unlike `str::to_lowercase` on the
+/// whole string this is independent of surrounding context, so every
+/// lowercase character can be attributed to exactly one original `char`.
+fn lowercase_chars(s: &str) -> Vec<char> {
+    s.chars().flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Lowercase chars that are the same letter despite contextual final-form
+/// variants (Greek final sigma `ς` vs `σ`).
+fn same_lowercase(a: char, b: char) -> bool {
+    a == b || (a == 'ς' && b == 'σ') || (a == 'σ' && b == 'ς')
+}
+
+/// Tries to match `needle_lower` at the char boundary `start` of `haystack`.
+/// Returns the byte index just past the match in the *original* string.
+///
+/// A single original char may lowercase to several chars (for example `İ`),
+/// and the needle may contain such chars too. We therefore consume whole
+/// original chars and only accept a match at a boundary between original
+/// chars; byte slices of the original string are only ever taken at those
+/// boundaries.
+fn match_at(haystack: &str, start: usize, needle_lower: &[char]) -> Option<usize> {
+    let tail = haystack.get(start..)?;
+    let mut matched = 0usize;
+    for (offset, ch) in tail.char_indices() {
+        for lc in ch.to_lowercase() {
+            if matched >= needle_lower.len() || !same_lowercase(needle_lower[matched], lc) {
+                return None;
+            }
+            matched += 1;
+        }
+        let end = start + offset + ch.len_utf8();
+        if matched == needle_lower.len() {
+            return Some(end);
+        }
+    }
+    None
 }
 
 /// Case-insensitive whole-word replacement.
 ///
 /// Implemented by hand instead of via a regex crate so the release binary stays
-/// a single small executable with no extra dependency weight.
+/// a single small executable with no extra dependency weight. All indexing is
+/// done on `char` boundaries, and lowercase length changes do not degrade into
+/// a case-sensitive or boundary-ignoring fallback.
 fn replace_whole_word(haystack: &str, needle: &str, to: &str) -> String {
-    if needle.is_empty() {
+    if needle.is_empty() || haystack.is_empty() {
         return haystack.to_string();
     }
-    let hay = haystack.as_bytes();
-    let ndl = needle.as_bytes();
-    let lower_hay = haystack.to_lowercase();
-    let lower = lower_hay.as_bytes();
-    // `to_lowercase` can change byte length for non-ASCII; only run the byte
-    // scan when it did not, and fall back to a plain contains-check otherwise.
-    if lower.len() != hay.len() {
-        return haystack.replace(needle, to);
+    let needle_lower = lowercase_chars(needle);
+    if needle_lower.is_empty() {
+        return haystack.to_string();
     }
 
     let mut out = String::with_capacity(haystack.len());
-    let mut i = 0usize;
     let mut copied = 0usize;
-    while i + ndl.len() <= lower.len() {
-        if &lower[i..i + ndl.len()] == ndl {
-            let before_ok = i == 0 || !is_word_byte(hay[i - 1]);
-            let after = i + ndl.len();
-            let after_ok = after >= hay.len() || !is_word_byte(hay[after]);
-            if before_ok && after_ok {
-                out.push_str(&haystack[copied..i]);
-                out.push_str(to);
-                copied = after;
-                i = after;
-                continue;
+    let mut i = 0usize;
+    while i < haystack.len() {
+        // `i` is always a char boundary here.
+        let before_ok = haystack[..i]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !is_word_char(c));
+        if before_ok {
+            if let Some(end) = match_at(haystack, i, &needle_lower) {
+                let after_ok = haystack[end..]
+                    .chars()
+                    .next()
+                    .map_or(true, |c| !is_word_char(c));
+                if after_ok {
+                    out.push_str(&haystack[copied..i]);
+                    out.push_str(to);
+                    copied = end;
+                    i = end;
+                    continue;
+                }
             }
         }
-        i += 1;
+        // Advance by exactly one whole char.
+        let step = haystack[i..].chars().next().map_or(1, |c| c.len_utf8());
+        i += step;
     }
     out.push_str(&haystack[copied..]);
     out
@@ -154,12 +206,18 @@ mod tests {
 
     #[test]
     fn misheard_product_name_is_fixed() {
-        assert_eq!(correct("帮我用 cloud code 跑一下", &rules()), "帮我用 Claude Code 跑一下");
+        assert_eq!(
+            correct("帮我用 cloud code 跑一下", &rules()),
+            "帮我用 Claude Code 跑一下"
+        );
     }
 
     #[test]
     fn correction_is_case_insensitive() {
-        assert_eq!(correct("CLOUD CODE and Claude Code", &rules()), "Claude Code and Claude Code");
+        assert_eq!(
+            correct("CLOUD CODE and Claude Code", &rules()),
+            "Claude Code and Claude Code"
+        );
     }
 
     #[test]
@@ -177,7 +235,10 @@ mod tests {
 
     #[test]
     fn commands_keep_their_lower_case_spelling() {
-        assert_eq!(correct("运行 Cargo Build 然后 Git Commit", &rules()), "运行 cargo build 然后 git commit");
+        assert_eq!(
+            correct("运行 Cargo Build 然后 Git Commit", &rules()),
+            "运行 cargo build 然后 git commit"
+        );
     }
 
     #[test]
@@ -192,7 +253,8 @@ mod tests {
 
     #[test]
     fn rules_parse_from_the_editor_format() {
-        let parsed = parse_rules("# comment\n\ncloud code => Claude Code\n broken line \n=> nothing\n");
+        let parsed =
+            parse_rules("# comment\n\ncloud code => Claude Code\n broken line \n=> nothing\n");
         assert_eq!(parsed, vec![TermRule::new("cloud code", "Claude Code")]);
     }
 
@@ -227,5 +289,63 @@ mod tests {
         let out = correct("请说 codex 的中文名", &rules());
         assert!(out.contains("Codex"));
         assert!(out.contains("请说"));
+    }
+
+    #[test]
+    fn uppercase_rule_spelling_is_matched_case_insensitively() {
+        let custom = vec![TermRule::new("CLOUD CODE", "Claude Code")];
+        assert_eq!(
+            correct("帮我用 cloud code 跑一下", &custom),
+            "帮我用 Claude Code 跑一下"
+        );
+        assert_eq!(
+            correct("帮我用 Cloud Code 跑一下", &custom),
+            "帮我用 Claude Code 跑一下"
+        );
+        assert_eq!(correct("CLOUD CODE", &custom), "Claude Code");
+    }
+
+    #[test]
+    fn unicode_neighbours_and_uppercase_terms_are_safe() {
+        // Non-ASCII neighbours are not ASCII word chars, so the term boundary
+        // applies; byte slicing must stay on char boundaries.
+        assert_eq!(correct("用CODEX写代码", &rules()), "用Codex写代码");
+        assert_eq!(correct("“codex”", &rules()), "“Codex”");
+        assert_eq!(correct("é codex ü", &rules()), "é Codex ü");
+        assert_eq!(correct("İSTANBUL 的 codex", &rules()), "İSTANBUL 的 Codex");
+    }
+
+    #[test]
+    fn lowercase_length_expansion_in_needle_and_haystack_is_safe() {
+        // 'İ'.to_lowercase() is "i" + U+0307 (two chars, three UTF-8 bytes).
+        // The match must map the expanded lowercase stream back to the original
+        // char boundaries instead of slicing the original at lowercase offsets.
+        let custom = vec![TermRule::new("İSTANBUL", "X")];
+        assert_eq!(correct("i\u{307}stanbul and more", &custom), "X and more");
+        assert_eq!(correct("İSTANBUL", &custom), "X");
+        assert_eq!(correct("İSTANBULX", &custom), "İSTANBULX");
+        assert_eq!(correct("xİSTANBUL", &custom), "xİSTANBUL");
+
+        // A length-changing character in the haystack before a normal term
+        // must not shift the scan off a char boundary.
+        assert_eq!(
+            correct("İİİ cloud code 完了", &rules()),
+            "İİİ Claude Code 完了"
+        );
+    }
+
+    #[test]
+    fn replacement_can_grow_or_shrink_without_panicking() {
+        let grow = vec![TermRule::new("ios", "iOS 操作系统")];
+        assert_eq!(correct("ios 和 ios", &grow), "iOS 操作系统 和 iOS 操作系统");
+        let shrink = vec![TermRule::new("Claude Code", "CC")];
+        assert_eq!(correct("Claude Code 好用", &shrink), "CC 好用");
+    }
+
+    #[test]
+    fn greek_final_sigma_matches_case_insensitively() {
+        let custom = vec![TermRule::new("ος", "X")];
+        assert_eq!(correct("ΟΣ", &custom), "X");
+        assert_eq!(correct("οσ", &custom), "X");
     }
 }

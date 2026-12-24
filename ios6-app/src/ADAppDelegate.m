@@ -39,9 +39,10 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 
 /// Deep links, so the settings screen can be opened without a tap.
 ///
-/// `agentdeck://` opens the main screen, `agentdeck://settings` pushes settings,
-/// and `agentdeck://capture` takes a screenshot. The last one exists so a
-/// headless deploy can verify the UI on a device with no touch-injection tool.
+/// `agentdeck://` opens the main screen and `agentdeck://settings` pushes
+/// settings. The debug-only verbs (`rec`, `nohaptic`, `mode*`, `capture`) are
+/// compiled out of release packages entirely: they mutate settings or start
+/// recording without any authentication and must never ship.
 - (BOOL)application:(UIApplication *)application
             openURL:(NSURL *)url
   sourceApplication:(NSString *)sourceApplication
@@ -58,6 +59,7 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
         }
         return YES;
     }
+#if AD_DEBUG
     if ([host hasPrefix:@"mode"]) {
         // `agentdeck://mode0|mode1|mode2` sets the trigger mode for checks.
         NSInteger mode = [[host substringFromIndex:4] integerValue];
@@ -86,6 +88,7 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
         }
         return YES;
     }
+#endif
     [nav popToRootViewControllerAnimated:NO];
     return YES;
 }

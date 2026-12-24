@@ -1,19 +1,42 @@
 //! Clipboard-backed injection at the caret.
 //!
-//! The sequence is: back up the clipboard text, write ours, focus-safe paste
-//! chord for the foreground app, wait, then put the original text back. The
+//! The sequence is: snapshot the whole clipboard, write ours, focus-safe paste
+//! chord for the foreground app, wait, then put every original format back. The
 //! restore step is what makes this feel like a native IME rather than a tool
 //! that eats the user's clipboard.
+//!
+//! Transaction rules:
+//! * One process-wide mutex wraps the entire snapshot → write → paste → restore
+//!   transaction, and is also shared by `write_text()` / `read_text()`, so two
+//!   recordings can never interleave their clipboard writes or pastes.
+//! * Every original clipboard format is copied before the clipboard is touched.
+//!   If any format cannot be saved, injection is refused and the clipboard is
+//!   left exactly as it was. If the clipboard cannot be opened at all, nothing
+//!   is overwritten and the failure is reported.
+//! * Before restoring, the clipboard sequence number must still be the one
+//!   produced by our write; if another program changed the clipboard meanwhile
+//!   we leave its new content alone and report `restored = false`.
 
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HGLOBAL, HWND, RECT};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, GlobalFree, SetLastError, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, RECT,
+};
+use windows::Win32::Graphics::Gdi::{
+    CopyEnhMetaFileW, DeleteEnhMetaFile, DeleteObject, GetMonitorInfoW, MonitorFromWindow, HBITMAP,
+    HENHMETAFILE, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -22,10 +45,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    CopyImage, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsZoomed, IMAGE_BITMAP, IMAGE_FLAGS,
 };
 
+pub const CF_TEXT: u32 = 1;
+pub const CF_BITMAP: u32 = 2;
+pub const CF_METAFILEPICT: u32 = 3;
+pub const CF_OEMTEXT: u32 = 7;
+pub const CF_DIB: u32 = 8;
+pub const CF_PALETTE: u32 = 9;
 pub const CF_UNICODETEXT: u32 = 13;
+pub const CF_ENHMETAFILE: u32 = 14;
+pub const CF_HDROP: u32 = 15;
+pub const CF_LOCALE: u32 = 16;
+pub const CF_DIBV5: u32 = 17;
 
 /// Window classes that look focused but silently swallow a paste. Pasting into
 /// the desktop reads to the user as "it worked but my text vanished".
@@ -60,7 +94,8 @@ pub struct InjectReport {
     pub delivered: bool,
     pub target_app: String,
     pub chord: Chord,
-    /// `true` only when the previous clipboard text was actually put back.
+    /// `true` only when the previous clipboard was actually put back (or was
+    /// never touched in the first place).
     pub restored: bool,
     pub note: String,
 }
@@ -78,12 +113,20 @@ impl InjectReport {
 
     pub fn summary(&self) -> String {
         if self.delivered {
-            format!(
+            let mut s = format!(
                 "已上屏 → {} ({}){}",
                 self.target_app,
                 self.chord.label(),
-                if self.restored { "，剪贴板已还原" } else { "，剪贴板未还原" }
-            )
+                if self.restored {
+                    "，剪贴板已还原"
+                } else {
+                    "，剪贴板未还原"
+                }
+            );
+            if !self.note.is_empty() {
+                s.push_str(&format!("（{}）", self.note));
+            }
+            s
         } else {
             format!("未上屏: {}", self.note)
         }
@@ -107,47 +150,49 @@ pub fn is_shell_surface(class: &str) -> bool {
     SHELL_CLASSES.iter().any(|c| class.starts_with(c))
 }
 
-/// True when the foreground window is the AgentDeck window itself. Pasting into
-/// our own controls would replace the transcript being reviewed, so the caller
-/// skips injection and leaves the text in the history list.
-///
-/// This checks the window *class*, not just the owning process: tests and any
-/// future helper in the same binary must still be able to receive a paste.
+// ---------------------------------------------------------------- foreground
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// Our own process has exactly two top-level surfaces that must never receive a
+/// paste: the main AgentDeck window and its `#32770` common dialogs (file
+/// pickers, message boxes). Other windows of the same test binary (such as the
+/// integration test's throwaway EDIT window) are deliberately still allowed.
+fn is_own_window_pid_class(pid: u32, class: &str) -> bool {
+    pid != 0
+        && pid == std::process::id()
+        && (class == crate::ui::main_window::CLASS_NAME || class == "#32770")
+}
+
+/// True when the foreground window is the AgentDeck window or one of its own
+/// `#32770` dialogs. Pasting into our own controls would replace the transcript
+/// being reviewed, so the caller skips injection and leaves the text in the
+/// history list.
 pub fn is_own_window() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
             return false;
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != std::process::id() {
-            return false;
-        }
-        let mut buf = [0u16; 256];
-        let n = GetClassNameW(hwnd, &mut buf);
-        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-        class == crate::ui::main_window::CLASS_NAME
+        let class = window_class(hwnd);
+        is_own_window_pid_class(window_pid(hwnd), &class)
     }
 }
 
-/// True when the foreground window covers its whole monitor without being
-/// maximised — borderless fullscreen, which is what games, video players and
-/// presentations use.
-///
-/// Pasting there is never what the user wanted: the chord either goes to the
-/// game or vanishes, and a stray `Ctrl+V` in a fullscreen app can trigger an
-/// in-game action. This is the same "don't blind-paste" rule as the desktop
-/// check, extended to the surface people actually sit in front of.
-pub fn is_fullscreen_surface() -> bool {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsZoomed,
-    };
+fn is_fullscreen_hwnd(hwnd: HWND) -> bool {
     unsafe {
-        let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() || IsZoomed(hwnd).as_bool() {
             return false;
         }
@@ -173,6 +218,17 @@ pub fn is_fullscreen_surface() -> bool {
     }
 }
 
+/// True when the foreground window covers its whole monitor without being
+/// maximised — borderless fullscreen, which is what games, video players and
+/// presentations use.
+pub fn is_fullscreen_surface() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    is_fullscreen_hwnd(hwnd)
+}
+
 /// Reads the foreground window's class name and owning executable.
 pub fn foreground_target() -> (String, String) {
     unsafe {
@@ -180,12 +236,8 @@ pub fn foreground_target() -> (String, String) {
         if hwnd.is_invalid() {
             return (String::new(), String::new());
         }
-        let mut buf = [0u16; 256];
-        let n = GetClassNameW(hwnd, &mut buf);
-        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let class = window_class(hwnd);
+        let pid = window_pid(hwnd);
         let exe = process_name(pid).unwrap_or_default();
         (class, exe)
     }
@@ -210,29 +262,81 @@ fn process_name(pid: u32) -> Option<String> {
             return None;
         }
         let full = String::from_utf16_lossy(&buf[..size as usize]);
-        Some(
-            full.rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(&full)
-                .to_string(),
-        )
+        Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+    }
+}
+
+/// Everything we need to know about the paste target, sampled once from one
+/// `GetForegroundWindow()` call so the shell/own/fullscreen guards and the
+/// executable/chord choice cannot disagree about which window is focused.
+struct Target {
+    hwnd: isize,
+    class: String,
+    exe: String,
+    own: bool,
+    shell: bool,
+    fullscreen: bool,
+}
+
+fn sample_target() -> Option<Target> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let class = window_class(hwnd);
+        let pid = window_pid(hwnd);
+        let exe = process_name(pid).unwrap_or_default();
+        if class.is_empty() && exe.is_empty() {
+            return None;
+        }
+        Some(Target {
+            hwnd: hwnd.0 as isize,
+            own: is_own_window_pid_class(pid, &class),
+            shell: is_shell_surface(&class),
+            fullscreen: is_fullscreen_hwnd(hwnd),
+            class,
+            exe,
+        })
+    }
+}
+
+impl Target {
+    /// A final identity check right before synthetic keystrokes: if focus moved
+    /// after the initial sample we cancel instead of pasting into a different
+    /// (possibly own/fullscreen) window. This does not re-run the classification.
+    fn still_foreground(&self) -> bool {
+        let now = unsafe { GetForegroundWindow() };
+        !now.is_invalid() && now.0 as isize == self.hwnd
     }
 }
 
 // ---------------------------------------------------------------- clipboard
 
-/// The clipboard content we displaced, so it can be put back.
+/// A lightweight view used by `read_text()` and the legacy integration tests.
+/// The full transaction backup lives in `ClipboardSnapshot` below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backup {
     Text(String),
-    /// Non-text content (image, files). We must not destroy it, so it stays.
+    /// Non-text content (image, files, ...).
     NonText,
     Empty,
 }
 
+/// The clipboard is one process-wide resource, and a delivery transaction spans
+/// several Win32 calls plus sleeps. Hold this lock for the entire transaction so
+/// concurrent captures cannot paste each other's text or restore each other's
+/// backup. Also taken by `write_text()` and `read_text()`.
+fn clipboard_mutex() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn clipboard_open(hwnd: HWND) -> bool {
     // Another process can hold the clipboard briefly; retry a few times rather
-    // than silently dropping the user's text.
+    // than silently dropping the user's clipboard.
     for _ in 0..8 {
         if unsafe { OpenClipboard(hwnd) }.is_ok() {
             return true;
@@ -242,38 +346,448 @@ fn clipboard_open(hwnd: HWND) -> bool {
     false
 }
 
+/// How a clipboard format's data is stored in the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatKind {
+    /// Handle to a `GMEM_MOVEABLE` block, copied byte-for-byte via `GlobalSize`.
+    HGlobal,
+    /// GDI bitmap handle, copied with `CopyImage`.
+    Bitmap,
+    /// GDI enhanced metafile handle, copied with `CopyEnhMetaFileW`.
+    EnhMetaFile,
+    /// We cannot make an independent lossless copy, so injection must abort
+    /// before the clipboard is overwritten.
+    Unsupported,
+}
+
+/// Classifies a standard or registered clipboard format by how its handle must
+/// be duplicated. Unknown/private/GDI-object formats are treated as
+/// unsupported: refusing to inject is always better than destroying them.
+fn format_kind(format: u32) -> FormatKind {
+    match format {
+        // Standard HGLOBAL-backed formats: text, OEM text, Unicode text,
+        // symbolic link/DIF/TIFF/RIFF/WAVE, DIB/DIBV5, file list (CF_HDROP),
+        // locale, and pen data.
+        CF_TEXT | 4 | 5 | 6 | CF_OEMTEXT | CF_DIB | 10 | 11 | 12 | CF_UNICODETEXT | CF_HDROP
+        | CF_LOCALE | CF_DIBV5 => FormatKind::HGlobal,
+        CF_BITMAP => FormatKind::Bitmap,
+        CF_ENHMETAFILE => FormatKind::EnhMetaFile,
+        // CF_METAFILEPICT / CF_PALETTE need format-specific deep copies we do
+        // not implement; owner-display, DSP, private and raw GDI-object formats
+        // cannot be duplicated generically.
+        CF_METAFILEPICT | CF_PALETTE | 0x80..=0x8F | 0x200..=0x2FF | 0x300..=0x3FF => {
+            FormatKind::Unsupported
+        }
+        // Registered (application-defined) formats are conventionally HGLOBAL
+        // blocks. GlobalSize/GlobalLock validate that assumption before copy.
+        f if f >= 0xC000 => FormatKind::HGlobal,
+        _ => FormatKind::Unsupported,
+    }
+}
+
+fn format_name(format: u32) -> String {
+    let standard = match format {
+        CF_TEXT => "CF_TEXT",
+        CF_BITMAP => "CF_BITMAP",
+        CF_METAFILEPICT => "CF_METAFILEPICT",
+        4 => "CF_SYLK",
+        5 => "CF_DIF",
+        6 => "CF_TIFF",
+        CF_OEMTEXT => "CF_OEMTEXT",
+        CF_DIB => "CF_DIB",
+        CF_PALETTE => "CF_PALETTE",
+        10 => "CF_PENDATA",
+        11 => "CF_RIFF",
+        12 => "CF_WAVE",
+        CF_UNICODETEXT => "CF_UNICODETEXT",
+        CF_ENHMETAFILE => "CF_ENHMETAFILE",
+        CF_HDROP => "CF_HDROP",
+        CF_LOCALE => "CF_LOCALE",
+        CF_DIBV5 => "CF_DIBV5",
+        _ => "",
+    };
+    if !standard.is_empty() {
+        return standard.to_string();
+    }
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClipboardFormatNameW(format, &mut buf) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        format!("格式 #{format}")
+    }
+}
+
+/// Maximum clipboard payload we are willing to copy. Larger data aborts
+/// injection before overwrite instead of risking an OOM in the small desktop app.
+const MAX_SAVED_FORMAT_BYTES: usize = 256 * 1024 * 1024;
+
+/// RAII owner of a `GMEM_MOVEABLE` allocation. `disarm()` is called only after
+/// `SetClipboardData` accepted the handle; every other path frees it.
+struct GlobalMem {
+    handle: HGLOBAL,
+    owned: bool,
+}
+
+impl GlobalMem {
+    fn alloc(bytes: &[u8]) -> Option<GlobalMem> {
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }.ok()?;
+        let mem = GlobalMem {
+            handle,
+            owned: true,
+        };
+        if bytes.is_empty() {
+            return Some(mem);
+        }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            // `mem` drops here and GlobalFree's the handle.
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            let _ = GlobalUnlock(handle);
+        }
+        Some(mem)
+    }
+
+    fn raw(&self) -> HGLOBAL {
+        self.handle
+    }
+
+    fn disarm(&mut self) {
+        self.owned = false;
+    }
+}
+
+impl Drop for GlobalMem {
+    fn drop(&mut self) {
+        if self.owned && !self.handle.is_invalid() {
+            unsafe {
+                let _ = GlobalFree(self.handle);
+            }
+        }
+    }
+}
+
+/// A copied clipboard payload, owned by us until it is transferred back to the
+/// clipboard by `SetClipboardData` (which takes ownership).
+enum SavedData {
+    Bytes(Vec<u8>),
+    Bitmap(HBITMAP),
+    EnhMetaFile(HENHMETAFILE),
+}
+
+impl Drop for SavedData {
+    fn drop(&mut self) {
+        match self {
+            SavedData::Bytes(_) => {}
+            SavedData::Bitmap(h) => {
+                if !h.0.is_null() {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(h.0));
+                    }
+                }
+            }
+            SavedData::EnhMetaFile(h) => {
+                if !h.0.is_null() {
+                    unsafe {
+                        let _ = DeleteEnhMetaFile(*h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SavedFormat {
+    format: u32,
+    data: SavedData,
+}
+
+/// Complete, restorable backup of every format that was on the clipboard.
+struct ClipboardSnapshot {
+    formats: Vec<SavedFormat>,
+    seq: u32,
+}
+
+fn snapshot_format(format: u32) -> Result<SavedData, String> {
+    let name = format_name(format);
+    match format_kind(format) {
+        FormatKind::HGlobal => {
+            let handle = unsafe { GetClipboardData(format) }
+                .map_err(|e| format!("读取剪贴板格式 {name} 失败: {e}"))?;
+            if handle.is_invalid() {
+                return Err(format!("剪贴板格式 {name} 返回空句柄"));
+            }
+            let hglobal = HGLOBAL(handle.0);
+            let size = unsafe { GlobalSize(hglobal) };
+            if size == 0 {
+                // GlobalSize returning 0 means this is not a plain HGLOBAL (or
+                // it is empty). We cannot safely duplicate it -> abort.
+                return Err(format!("剪贴板格式 {name} 不是可复制的 HGLOBAL 或内容为空"));
+            }
+            if size > MAX_SAVED_FORMAT_BYTES {
+                return Err(format!("剪贴板格式 {name} 数据过大（{size} 字节）"));
+            }
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                return Err(format!("无法锁定剪贴板格式 {name}"));
+            }
+            let mut bytes = vec![0u8; size];
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), size);
+                let _ = GlobalUnlock(hglobal);
+            }
+            Ok(SavedData::Bytes(bytes))
+        }
+        FormatKind::Bitmap => {
+            let handle = unsafe { GetClipboardData(format) }
+                .map_err(|e| format!("读取剪贴板位图失败: {e}"))?;
+            if handle.is_invalid() {
+                return Err("剪贴板位图句柄为空".into());
+            }
+            // CopyImage duplicates the bitmap; the clipboard-owned original
+            // stays in the clipboard until EmptyClipboard.
+            let copy = unsafe { CopyImage(handle, IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0)) }
+                .map_err(|e| format!("复制剪贴板位图失败: {e}"))?;
+            if copy.is_invalid() {
+                return Err("复制剪贴板位图失败".into());
+            }
+            Ok(SavedData::Bitmap(HBITMAP(copy.0)))
+        }
+        FormatKind::EnhMetaFile => {
+            let handle = unsafe { GetClipboardData(format) }
+                .map_err(|e| format!("读取剪贴板增强图元文件失败: {e}"))?;
+            if handle.is_invalid() {
+                return Err("剪贴板增强图元文件句柄为空".into());
+            }
+            let copy = unsafe { CopyEnhMetaFileW(HENHMETAFILE(handle.0), PCWSTR::null()) };
+            if copy.0.is_null() {
+                return Err("复制剪贴板增强图元文件失败".into());
+            }
+            Ok(SavedData::EnhMetaFile(copy))
+        }
+        FormatKind::Unsupported => Err(format!(
+            "剪贴板格式 {name} 不支持无损备份，为避免破坏原内容已在覆写前中止"
+        )),
+    }
+}
+
+/// Copies every format currently on the clipboard. Must be called while the
+/// clipboard is not already open. Any failure drops the partial snapshot
+/// (freeing duplicated GDI handles) and returns an error before overwrite.
+fn snapshot_clipboard(hwnd: HWND) -> Result<ClipboardSnapshot, String> {
+    if !clipboard_open(hwnd) {
+        return Err("无法打开剪贴板（可能被其他程序占用）".into());
+    }
+    let mut formats: Vec<SavedFormat> = Vec::new();
+    let result = (|| -> Result<(), String> {
+        let mut format = 0u32;
+        loop {
+            // EnumClipboardFormats returns 0 both at end-of-list and on error;
+            // reset LastError so we can tell "no more formats" from a failure.
+            unsafe {
+                SetLastError(ERROR_SUCCESS);
+            }
+            let next = unsafe { EnumClipboardFormats(format) };
+            if next == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_SUCCESS {
+                    return Err(format!("枚举剪贴板格式失败 (code {})", err.0));
+                }
+                break;
+            }
+            format = next;
+            let data = snapshot_format(format)?;
+            formats.push(SavedFormat { format, data });
+        }
+        Ok(())
+    })();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result?;
+    Ok(ClipboardSnapshot { formats, seq })
+}
+
+enum WriteOutcome {
+    Written(u32),
+    /// Another program changed the clipboard between snapshot and write.
+    Changed,
+    /// Clipboard could not be opened; nothing was changed.
+    OpenFailed,
+    /// Clipboard was opened and emptied, but writing our text failed.
+    WriteFailed,
+}
+
+/// Writes `text` as `CF_UNICODETEXT` and returns the clipboard sequence number
+/// observed while we still own the clipboard. Caller must hold the mutex and
+/// must not hold the clipboard open. If `expected_seq` is supplied and the
+/// clipboard changed before we opened it, nothing is overwritten.
+fn write_text_internal(hwnd: HWND, text: &str, expected_seq: Option<u32>) -> WriteOutcome {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut bytes = Vec::with_capacity(utf16.len() * 2);
+    for unit in &utf16 {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    // Allocate before touching the clipboard so an allocation failure leaves
+    // the current contents untouched; GlobalMem frees it on every error path.
+    let Some(mut mem) = GlobalMem::alloc(&bytes) else {
+        return WriteOutcome::OpenFailed;
+    };
+    if !clipboard_open(hwnd) {
+        return WriteOutcome::OpenFailed;
+    }
+    let mut outcome = WriteOutcome::WriteFailed;
+    unsafe {
+        if let Some(expected) = expected_seq {
+            if expected != 0 && GetClipboardSequenceNumber() != expected {
+                let _ = CloseClipboard();
+                return WriteOutcome::Changed;
+            }
+        }
+        if EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT, HANDLE(mem.raw().0)).is_ok()
+        {
+            // Ownership moved to the clipboard.
+            mem.disarm();
+            outcome = WriteOutcome::Written(GetClipboardSequenceNumber());
+        }
+        let _ = CloseClipboard();
+    }
+    outcome
+}
+
+enum RestoreOutcome {
+    Restored,
+    /// Another program changed the clipboard after our write; we left it alone.
+    Changed,
+    Failed(String),
+}
+
+impl RestoreOutcome {
+    fn restored(&self) -> bool {
+        matches!(self, RestoreOutcome::Restored)
+    }
+}
+
+/// Puts the entire snapshot back, but only if the clipboard sequence number is
+/// still the one produced by our write (checked while we hold the clipboard
+/// open, so no other process can slip in between check and EmptyClipboard).
+/// `expected_seq == None` skips the check (used after a failed write).
+fn restore_snapshot(
+    hwnd: HWND,
+    snapshot: &mut ClipboardSnapshot,
+    expected_seq: Option<u32>,
+) -> RestoreOutcome {
+    if !clipboard_open(hwnd) {
+        return RestoreOutcome::Failed("无法打开剪贴板".into());
+    }
+    let outcome = unsafe {
+        if let Some(expected) = expected_seq {
+            if expected != 0 {
+                let current = GetClipboardSequenceNumber();
+                if current != expected {
+                    let _ = CloseClipboard();
+                    return RestoreOutcome::Changed;
+                }
+            }
+        }
+        if let Err(e) = EmptyClipboard() {
+            let _ = CloseClipboard();
+            return RestoreOutcome::Failed(format!("清空剪贴板失败: {e}"));
+        }
+        let mut failed: Option<String> = None;
+        for saved in snapshot.formats.iter_mut() {
+            let format = saved.format;
+            match &mut saved.data {
+                SavedData::Bytes(bytes) => {
+                    let Some(mut mem) = GlobalMem::alloc(bytes) else {
+                        failed = Some(format!("为格式 {} 分配剪贴板内存失败", format_name(format)));
+                        break;
+                    };
+                    match SetClipboardData(format, HANDLE(mem.raw().0)) {
+                        Ok(_) => mem.disarm(),
+                        Err(e) => {
+                            failed =
+                                Some(format!("还原剪贴板格式 {} 失败: {e}", format_name(format)));
+                            break;
+                        }
+                    }
+                }
+                SavedData::Bitmap(handle) => {
+                    // Move the owned copy into SetClipboardData. Only on failure
+                    // do we put it back so SavedData::drop frees it.
+                    let raw = std::mem::replace(handle, HBITMAP(std::ptr::null_mut()));
+                    if let Err(e) = SetClipboardData(format, HANDLE(raw.0)) {
+                        *handle = raw;
+                        failed = Some(format!("还原剪贴板位图失败: {e}"));
+                        break;
+                    }
+                }
+                SavedData::EnhMetaFile(handle) => {
+                    let raw = std::mem::replace(handle, HENHMETAFILE(std::ptr::null_mut()));
+                    if let Err(e) = SetClipboardData(format, HANDLE(raw.0)) {
+                        *handle = raw;
+                        failed = Some(format!("还原剪贴板增强图元文件失败: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        match failed {
+            Some(e) => RestoreOutcome::Failed(e),
+            None => RestoreOutcome::Restored,
+        }
+    };
+    outcome
+}
+
+/// Read-only view of the current clipboard. Text is read from an HGLOBAL whose
+/// length is bounded by `GlobalSize` first (never by an unbounded scan), and
+/// images/files/other formats are reported as `NonText` rather than `Empty`.
 pub fn read_text(hwnd: HWND) -> Backup {
+    let _guard = clipboard_mutex();
     if !clipboard_open(hwnd) {
         return Backup::Empty;
     }
     let backup = unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
-            if IsClipboardFormatAvailable(2).is_ok() {
-                // CF_BITMAP
-                Backup::NonText
-            } else {
-                Backup::Empty
-            }
-        } else {
+        let has_any_format = EnumClipboardFormats(0) != 0;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
             match GetClipboardData(CF_UNICODETEXT) {
                 Ok(handle) if !handle.is_invalid() => {
-                    let ptr = GlobalLock(HGLOBAL(handle.0));
-                    if ptr.is_null() {
-                        Backup::Empty
+                    let hglobal = HGLOBAL(handle.0);
+                    let size = GlobalSize(hglobal);
+                    if size < 2 {
+                        Backup::NonText
                     } else {
-                        let mut len = 0usize;
-                        let base = ptr as *const u16;
-                        // Bounded scan: a corrupt clipboard must not hang us.
-                        while len < 1 << 22 && *base.add(len) != 0 {
-                            len += 1;
+                        let ptr = GlobalLock(hglobal);
+                        if ptr.is_null() {
+                            Backup::NonText
+                        } else {
+                            // Bound by the real allocation size as well as a hard
+                            // cap for corrupt clipboards.
+                            let max_units = (size / 2).min(1 << 22);
+                            let base = ptr as *const u16;
+                            let mut len = 0usize;
+                            while len < max_units && *base.add(len) != 0 {
+                                len += 1;
+                            }
+                            let text =
+                                String::from_utf16_lossy(std::slice::from_raw_parts(base, len));
+                            let _ = GlobalUnlock(hglobal);
+                            Backup::Text(text)
                         }
-                        let text = String::from_utf16_lossy(std::slice::from_raw_parts(base, len));
-                        let _ = GlobalUnlock(HGLOBAL(handle.0));
-                        Backup::Text(text)
                     }
                 }
-                _ => Backup::Empty,
+                _ => Backup::NonText,
             }
+        } else if has_any_format {
+            Backup::NonText
+        } else {
+            Backup::Empty
         }
     };
     unsafe {
@@ -283,39 +797,13 @@ pub fn read_text(hwnd: HWND) -> Backup {
 }
 
 /// Writes `text` as `CF_UNICODETEXT`. The caller must not hold the clipboard.
+/// Takes the same process-wide lock as injection transactions.
 pub fn write_text(hwnd: HWND, text: &str) -> bool {
-    if !clipboard_open(hwnd) {
-        return false;
-    }
-    let ok = unsafe {
-        if EmptyClipboard().is_err() {
-            false
-        } else {
-            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = utf16.len() * 2;
-            match GlobalAlloc(GMEM_MOVEABLE, bytes) {
-                Ok(mem) => {
-                    let ptr = GlobalLock(mem);
-                    if ptr.is_null() {
-                        false
-                    } else {
-                        std::ptr::copy_nonoverlapping(
-                            utf16.as_ptr() as *const u8,
-                            ptr as *mut u8,
-                            bytes,
-                        );
-                        let _ = GlobalUnlock(mem);
-                        SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(mem.0)).is_ok()
-                    }
-                }
-                Err(_) => false,
-            }
-        }
-    };
-    unsafe {
-        let _ = CloseClipboard();
-    }
-    ok
+    let _guard = clipboard_mutex();
+    matches!(
+        write_text_internal(hwnd, text, None),
+        WriteOutcome::Written(_)
+    )
 }
 
 // ---------------------------------------------------------------- keystrokes
@@ -327,7 +815,11 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -342,38 +834,90 @@ fn send(events: &[INPUT]) -> usize {
     unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize }
 }
 
+fn release_held(held: &[VIRTUAL_KEY]) {
+    for &vk in held.iter().rev() {
+        let _ = send(&[key(vk, true)]);
+    }
+}
+
+/// Sends key events one at a time, tracking which keys are currently held.
+/// If any event is rejected (partial `SendInput` acceptance or UIPI refusal),
+/// every held modifier/key is released in reverse order so Ctrl/Shift can never
+/// stay stuck down.
+fn press_sequence(events: &[(VIRTUAL_KEY, bool)]) -> bool {
+    let mut held: Vec<VIRTUAL_KEY> = Vec::new();
+    for &(vk, up) in events {
+        if up {
+            if send(&[key(vk, true)]) != 1 {
+                release_held(&held);
+                return false;
+            }
+            if let Some(pos) = held.iter().rposition(|&k| k == vk) {
+                held.remove(pos);
+            }
+        } else {
+            if send(&[key(vk, false)]) != 1 {
+                release_held(&held);
+                return false;
+            }
+            held.push(vk);
+        }
+    }
+    true
+}
+
+const CTRL_V_EVENTS: [(VIRTUAL_KEY, bool); 4] = [
+    (VK_CONTROL, false),
+    (VK_V, false),
+    (VK_V, true),
+    (VK_CONTROL, true),
+];
+
+const CTRL_SHIFT_V_EVENTS: [(VIRTUAL_KEY, bool); 6] = [
+    (VK_CONTROL, false),
+    (VK_SHIFT, false),
+    (VK_V, false),
+    (VK_V, true),
+    (VK_SHIFT, true),
+    (VK_CONTROL, true),
+];
+
 /// Presses the chord. Shift is held only for the duration of the `V`, which is
 /// what terminals expect for `Ctrl+Shift+V`.
 pub fn press_chord(chord: Chord) -> bool {
     match chord {
-        Chord::CtrlV => {
-            let events = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
-            send(&events) == events.len()
-        }
-        Chord::CtrlShiftV => {
-            let events = [
-                key(VK_CONTROL, false),
-                key(VK_SHIFT, false),
-                key(VK_V, false),
-                key(VK_V, true),
-                key(VK_SHIFT, true),
-                key(VK_CONTROL, true),
-            ];
-            send(&events) == events.len()
-        }
+        Chord::CtrlV => press_sequence(&CTRL_V_EVENTS),
+        Chord::CtrlShiftV => press_sequence(&CTRL_SHIFT_V_EVENTS),
     }
 }
 
 pub fn press_enter() -> bool {
-    let events = [key(VK_RETURN, false), key(VK_RETURN, true)];
-    send(&events) == events.len()
+    press_sequence(&[(VK_RETURN, false), (VK_RETURN, true)])
 }
 
 // ---------------------------------------------------------------- entry point
 
-/// Delivers `text` to whatever has focus, then restores the clipboard.
+fn blocked_after_write(reason: String, outcome: RestoreOutcome) -> InjectReport {
+    let restored = outcome.restored();
+    let note = match outcome {
+        RestoreOutcome::Restored => reason,
+        RestoreOutcome::Changed => format!("{reason}；剪贴板已被其他程序修改，未能还原原内容"),
+        RestoreOutcome::Failed(e) => format!("{reason}；还原剪贴板失败：{e}"),
+    };
+    InjectReport {
+        delivered: false,
+        target_app: String::new(),
+        chord: Chord::CtrlV,
+        restored,
+        note,
+    }
+}
+
+/// Delivers `text` to whatever has focus, then restores the whole clipboard.
 ///
 /// `hwnd` may be the app's own window; it is only used as the clipboard owner.
+/// The entire snapshot → write → paste → restore transaction is serialized by
+/// a process-wide mutex.
 pub fn deliver_with(
     hwnd: HWND,
     text: &str,
@@ -386,62 +930,114 @@ pub fn deliver_with(
         return InjectReport::blocked("文本为空");
     }
 
-    let (class, exe) = foreground_target();
-    if exe.is_empty() && class.is_empty() {
+    // One lock for the whole transaction: no other injection (or clipboard
+    // write/copy from this process) can interleave while we sleep or paste.
+    let _tx = clipboard_mutex();
+
+    // Sample the foreground target exactly once; every guard below uses this
+    // snapshot, eliminating the previous three-sample TOCTOU window.
+    let Some(target) = sample_target() else {
         return InjectReport::blocked("没有前台窗口");
-    }
-    if is_shell_surface(&class) {
-        return InjectReport::blocked(format!(
-            "焦点在桌面/任务栏（{class}），不盲投。请先点开目标输入框"
-        ));
-    }
-    // Pasting into our own controls would overwrite the transcript the user is
-    // reviewing. The monitor tab already shows the text, so nothing is lost.
-    if is_own_window() {
+    };
+    // Pasting into our own main window or its #32770 dialogs would overwrite
+    // the transcript being reviewed. The monitor tab already shows the text.
+    if target.own {
         return InjectReport::blocked("焦点在本工具自己的窗口上，已跳过上屏（文本见历史列表）");
+    }
+    if target.shell {
+        return InjectReport::blocked(format!(
+            "焦点在桌面/任务栏（{}），不盲投。请先点开目标输入框",
+            target.class
+        ));
     }
     // A borderless fullscreen app (game, video, presentation) must never get a
     // stray paste chord.
-    if is_fullscreen_surface() {
+    if target.fullscreen {
+        let app = if target.exe.is_empty() {
+            target.class.as_str()
+        } else {
+            target.exe.as_str()
+        };
         return InjectReport::blocked(format!(
-            "焦点在全屏应用（{exe}），已跳过上屏（文本见历史列表）"
+            "焦点在全屏应用（{app}），已跳过上屏（文本见历史列表）"
         ));
     }
 
-    let backup = read_text(hwnd);
-    if !write_text(hwnd, text) {
-        return InjectReport::blocked("写入剪贴板失败（可能被其他程序占用）");
-    }
+    // Snapshot EVERY original format before touching the clipboard. If even one
+    // cannot be saved, refuse injection and leave the clipboard untouched.
+    let mut snapshot = match snapshot_clipboard(hwnd) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            return InjectReport::blocked(format!("无法完整备份剪贴板（{e}），未覆写原内容"));
+        }
+    };
+
+    let our_seq = match write_text_internal(hwnd, text, Some(snapshot.seq)) {
+        WriteOutcome::Written(seq) => seq,
+        WriteOutcome::Changed => {
+            return InjectReport::blocked("备份后剪贴板已被其他程序修改，已取消上屏");
+        }
+        WriteOutcome::OpenFailed => {
+            // OpenClipboard failed (or alloc failed before opening): nothing
+            // was overwritten. Do not claim we restored anything we didn't touch.
+            return InjectReport::blocked(
+                "写入剪贴板失败：无法打开剪贴板（被其他程序占用），原内容未被修改",
+            );
+        }
+        WriteOutcome::WriteFailed => {
+            // We may have emptied the clipboard before SetClipboardData failed.
+            // Best-effort restore before reporting, and report real restore state.
+            let outcome = restore_snapshot(hwnd, &mut snapshot, None);
+            return blocked_after_write("写入剪贴板失败（可能被其他程序占用）".into(), outcome);
+        }
+    };
 
     sleep(Duration::from_millis(paste_delay_ms.max(10)));
-    let chord = chord_for(&exe, ctrl_shift_v_apps);
-    let delivered = press_chord(chord);
-    if !delivered {
+    // Re-check foreground focus right before pressing the paste chord so a
+    // window switch during paste_delay_ms never receives stray text.
+    if !target.still_foreground() {
+        let outcome = restore_snapshot(hwnd, &mut snapshot, Some(our_seq));
+        return blocked_after_write("前台窗口已变化，已取消上屏".into(), outcome);
+    }
+
+    let chord = chord_for(&target.exe, ctrl_shift_v_apps);
+    if !press_chord(chord) {
         // Put the original back before reporting, so a failed paste does not
         // also cost the user their clipboard.
-        restore(hwnd, &backup);
-        return InjectReport::blocked("按键注入失败（SendInput 被拒绝）");
+        let outcome = restore_snapshot(hwnd, &mut snapshot, Some(our_seq));
+        return blocked_after_write("按键注入失败（SendInput 被拒绝）".into(), outcome);
     }
 
     sleep(Duration::from_millis(restore_delay_ms.max(20)));
-    if auto_enter {
-        press_enter();
+    let mut note = String::new();
+    if auto_enter && !press_enter() {
+        note.push_str("自动回车按键失败；");
     }
-    let restored = restore(hwnd, &backup);
+    let outcome = restore_snapshot(hwnd, &mut snapshot, Some(our_seq));
+    let restored = outcome.restored();
+    match &outcome {
+        RestoreOutcome::Restored => {}
+        RestoreOutcome::Changed => note.push_str("剪贴板已被其他程序修改，未覆盖还原"),
+        RestoreOutcome::Failed(e) => note.push_str(&format!("还原剪贴板失败：{e}")),
+    }
 
     InjectReport {
         delivered: true,
-        target_app: if exe.is_empty() { class } else { exe },
+        target_app: if target.exe.is_empty() {
+            target.class
+        } else {
+            target.exe
+        },
         chord,
         restored,
-        note: String::new(),
+        note,
     }
 }
 
-/// Puts the displaced clipboard content back.
-///
-/// `NonText` deliberately leaves our text in place: clobbering an image the
-/// user just copied is worse than leaving a stale string behind.
+/// Legacy helper retained for the read-only view type: puts displaced text back.
+/// The delivery transaction itself uses `restore_snapshot` so every format and
+/// the sequence number are handled together.
+#[cfg_attr(not(test), allow(dead_code))]
 fn restore(hwnd: HWND, backup: &Backup) -> bool {
     match backup {
         Backup::Text(t) => write_text(hwnd, t),
@@ -551,6 +1147,19 @@ mod tests {
     }
 
     #[test]
+    fn own_process_dialogs_are_excluded_but_test_windows_are_not() {
+        let me = std::process::id();
+        assert!(is_own_window_pid_class(
+            me,
+            crate::ui::main_window::CLASS_NAME
+        ));
+        assert!(is_own_window_pid_class(me, "#32770"));
+        assert!(!is_own_window_pid_class(me, "AgentDeckInjectTestWindow"));
+        assert!(!is_own_window_pid_class(me + 1, "#32770"));
+        assert!(!is_own_window_pid_class(0, "#32770"));
+    }
+
+    #[test]
     fn a_blocked_report_says_why() {
         let r = InjectReport::blocked("焦点在桌面");
         assert!(!r.delivered);
@@ -573,6 +1182,101 @@ mod tests {
     }
 
     #[test]
+    fn summary_mentions_the_reason_when_restore_was_skipped() {
+        let r = InjectReport {
+            delivered: true,
+            target_app: "chrome.exe".into(),
+            chord: Chord::CtrlV,
+            restored: false,
+            note: "剪贴板已被其他程序修改，未覆盖还原".into(),
+        };
+        let s = r.summary();
+        assert!(s.contains("剪贴板未还原"));
+        assert!(s.contains("其他程序修改"));
+    }
+
+    #[test]
+    fn clipboard_format_classification_keeps_text_files_dib_and_copyable_gdi() {
+        for f in [
+            CF_TEXT,
+            CF_OEMTEXT,
+            CF_UNICODETEXT,
+            CF_HDROP,
+            CF_DIB,
+            CF_DIBV5,
+            CF_LOCALE,
+            0xC000, // registered format, conventionally HGLOBAL
+            "PNG".len() as u32 + 0xC000,
+        ] {
+            assert_eq!(format_kind(f), FormatKind::HGlobal, "format {f}");
+        }
+        assert_eq!(format_kind(CF_BITMAP), FormatKind::Bitmap);
+        assert_eq!(format_kind(CF_ENHMETAFILE), FormatKind::EnhMetaFile);
+    }
+
+    #[test]
+    fn formats_we_cannot_copy_are_refused_before_overwrite() {
+        for f in [
+            CF_METAFILEPICT,
+            CF_PALETTE,
+            0x80, // CF_OWNERDISPLAY
+            0x82,
+            0x200,
+            0x2FF,
+            0x300,
+            0x3FF,
+            99, // unknown below the registered range
+        ] {
+            assert_eq!(
+                format_kind(f),
+                FormatKind::Unsupported,
+                "format {f} must abort instead of clobbering"
+            );
+        }
+    }
+
+    #[test]
+    fn global_mem_copies_bytes_and_frees_on_drop() {
+        let original = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let mut mem = GlobalMem::alloc(&original).expect("GlobalAlloc");
+        unsafe {
+            let ptr = GlobalLock(mem.raw());
+            assert!(!ptr.is_null());
+            let copied = std::slice::from_raw_parts(ptr as *const u8, original.len());
+            assert_eq!(copied, &original);
+            let _ = GlobalUnlock(mem.raw());
+        }
+        // Disarm + drop simulates ownership transfer: no double free.
+        mem.disarm();
+        drop(mem);
+    }
+
+    #[test]
+    fn failed_or_changed_restore_reports_not_restored() {
+        let r = blocked_after_write(
+            "按键注入失败（SendInput 被拒绝）".into(),
+            RestoreOutcome::Changed,
+        );
+        assert!(!r.delivered);
+        assert!(!r.restored);
+        assert!(r.note.contains("未能还原原内容"));
+
+        let r = blocked_after_write(
+            "前台窗口已变化，已取消上屏".into(),
+            RestoreOutcome::Failed("无法打开剪贴板".into()),
+        );
+        assert!(!r.restored);
+        assert!(r.note.contains("无法打开剪贴板"));
+
+        let r = blocked_after_write(
+            "按键注入失败（SendInput 被拒绝）".into(),
+            RestoreOutcome::Restored,
+        );
+        assert!(r.restored);
+    }
+
+    #[test]
+    #[ignore = "touches the real clipboard; run manually on an interactive desktop"]
     fn clipboard_round_trip_keeps_utf16_text() {
         let _guard = clipboard_lock();
         // Only run when the desktop session actually has a clipboard.
@@ -587,6 +1291,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "touches the real clipboard; run manually on an interactive desktop"]
     fn restoring_non_text_does_not_clobber_it() {
         let _guard = clipboard_lock();
         let hwnd = HWND::default();
@@ -594,7 +1299,7 @@ mod tests {
         if !write_text(hwnd, "ours") {
             return;
         }
-        // A non-text backup must report "not restored" and leave our text.
+        // A non-text view must report "not restored" and leave our text.
         assert!(!restore(hwnd, &Backup::NonText));
         assert_eq!(read_text(hwnd), Backup::Text("ours".into()));
         let _ = restore(hwnd, &original);

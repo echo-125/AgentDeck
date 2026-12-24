@@ -1,14 +1,13 @@
 //! System tray icon and its context menu.
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
-    HICON, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_RBUTTONUP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+    TrackPopupMenu, HICON, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 
 use crate::ui::layout::id;
@@ -49,18 +48,34 @@ impl Tray {
             };
             let open = wide("打开主窗口");
             let toggle = wide("自动上屏");
-            let engine = wide(if engine_running { "停止 ASR 服务" } else { "启动 ASR 服务" });
+            let engine = wide(if engine_running {
+                "停止 ASR 服务"
+            } else {
+                "启动 ASR 服务"
+            });
             let quit = wide("退出");
 
             let _ = AppendMenuW(menu, MF_STRING, id::TRAY_OPEN as usize, pcwstr(&open));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, pcwstr(&wide("")));
             let _ = AppendMenuW(
                 menu,
-                MF_STRING | if auto_inject { MF_CHECKED } else { MF_GRAYED },
+                // Off is simply unchecked, not greyed out: a greyed item cannot
+                // be clicked, which made the toggle one-way.
+                MF_STRING
+                    | if auto_inject {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
                 id::TRAY_TOGGLE_INJECT as usize,
                 pcwstr(&toggle),
             );
-            let _ = AppendMenuW(menu, MF_STRING, id::TRAY_TOGGLE_ENGINE as usize, pcwstr(&engine));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                id::TRAY_TOGGLE_ENGINE as usize,
+                pcwstr(&engine),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, pcwstr(&wide("")));
             let _ = AppendMenuW(menu, MF_STRING, id::TRAY_QUIT as usize, pcwstr(&quit));
 
@@ -79,6 +94,8 @@ impl Tray {
             )
             .0 as i32;
             let _ = DestroyMenu(menu);
+            // Required by the shell so the menu dismisses on an outside click.
+            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             cmd
         }
     }
@@ -86,6 +103,14 @@ impl Tray {
     /// True when the click that arrived is a right click on the icon.
     pub fn is_right_click(lparam: isize) -> bool {
         (lparam as u32 & 0xFFFF) == WM_RBUTTONUP
+    }
+
+    /// True when the tray notification is a left click / double click on the
+    /// icon. Everything else (notably `WM_MOUSEMOVE`, which the shell posts as
+    /// the pointer passes over the icon) must be ignored.
+    pub fn is_left_click(lparam: isize) -> bool {
+        let event = lparam as u32 & 0xFFFF;
+        event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK
     }
 }
 
@@ -113,7 +138,19 @@ mod tests {
     #[test]
     fn right_click_detection_matches_the_low_word() {
         assert!(Tray::is_right_click(WM_RBUTTONUP as isize));
-        assert!(!Tray::is_right_click(windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize));
+        assert!(!Tray::is_right_click(
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize
+        ));
+    }
+
+    #[test]
+    fn hover_moves_are_not_clicks() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        assert!(!Tray::is_right_click(WM_MOUSEMOVE as isize));
+        assert!(!Tray::is_left_click(WM_MOUSEMOVE as isize));
+        assert!(Tray::is_left_click(WM_LBUTTONUP as isize));
+        assert!(Tray::is_left_click(WM_LBUTTONDBLCLK as isize));
+        assert!(!Tray::is_left_click(WM_RBUTTONUP as isize));
     }
 
     #[test]
