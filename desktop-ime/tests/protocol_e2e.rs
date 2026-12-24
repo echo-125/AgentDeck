@@ -13,7 +13,7 @@ use agentdeck_ime::engine::EngineManager;
 use agentdeck_ime::net::{AudioServer, ServerLimits};
 use agentdeck_ime::protocol::{
     self, encode, Frame, FRAME_AUDIO_PCM, FRAME_AUDIO_START, FRAME_AUDIO_STOP, FRAME_HELLO,
-    FRAME_HELLO_ACK, FRAME_PING, FRAME_PONG, FRAME_RESULT,
+    FRAME_HELLO_ACK, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG, FRAME_RESULT,
 };
 use agentdeck_ime::state::{AppState, ConnectionId};
 
@@ -1467,4 +1467,50 @@ fn bind_failure_is_diagnosable_from_try_start_and_the_compat_start() {
     assert!(!failed.is_running());
 
     drop(blocker);
+}
+
+#[test]
+fn key_action_handles_valid_and_invalid_payloads_without_dropping_connection() {
+    let st = state();
+    let server = start_server(&st, ServerLimits::default());
+    let port = server.port();
+
+    let mut sock = connect(port);
+    let ack = handshake(
+        &mut sock,
+        &serde_json::json!({"device_id":"key-dev","device_name":"iPhone 4s","platform":"ios6"}),
+    );
+    assert_eq!(ack["ok"], true);
+
+    // Malformed, empty, oversized and unknown key payloads must be ignored
+    // without tearing down the TCP connection.
+    sock.write_all(&encode(FRAME_KEY_ACTION, b"")).unwrap();
+    sock.write_all(&encode(FRAME_KEY_ACTION, b"{not json")).unwrap();
+    sock.write_all(&encode(FRAME_KEY_ACTION, br#"{"key":"f12"}"#))
+        .unwrap();
+    sock.write_all(&encode(FRAME_KEY_ACTION, &vec![b'a'; 300]))
+        .unwrap();
+
+    // Valid actions run through the server handler (auto_inject is false in
+    // this test harness so no real keystrokes leave the process).
+    sock.write_all(&encode(FRAME_KEY_ACTION, br#"{"key":"backspace"}"#))
+        .unwrap();
+    sock.write_all(&encode(FRAME_KEY_ACTION, br#"{"key":"enter","repeat":2}"#))
+        .unwrap();
+
+    sock.write_all(&encode(FRAME_PING, b"after-keys")).unwrap();
+    let pong = read_frame(&mut sock);
+    assert_eq!(pong.kind, FRAME_PONG);
+    assert_eq!(pong.payload, b"after-keys");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || st
+            .last_inject()
+            .contains("回车")),
+        "expected last_inject to record remote enter action, got {:?}",
+        st.last_inject()
+    );
+
+    drop(sock);
+    server.stop();
 }

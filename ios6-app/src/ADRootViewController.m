@@ -79,26 +79,29 @@ static void ADTrace(const char *fmt, ...) {
 static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringRef name,
                        const void *object, CFDictionaryRef info);
 
-@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate, AVAudioPlayerDelegate>
-@property (nonatomic, strong) UILabel *statusLabel;@property (nonatomic, strong) UILabel *detailLabel;
+@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate>
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UILabel *linkLabel;
 @property (nonatomic, strong) UILabel *modeLabel;
 @property (nonatomic, strong) UIView *meterFill;
 @property (nonatomic, strong) UIView *meterTrack;
 @property (nonatomic, strong) UITextView *logView;
-@property (nonatomic, strong) UIButton *playButton;
+@property (nonatomic, strong) UIButton *backspaceButton;
+@property (nonatomic, strong) UIButton *enterButton;
 @property (nonatomic, strong) UIButton *reconnectButton;
+@property (nonatomic, strong) NSTimer *backspaceRepeatTimer;
+@property (nonatomic, assign) BOOL backspaceRepeating;
 @property (nonatomic, strong) UIView *logPanel;
 @property (nonatomic, strong) UIView *statusPanel;
 @property (nonatomic, strong) UIButton *pttButton;
 @property (nonatomic, strong) UILabel *pttTitle;
-@property (nonatomic, strong) UILabel *pttSubtitle;
 @property (nonatomic, strong) NSMutableArray *logLines;
 @property (nonatomic, strong) ADRecorder *recorder;
-@property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, strong) NSTimer *uiTimer;
 @property (nonatomic, strong) ADNetClient *net;
 @property (nonatomic, assign) ADNetState netState;
+@property (nonatomic, assign) BOOL handshaked;
 @property (nonatomic, assign) BOOL recording;
 @property (nonatomic, assign) BOOL touchRecording;
 @property (nonatomic, assign) BOOL homeRecording;
@@ -112,7 +115,6 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 /// synchronous recorderDidStop callback.
 @property (nonatomic, assign) BOOL endingRecording;
 @property (nonatomic, assign) BOOL interruptedRecording;
-@property (nonatomic, assign) BOOL lastRecordingKept;
 @end
 
 @implementation ADRootViewController
@@ -211,54 +213,66 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     [self applySettings];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self stopBackspaceRepeat];
+}
+
 /// Positions every block against the real content box.
 ///
 /// The four blocks are laid out bottom-up from a single margin constant, so the
 /// gaps stay even and the button never touches the screen edge:
 ///
-///   [ status card 104 ]  8  [ log panel (fills) ]  10  [ buttons 36 ]  10  [ PTT 96 ]  12
+///   [ status card 104 ]  8  [ log panel (fills) ]  8  [ 退格 | 回车 | 重连 42 ]  8  [ PTT 90 ]  10
 - (void)layoutBottomAnchoredViews {
     CGFloat width = self.view.bounds.size.width;
     CGFloat height = [self contentHeight];
-    const CGFloat margin = 12.0;
-    const CGFloat gap = 10.0;
-    const CGFloat pttH = 96.0;
-    const CGFloat rowH = 36.0;
+    const CGFloat margin = 10.0;
+    const CGFloat gap = 8.0;
+    const CGFloat pttH = 90.0;
+    const CGFloat rowH = 42.0;
     const CGFloat statusH = 104.0;
+    const CGFloat side = 10.0;
+    const CGFloat innerW = width - side * 2.0;
+    const CGFloat btnGap = 8.0;
+    const CGFloat reconnectW = 68.0;
+    const CGFloat keyW = floorf((innerW - reconnectW - btnGap * 2.0) / 2.0);
+    const CGFloat enterW = innerW - reconnectW - btnGap * 2.0 - keyW;
 
-    // Bottom-up: PTT sits `margin` above the edge, the button row above it.
+    // Bottom-up: PTT sits `margin` above the edge, the action bar above it.
     CGFloat pttY = height - margin - pttH;
     CGFloat rowY = pttY - gap - rowH;
     CGFloat logBottom = rowY - gap;
 
-    self.playButton.frame = CGRectMake(10, rowY, (width - 26) / 2, rowH);
-    self.reconnectButton.frame = CGRectMake(10 + (width - 26) / 2 + 6, rowY, (width - 26) / 2, rowH);
-    self.pttButton.frame = CGRectMake(10, pttY, width - 20, pttH);
+    self.backspaceButton.frame = CGRectMake(side, rowY, keyW, rowH);
+    self.enterButton.frame = CGRectMake(side + keyW + btnGap, rowY, enterW, rowH);
+    self.reconnectButton.frame = CGRectMake(side + keyW + btnGap + enterW + btnGap, rowY, reconnectW, rowH);
+    self.pttButton.frame = CGRectMake(side, pttY, innerW, pttH);
+    self.pttTitle.frame = CGRectMake(0, (pttH - 34.0) / 2.0, innerW, 34.0);
 
     // Top-down: the status card starts one margin below the nav bar.
     CGFloat statusY = margin;
-    self.statusPanel.frame = CGRectMake(10, statusY, width - 20, statusH);
+    self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
 
     CGFloat logTop = statusY + statusH + gap;
     CGFloat logH = logBottom - logTop;
     if (logH < 56.0) logH = 56.0;
-    self.logPanel.frame = CGRectMake(10, logTop, width - 20, logH);
-    self.logView.frame = CGRectMake(10, 22, width - 40, logH - 26);
+    self.logPanel.frame = CGRectMake(side, logTop, innerW, logH);
+    self.logView.frame = CGRectMake(10, 22, innerW - 20, logH - 26);
 }
 
 - (void)viewDidUnload {
     [super viewDidUnload];
+    [self stopBackspaceRepeat];
     [self.uiTimer invalidate];
     self.uiTimer = nil;
 }
 
 - (void)dealloc {
+    [self stopBackspaceRepeat];
     [self.uiTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self unregisterNotifications];
-    self.player.delegate = nil;
-    [self.player stop];
-    self.player = nil;
     self.recorder.delegate = nil;
     if (self.recorder.recording) [self.recorder stop];
     [self.net stop];
@@ -376,21 +390,33 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     // nav bar the view starts below it, so `bounds.size.height` already excludes
     // the 20 pt status bar and the 44 pt nav bar. Using the screen height here
     // is what pushed the button off the bottom edge.
-    CGFloat pttH = 96.0;
-    CGFloat rowY = [self contentTop] + [self contentHeight] - 12.0 - 36.0 - 10.0 - pttH;
-    CGFloat pttY = rowY + 36.0 + 10.0;
+    CGFloat pttH = 90.0;
+    CGFloat rowH = 42.0;
+    CGFloat rowY = [self contentTop] + [self contentHeight] - 10.0 - rowH - 8.0 - pttH;
+    CGFloat pttY = rowY + rowH + 8.0;
 
-    self.playButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    self.playButton.frame = CGRectMake(10, rowY, (width - 26) / 2, 36);
-    [self.playButton setTitle:@"回放录音" forState:UIControlStateNormal];
-    self.playButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-    [self.playButton addTarget:self action:@selector(onPlay:)
-              forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.playButton];
+    self.backspaceButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    self.backspaceButton.frame = CGRectMake(10, rowY, 108, rowH);
+    [self.backspaceButton setTitle:@"⌫ 退格" forState:UIControlStateNormal];
+    self.backspaceButton.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [self.backspaceButton addTarget:self action:@selector(onBackspaceDown:)
+                   forControlEvents:UIControlEventTouchDown];
+    [self.backspaceButton addTarget:self action:@selector(onBackspaceUp:)
+                   forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside
+                                  | UIControlEventTouchCancel];
+    [self.view addSubview:self.backspaceButton];
+
+    self.enterButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    self.enterButton.frame = CGRectMake(126, rowY, 108, rowH);
+    [self.enterButton setTitle:@"↵ 回车" forState:UIControlStateNormal];
+    self.enterButton.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [self.enterButton addTarget:self action:@selector(onEnter:)
+               forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.enterButton];
 
     self.reconnectButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    self.reconnectButton.frame = CGRectMake(10 + (width - 26) / 2 + 6, rowY, (width - 26) / 2, 36);
-    [self.reconnectButton setTitle:@"重新连接" forState:UIControlStateNormal];
+    self.reconnectButton.frame = CGRectMake(242, rowY, 68, rowH);
+    [self.reconnectButton setTitle:@"重连" forState:UIControlStateNormal];
     self.reconnectButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
     [self.reconnectButton addTarget:self action:@selector(onReconnect:)
                    forControlEvents:UIControlEventTouchUpInside];
@@ -407,7 +433,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
                            | UIControlEventTouchCancel];
     [self.view addSubview:self.pttButton];
 
-    self.pttTitle = [[UILabel alloc] initWithFrame:CGRectMake(0, 26, width - 20, 32)];
+    self.pttTitle = [[UILabel alloc] initWithFrame:CGRectMake(0, (pttH - 34.0) / 2.0, width - 20, 34.0)];
     self.pttTitle.backgroundColor = [UIColor clearColor];
     self.pttTitle.text = @"按住说话";
     self.pttTitle.textAlignment = NSTextAlignmentCenter;
@@ -415,16 +441,6 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     self.pttTitle.font = [UIFont boldSystemFontOfSize:26];
     self.pttTitle.userInteractionEnabled = NO;
     [self.pttButton addSubview:self.pttTitle];
-
-    self.pttSubtitle = [[UILabel alloc] initWithFrame:CGRectMake(8, 58, width - 36, 16)];
-    self.pttSubtitle.backgroundColor = [UIColor clearColor];
-    self.pttSubtitle.text = @"";
-    self.pttSubtitle.textAlignment = NSTextAlignmentCenter;
-    self.pttSubtitle.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
-    self.pttSubtitle.font = [UIFont systemFontOfSize:11];
-    self.pttSubtitle.userInteractionEnabled = NO;
-    self.pttButton.clipsToBounds = NO;
-    [self.pttButton addSubview:self.pttSubtitle];
 }
 
 #pragma mark - 设置
@@ -438,7 +454,6 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     BOOL alwaysOn = [[prefs objectForKey:ADKeyScreenAlwaysOn] boolValue];
     [UIApplication sharedApplication].idleTimerDisabled = alwaysOn;
 
-    self.pttSubtitle.text = ADTriggerModeDetail(self.triggerMode);
     self.modeLabel.text = [NSString stringWithFormat:@"唤起方式: %@",
                            ADTriggerModeTitle(self.triggerMode)];
 
@@ -524,7 +539,10 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)handlePTTStart {
     // Hold mode only. A toggle-mode tap never posts this.
-    ADTrace("handlePTTStart mode=%d recording=%d", (int)self.triggerMode, (int)self.recording);
+    UIApplicationState appState = [UIApplication sharedApplication].applicationState;
+    ADTrace("handlePTTStart mode=%d recording=%d appState=%ld",
+            (int)self.triggerMode, (int)self.recording, (long)appState);
+    if (appState != UIApplicationStateActive) return;
     if (self.triggerMode != ADTriggerModeHold) return;
     if (self.recording) return;
     self.homeRecording = YES;
@@ -544,11 +562,16 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 }
 
 - (void)handleToggleFlip {
+    UIApplicationState appState = [UIApplication sharedApplication].applicationState;
     if (self.triggerMode != ADTriggerModeToggle) return;
     if (self.recording) {
         [self appendLog:@"[Home] 短按停止"];
         [self stopRecordingFrom:@"Toggle"];
     } else {
+        if (appState != UIApplicationStateActive) {
+            ADTrace("handleToggleFlip ignored: appState=%ld", (long)appState);
+            return;
+        }
         [self appendLog:@"[Home] 短按开始"];
         [self startRecordingFrom:@"Toggle"];
     }
@@ -582,8 +605,15 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 
 - (void)netClient:(ADNetClient *)client didChangeState:(ADNetState)state detail:(NSString *)detail {
     self.netState = state;
+    if (state != ADNetStateConnected) {
+        self.handshaked = NO;
+        [self stopBackspaceRepeat];
+    }
     if (state == ADNetStateConnected) {
         [self appendLog:@"[Net] 已连接 PC"];
+    } else if (state == ADNetStateStopped) {
+        [self appendLog:[NSString stringWithFormat:@"[Net] 重连 %@ 次失败，已停止",
+                         detail.length ? detail : @""]];
     } else if (state == ADNetStateOffline) {
         [self appendLog:@"[Net] 离线，自动重连中"];
     }
@@ -591,10 +621,12 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 }
 
 - (void)netClient:(ADNetClient *)client didHandshake:(NSDictionary *)ack {
+    self.handshaked = YES;
     NSString *session = [ack objectForKey:@"session"];
     if ([session isKindOfClass:[NSString class]] && session.length > 0) {
         ADTrace("handshake session=%s", session.length ? [session UTF8String] : "?");
     }
+    [self updateStatus];
 }
 
 - (void)netClient:(ADNetClient *)client didReceiveResult:(NSDictionary *)result {
@@ -613,18 +645,18 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
 #pragma mark - 录音
 
 - (void)startRecordingFrom:(NSString *)source {
-    ADTrace("startRecording enter src=%s rec=%d", [source UTF8String], (int)self.recording);
+    UIApplicationState appState = [UIApplication sharedApplication].applicationState;
+    ADTrace("startRecording enter src=%s rec=%d appState=%ld",
+            [source UTF8String], (int)self.recording, (long)appState);
+    if (appState != UIApplicationStateActive) {
+        ADTrace("startRecording refused: app not active");
+        self.homeRecording = NO;
+        self.touchRecording = NO;
+        return;
+    }
     if (self.recording || self.recorder.recording) return;
     self.lastBytes = 0;
     self.lastDuration = 0;
-
-    // Playback and recording share the one audio session: stop the player and
-    // let the recorder switch the category to Record.
-    if (self.player != nil) {
-        self.player.delegate = nil;
-        [self.player stop];
-        self.player = nil;
-    }
 
     NSDictionary *prefs = ADLoadPrefs();
     ADTrace("startRecording prefs ok");
@@ -684,7 +716,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     self.pttButton.backgroundColor = active
         ? [UIColor colorWithRed:0.80 green:0.24 blue:0.20 alpha:1.0]
         : [UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0];
-    self.pttTitle.text = active ? @"录音中…" : @"按住说话";
+    self.pttTitle.text = active ? @"点击停止录音" : @"按住说话";
 }
 
 #pragma mark - ADRecorderDelegate
@@ -700,15 +732,9 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
             (unsigned long)bytes, duration, peak);
     self.lastBytes = bytes;
     self.lastDuration = duration;
-    // `ADKeyKeepLastRecording` decides whether the WAV stays playable. The
-    // counts above are kept so the status line still reports what was sent.
-    BOOL keep = [[ADLoadPrefs() objectForKey:ADKeyKeepLastRecording] boolValue];
-    if (keep) {
-        self.lastRecordingKept = YES;
-    } else {
-        self.lastRecordingKept = NO;
-        [self.recorder discard];
-    }
+    // Playback has been removed: immediately discard the buffered WAV to keep
+    // memory usage low on iPhone 4s.
+    [self.recorder discard];
     self.recording = NO;
     [self setPTTActive:NO];
     [self appendLog:[NSString stringWithFormat:@"[Audio] %.1f KB / %.1f s", bytes / 1024.0, duration]];
@@ -763,6 +789,19 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
            selector:@selector(onAudioRouteChange:)
                name:AVAudioSessionRouteChangeNotification
              object:nil];
+    [nc addObserver:self
+           selector:@selector(onAppDidEnterBackground:)
+               name:UIApplicationDidEnterBackgroundNotification
+             object:nil];
+}
+
+- (void)onAppDidEnterBackground:(NSNotification *)note {
+    [self stopBackspaceRepeat];
+    if (self.recording) {
+        ADTrace("didEnterBackground while recording -> stop");
+        [self appendLog:@"[Audio] 退至后台，已停止录音"];
+        [self endRecordingWithReason:@"Background"];
+    }
 }
 
 - (void)onAudioSessionInterruption:(NSNotification *)note {
@@ -776,7 +815,6 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     NSInteger type = [[info objectForKey:AVAudioSessionInterruptionTypeKey] integerValue];
     if (type == AVAudioSessionInterruptionTypeBegan) {
         ADTrace("audio interruption began");
-        if (self.player.isPlaying) [self.player pause];
         if (self.recording) {
             // The OS has already taken the audio session; stop the queue and
             // close the utterance on the PC with AUDIO_STOP.
@@ -811,9 +849,6 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
         if (self.recording) {
             [self appendLog:@"[Audio] 设备断开，停止录音"];
             [self endRecordingWithReason:@"RouteChange"];
-        } else if (self.player.isPlaying) {
-            [self.player pause];
-            [self appendLog:@"[Play] 设备断开，已暂停"];
         }
     } else if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable) {
         ADTrace("audio route added");
@@ -853,6 +888,7 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     switch (self.netState) {
         case ADNetStateConnected:  link = @"PC 已连接"; break;
         case ADNetStateConnecting: link = @"PC 连接中…"; break;
+        case ADNetStateStopped:    link = @"已停止重连（点「重连」）"; break;
         default:                   link = @"PC 离线（自动重连）"; break;
     }
     self.linkLabel.text = [NSString stringWithFormat:@"%@ · %@:%ld",
@@ -860,73 +896,93 @@ static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringR
     self.linkLabel.textColor = self.netState == ADNetStateConnected
         ? [UIColor colorWithRed:0.15 green:0.60 blue:0.30 alpha:1.0]
         : [UIColor grayColor];
+
+    BOOL ready = (self.netState == ADNetStateConnected && self.handshaked);
+    CGFloat alpha = ready ? 1.0 : 0.55;
+    self.backspaceButton.alpha = alpha;
+    self.enterButton.alpha = alpha;
 }
 
-#pragma mark - 按钮
+#pragma mark - 远程按键
 
-- (void)onPlay:(id)sender {
-    if (self.recording) {
-        [self appendLog:@"[Play] 录音中无法回放"];
+- (BOOL)sendRemoteKey:(NSString *)key label:(NSString *)label silentRepeat:(BOOL)silentRepeat {
+    if (self.netState != ADNetStateConnected || !self.handshaked) {
+        if (!silentRepeat) [self appendLog:@"[Key] 未连接 PC"];
+        return NO;
+    }
+    if (![self.net sendKeyAction:key]) {
+        if (!silentRepeat) [self appendLog:@"[Key] 未连接 PC"];
+        return NO;
+    }
+    if (!silentRepeat) {
+        // Subtle native keyboard tap sound when idle so it cannot bleed into mic.
+        if (!self.recording) AudioServicesPlaySystemSound(1104);
+        [self appendLog:[NSString stringWithFormat:@"[Key] %@", label]];
+    }
+    return YES;
+}
+
+- (void)onBackspaceDown:(id)sender {
+    [self stopBackspaceRepeat];
+    if (![self sendRemoteKey:@"backspace" label:@"退格" silentRepeat:NO]) {
         return;
     }
-    if (self.lastBytes == 0 || !self.lastRecordingKept) {
-        [self appendLog:@"[Play] 还没有录音"];
+    self.backspaceRepeating = NO;
+    self.backspaceRepeatTimer =
+        [NSTimer scheduledTimerWithTimeInterval:0.40
+                                         target:self
+                                       selector:@selector(onBackspaceHoldTimer:)
+                                       userInfo:nil
+                                        repeats:NO];
+}
+
+- (void)onBackspaceHoldTimer:(NSTimer *)timer {
+    self.backspaceRepeatTimer = nil;
+    if (![self sendRemoteKey:@"backspace" label:@"退格" silentRepeat:YES]) {
         return;
     }
-    NSData *wav = [self.recorder wavData];
-    if (wav.length <= 44) {
-        [self appendLog:@"[Play] 还没有录音"];
-        return;
-    }
-    // Playback needs its own category: the recorder leaves the session in
-    // Record, which routes output to the earpiece (or nowhere on an iPod).
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    NSError *error = nil;
-    if (![session setCategory:AVAudioSessionCategoryPlayback error:&error]) {
-        [self appendLog:[NSString stringWithFormat:@"[Play] 会话失败 %@",
-                         error ? [error localizedDescription] : @"error"]];
-        return;
-    }
-    error = nil;
-    if (![session setActive:YES error:&error]) {
-        [self appendLog:[NSString stringWithFormat:@"[Play] 激活失败 %@",
-                         error ? [error localizedDescription] : @"error"]];
-        return;
-    }
-    self.player = [[AVAudioPlayer alloc] initWithData:wav error:&error];
-    if (self.player == nil) {
-        [self appendLog:[NSString stringWithFormat:@"[Play] 失败 %@",
-                         error ? [error localizedDescription] : @"error"]];
-        [session setActive:NO error:NULL];
-        return;
-    }
-    self.player.delegate = self;
-    [self.player setVolume:1.0];
-    if (![self.player prepareToPlay] || ![self.player play]) {
-        [self appendLog:@"[Play] 播放失败"];
-        self.player = nil;
-        [session setActive:NO error:NULL];
+    self.backspaceRepeating = YES;
+    self.backspaceRepeatTimer =
+        [NSTimer scheduledTimerWithTimeInterval:0.12
+                                         target:self
+                                       selector:@selector(onBackspaceRepeatTick:)
+                                       userInfo:nil
+                                        repeats:YES];
+}
+
+- (void)onBackspaceRepeatTick:(NSTimer *)timer {
+    if (![self sendRemoteKey:@"backspace" label:@"退格" silentRepeat:YES]) {
+        [self stopBackspaceRepeat];
     }
 }
 
-- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
-    ADTrace("playback finished ok=%d", (int)flag);
-    if (player == self.player) self.player = nil;
-    [[AVAudioSession sharedInstance] setActive:NO
-                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                                         error:NULL];
+- (void)onBackspaceUp:(id)sender {
+    [self stopBackspaceRepeat];
 }
 
-- (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
-    ADTrace("playback decode error: %s", error ? [[error localizedDescription] UTF8String] : "?");
-    if (player == self.player) self.player = nil;
-    [[AVAudioSession sharedInstance] setActive:NO error:NULL];
+- (void)stopBackspaceRepeat {
+    if (self.backspaceRepeatTimer != nil) {
+        [self.backspaceRepeatTimer invalidate];
+        self.backspaceRepeatTimer = nil;
+    }
+    self.backspaceRepeating = NO;
+}
+
+- (void)onEnter:(id)sender {
+    [self sendRemoteKey:@"enter" label:@"回车" silentRepeat:NO];
 }
 
 #pragma mark - 触屏按住
 
 - (void)onPTTTouchDown:(id)sender {
-    if (self.recording) return;
+    if (self.recording) {
+        // Always let the on-screen button stop an active recording, whether it
+        // was started by Touch, Hold-Home, or Toggle-Home.
+        ADTrace("onPTTTouchDown while recording -> stop");
+        [self appendLog:@"[Touch] 点击停止"];
+        [self stopRecordingFrom:@"TouchStop"];
+        return;
+    }
     self.touchRecording = YES;
     [self startRecordingFrom:@"Touch"];
 }

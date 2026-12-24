@@ -28,3 +28,43 @@
 ## Phase 4：极简原生 Win32 悬浮状态条
 - [x] 原生分层置顶鼠标穿透不抢焦点窗口（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`），GDI 双缓冲绘制，零新依赖。
 - [x] 定位光标所在显示器工作区底部居中：录音中波形 / 识别中 / 1.5s 红字错误条自动消失。
+
+---
+
+# AgentDeck v1.2 开发计划（iOS 6 移动端 + 远程按键协议）
+
+> 记录时间：2026-12-25
+> 明确排除（按用户真实使用反馈）：
+> - **移除「回放录音」按钮**（不需要）
+> - **不做「重发上一条」按钮**（不需要）
+
+## Phase 5：修复真机阻断 Bug（短按 Home 开关直接回桌面 + 假录音中）
+- [x] **5.1 根因确认与真机实锤（`ios6-tweak/Tweak.xm`）**：
+  - `ADMenuUp` 在 `origMenuUp` 返回后立刻清零 `gSuppressQuitOnce` / `gSuppressQuitUntil`；同时真机日志确认 iOS 6.1.3 的 `-[SpringBoard quitTopApplication:]` 参数是 `GSEventRef`（`v12@0:4^{__GSEvent=}8`）而非 `SBApplication *`，且短按 Home 根本不调用 `quitTopApplication:`，实际走的是 **`-[SBUIController clickedMenuButton]`**（`c8@0:4`）。
+  - 同时 `ADMenuUp` 未校验前台状态仍发出了 `toggle.flip`，使退到后台的 App 切入假「录音中」。
+- [x] **5.2 修复与真机验证**：
+  - `ADMenuUp` 保留尚未消费的抑制标志（窗口放宽至 `0.75s`），仅在下次 `ADMenuDown` / 超时 / 消费 / 击杀开关 / 设置变更时清理。
+  - 新增 Hook `-[SBUIController clickedMenuButton]`（命中时返回 `YES` 消费该次单击），并保留 `quitTopApplication:` 兜底；统一使用进程内 `ADIsOurAppFront(sb) && !ADDeviceBusy(sb)` 校验，绝不向 `GSEventRef` 发 ObjC 消息。
+  - `ADMenuUp` 与 App 侧 `handleToggleFlip` / `handlePTTStart` / `startRecordingFrom:` 均校验前台活跃态，监听 `UIApplicationDidEnterBackgroundNotification` 退后台自动停录。
+  - 真机验证：`SpringBoard pid=6493` 日志确认 `SBUIController clickedMenuButton suppressed once` 连续 **14/14** 命中，短按开关、长按、双击多任务、电源锁屏、设置切模式及右上角「退出」均正常。
+
+## Phase 6：远程按键功能、按钮交互与重连上限（替换「回放录音」）
+- [x] **6.1 协议扩展（向后兼容）**：在 `proto/voice-device-v2.md`、`desktop-ime/src/protocol.rs`、`net.rs`、`win/inject.rs` 中新增 `0x09 KEY_ACTION`（`{"key":"backspace"|"enter","repeat":1..10}`，payload 上限 256 B；受 `toggles.auto_inject()` 与自身窗口/壳窗口/全屏/UIPI 安全守卫约束；补充单测与 `protocol_e2e`）。
+- [x] **6.2 iOS 6 App 按钮重构（`ios6-app/src/ADRootViewController.m` / `ADSettingsViewController.m`）**：
+  - 移除「回放录音」按钮、`AVAudioPlayer` 与设置页「保留最近一条录音」行，`recorderDidStop:` 立即 `discard` 释放内存。
+  - 底部操作栏改为 **「⌫ 退格」|「↵ 回车」|「重连」**（退格支持按住 `0.40s` 后每 `0.12s` 连删，离线置灰提示 `[Key] 未连接 PC`，空闲点击带 `1104` 轻提示音）。
+  - 录音态点击屏幕大按钮可停止**任意模式**（长按 Home / 短按开关 / 触屏）启动的录音，按钮文字切换为「点击停止录音」；删除按钮下方副标题行（`pttSubtitle`）并垂直居中主标题。
+- [x] **6.3 自动重连次数上限（`ADNetClient.h/.m`）**：新增 `ADNetStateStopped = 3` 与 `maxAutoRetries`（默认 `10`，`0` 表示无限），连续失败达上限后休眠在 wake pipe（零轮询省电），点击「重连」/ 设置页重连 / 修改地址端口立即唤醒并清零计数恢复连接。
+
+## Phase 7：iOS 6 App 状态真实性 & 听觉/触觉反馈（参考 `CoMic` / `QuicMic`）
+- [ ] **7.1 修掉假连接与假“等待识别”**：`ADNetClient` 仅在收到 `HELLO_ACK` 后才切换 `ADNetStateConnected`；`ADRootViewController` 区分 `idle / recording / localOnly / sending / waitingResult / resultOK / resultFailed`，离线录音与断线丢帧不再误显示“等待识别”。
+- [ ] **7.2 补全开始/停止/成功/失败反馈**：`AudioServicesPlaySystemSound` + 震动区分开始(`1113`)、结束(`1114`)、按键/失败提示，盲操 Home 键清晰可控。
+- [ ] **7.3 软件增益 + RMS 电平 + 削波红闪 1s**：浮点感知增益 + 软限幅，电平条改用 RMS 驱动、削波红闪 1.0s；缓冲调整为 `4~5×1600B`（50ms）降低延迟。
+
+## Phase 8：iOS 6 App 连接便利性、稳定性与省电（P1/P2）
+- [ ] **8.1 RTT 测速展示**：`PING` 携带时间戳，`PONG` 回算平滑 RTT 并显示在连接状态行。
+- [ ] **8.2 LAN UDP 自动发现**：`getifaddrs()` 广播探测 + 设置页一键扫描填入 IP:Port（保留手动填写兜底）。
+- [ ] **8.3 采集卡死 Watchdog & 可选 `AVAudioSessionMode`**：超过 2.5–3s 无回调自动停录并提示；设置页支持对比 `Default` / `Measurement` / `VoiceChat`。
+- [ ] **8.4 识别结果完整预览/复制 + 触屏上滑取消**：结果区支持滚动/展开复制；触屏按钮滑出取消不发送。
+- [ ] **8.5 按需刷新 UI、暗屏省电遮罩、Wi-Fi 可达性感知与退避**（`SCNetworkReachability`）；来电中断结束改为提示不自动开麦。
+

@@ -122,6 +122,24 @@ static BOOL ADTweakEnabled(void) {
     return [v boolValue];
 }
 
+/// Extracts displayIdentifier (preferred) or bundleIdentifier from an
+/// SBApplication instance. Only call on verified SBApplication objects —
+/// never on a GSEventRef.
+static NSString *ADAppBundle(id app) {
+    if (app == nil) return nil;
+    SEL dispSel = NSSelectorFromString(@"displayIdentifier");
+    if ([app respondsToSelector:dispSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(app, dispSel);
+        if ([v isKindOfClass:[NSString class]]) return v;
+    }
+    SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
+    if ([app respondsToSelector:bidSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(app, bidSel);
+        if ([v isKindOfClass:[NSString class]]) return v;
+    }
+    return nil;
+}
+
 /// In-process frontmost lookup. Returns nil when the front app is suspended or
 /// when SpringBoard does not expose the selector.
 static NSString *ADFrontBundle(id sb) {
@@ -138,17 +156,7 @@ static NSString *ADFrontBundle(id sb) {
         return nil;
     }
 
-    SEL dispSel = NSSelectorFromString(@"displayIdentifier");
-    if ([app respondsToSelector:dispSel]) {
-        id v = ((id (*)(id, SEL))objc_msgSend)(app, dispSel);
-        if ([v isKindOfClass:[NSString class]]) return v;
-    }
-    SEL bidSel = NSSelectorFromString(@"bundleIdentifier");
-    if ([app respondsToSelector:bidSel]) {
-        id v = ((id (*)(id, SEL))objc_msgSend)(app, bidSel);
-        if ([v isKindOfClass:[NSString class]]) return v;
-    }
-    return nil;
+    return ADAppBundle(app);
 }
 
 static BOOL ADIsOurAppFront(id sb) {
@@ -201,7 +209,8 @@ static BOOL ADDeviceBusy(id sb) {
 static void (*origMenuDown)(id, SEL, void *);
 static void (*origMenuUp)(id, SEL, void *);
 static void (*origMenuHeld)(id, SEL);
-static void (*origQuitTop)(id, SEL, id);
+static void (*origQuitTop)(id, SEL, void *);
+static BOOL (*origClickedMenuButton)(id, SEL);
 static BOOL (*origShouldAssistant)(id, SEL);
 static BOOL (*origShouldVoiceControl)(id, SEL);
 
@@ -211,19 +220,30 @@ static BOOL gDownInOurApp = NO;
 static BOOL gHoldActive = NO;
 /// True when the current down should be turned into a toggle flip on up.
 static BOOL gToggleArmed = NO;
-/// Set for exactly the one `quitTopApplication:` call that ends a handled press.
+/// Set for exactly the one `quitTopApplication:` call that ends a handled
+/// short-press in toggle mode. Preserved across `origMenuUp` returning because
+/// iOS 6 may invoke `quitTopApplication:` asynchronously after its double-tap
+/// wait window (~0.35-0.45 s).
 static BOOL gSuppressQuitOnce = NO;
+/// Mode captured when `gSuppressQuitOnce` was armed. Kept separate from
+/// `gPressMode` so clearing press state cannot lose an async suppression.
+static int gSuppressQuitMode = -1;
 /// The mode captured on down.  A settings change during a press must not turn
 /// the matching up event into a different gesture.
 static int gPressMode = 0;
 static NSTimeInterval gSuppressQuitUntil = 0;
 
+static void ADClearQuitSuppression(void) {
+    gSuppressQuitOnce = NO;
+    gSuppressQuitUntil = 0;
+    gSuppressQuitMode = -1;
+}
+
 static void ADResetPressState(void) {
     gDownInOurApp = NO;
     gHoldActive = NO;
     gToggleArmed = NO;
-    gSuppressQuitOnce = NO;
-    gSuppressQuitUntil = 0;
+    ADClearQuitSuppression();
     gPressMode = 0;
 }
 
@@ -239,9 +259,10 @@ static void ADMenuDown(id self, SEL _cmd, void *event) {
     int mode = ADTriggerMode();
 
     // Decide BEFORE the original runs, so any synchronous Siri predicate query
-    // inside SpringBoard already sees the right gate.
-    gSuppressQuitOnce = NO;
-    gSuppressQuitUntil = 0;
+    // inside SpringBoard already sees the right gate. Also clears any stale
+    // async quit suppression from a previous press (e.g. first tap of a
+    // double-press).
+    ADClearQuitSuppression();
     gPressMode = mode;
     gHoldActive = NO;
     gDownInOurApp = enabled && mode != 2 && ADIsOurAppFront(self) && !ADDeviceBusy(self);
@@ -271,24 +292,27 @@ static void ADMenuUp(id self, SEL _cmd, void *event) {
     BOOL wasHold = gHoldActive;
     BOOL wasToggle = gToggleArmed && gDownInOurApp && gPressMode == 1;
 
-    // SpringBoard calls quitTopApplication: synchronously from inside its own
-    // up handler.  Arm the one-shot suppression before calling the original.
+    // SpringBoard may handle a single Home press via either
+    // -[SBUIController clickedMenuButton] or -[SpringBoard quitTopApplication:],
+    // either synchronously inside menuButtonUp: or asynchronously when the
+    // double-tap wait timer expires. Arm a one-shot window (0.75 s).
     if (wasToggle && enabled && mode == 1) {
         gSuppressQuitOnce = YES;
-        gSuppressQuitUntil = now + 0.35;
+        gSuppressQuitUntil = now + 0.75;
+        gSuppressQuitMode = 1;
     }
 
     // RULE 1: the original always runs, first.
     if (origMenuUp) origMenuUp(self, _cmd, event);
 
-    // The press ends here.  A synchronous quit callback has consumed and
-    // cleared the flag; clear any unconsumed flag before returning.
+    // Clear per-press gates so Siri / VoiceControl predicates return to normal,
+    // but DO NOT clear an unconsumed gSuppressQuitOnce / gSuppressQuitUntil
+    // here: an async quitTopApplication: still needs to see it.
     gHoldActive = NO;
     gToggleArmed = NO;
     gDownInOurApp = NO;
-    if (gSuppressQuitOnce) {
-        gSuppressQuitOnce = NO;
-        gSuppressQuitUntil = 0;
+    if (gSuppressQuitOnce && now > gSuppressQuitUntil) {
+        ADClearQuitSuppression();
     }
 
     if (wasHold) {
@@ -297,8 +321,16 @@ static void ADMenuUp(id self, SEL _cmd, void *event) {
     }
 
     if (wasToggle && enabled && mode == 1) {
-        notify_post(AD_NOTIFY_TOGGLE_FLIP);
-        ADLog("up -> toggle.flip");
+        // Only post toggle.flip while our app is actually frontmost (if the
+        // system already suspended/exited it, do not create a fake recording
+        // state in the background).
+        if (ADIsOurAppFront(self) && !ADDeviceBusy(self)) {
+            notify_post(AD_NOTIFY_TOGGLE_FLIP);
+            ADLog("up -> toggle.flip (suppressArmed=%d)", (int)gSuppressQuitOnce);
+        } else {
+            ADClearQuitSuppression();
+            ADLog("up: toggle suppressed (app no longer frontmost)");
+        }
     }
 
     if (hadDown && gPressMode != 2) notify_post(AD_NOTIFY_HOME_UP);
@@ -328,22 +360,48 @@ static void ADMenuHeld(id self, SEL _cmd) {
     if (origMenuHeld) origMenuHeld(self, _cmd);
 }
 
-/// Only ever suppresses the single quit that ends a handled press. Everything
-/// else — the double-press multitask gesture, a press outside our app — passes
-/// through untouched.
-static void ADQuitTopApplication(id self, SEL _cmd, id application) {
+static BOOL ADShouldSuppressSingleHome(id sb, const char *where) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (gSuppressQuitOnce && now <= gSuppressQuitUntil && !ADKilled() &&
-        ADTweakEnabled() && ADTriggerMode() == 1 && gPressMode == 1 &&
-        gDownInOurApp) {
-        gSuppressQuitOnce = NO;
-        gSuppressQuitUntil = 0;
-        ADLog("quitTopApplication suppressed once");
+    BOOL armed = gSuppressQuitOnce;
+    BOOL inWindow = now <= gSuppressQuitUntil;
+    BOOL isOurApp = ADIsOurAppFront(sb);
+    BOOL busy = ADDeviceBusy(sb);
+    if (armed && inWindow && !ADKilled() &&
+        ADTweakEnabled() && ADTriggerMode() == 1 && gSuppressQuitMode == 1 &&
+        isOurApp && !busy) {
+        ADClearQuitSuppression();
+        ADLog("%s suppressed once", where);
+        return YES;
+    }
+    if (armed) {
+        NSString *front = ADFrontBundle(sb);
+        ADLog("%s pass-through (inWin=%d ourApp=%d busy=%d mode=%d front=%s)",
+              where, (int)inWindow, (int)isOurApp, (int)busy, ADTriggerMode(),
+              front ? [front UTF8String] : "(nil)");
+    }
+    ADClearQuitSuppression();
+    return NO;
+}
+
+/// Only ever suppresses the single quit that ends a handled toggle press.
+/// NOTE: On iOS 6, `-[SpringBoard quitTopApplication:(GSEventRef)event]` takes
+/// a GSEventRef (NOT an SBApplication *), so we must NEVER send Objective-C
+/// messages to `event`. We verify the target in-process via `ADIsOurAppFront`.
+static void ADQuitTopApplication(id self, SEL _cmd, void *event) {
+    if (ADShouldSuppressSingleHome(self, "quitTopApplication")) {
         return;
     }
-    gSuppressQuitOnce = NO;
-    gSuppressQuitUntil = 0;
-    if (origQuitTop) origQuitTop(self, _cmd, application);
+    if (origQuitTop) origQuitTop(self, _cmd, event);
+}
+
+/// Primary single-Home-click handler on iOS 6. Returning YES tells SpringBoard
+/// the click was consumed without suspending the frontmost app.
+static BOOL ADClickedMenuButton(id self, SEL _cmd) {
+    id sb = [UIApplication sharedApplication];
+    if (ADShouldSuppressSingleHome(sb, "SBUIController clickedMenuButton")) {
+        return YES;
+    }
+    return origClickedMenuButton ? origClickedMenuButton(self, _cmd) : NO;
 }
 
 static BOOL ADShouldAssistant(id self, SEL _cmd) {
@@ -369,7 +427,23 @@ static BOOL ADShouldVoiceControl(id self, SEL _cmd) {
 static void ADOnSettingsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name,
                                const void *object, CFDictionaryRef info) {
     ADInvalidatePrefs();
-    ADLog("settings changed");
+    ADResetPressState();
+    ADLog("settings changed (mode=%d enabled=%d)", ADTriggerMode(), (int)ADTweakEnabled());
+}
+
+static void ADLogMatchingSelectors(Class cls, const char *clsName) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    if (!methods) return;
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = sel_getName(method_getName(methods[i]));
+        if (name && (strstr(name, "Menu") || strstr(name, "menu") ||
+                     strstr(name, "quitTop") || strstr(name, "TopApplication"))) {
+            ADLog("sel %s -%s (%s)", clsName, name, method_getTypeEncoding(methods[i]));
+        }
+    }
+    free(methods);
 }
 
 __attribute__((constructor)) static void AgentDeckInit(void) {
@@ -383,16 +457,31 @@ __attribute__((constructor)) static void AgentDeckInit(void) {
         MSHookMessageEx(sb, @selector(menuButtonUp:), (IMP)ADMenuUp, (IMP *)&origMenuUp);
         MSHookMessageEx(sb, NSSelectorFromString(@"_menuButtonWasHeld"),
                         (IMP)ADMenuHeld, (IMP *)&origMenuHeld);
-        // Only hooked if it exists; on some builds the selector is named
-        // differently and the toggle mode simply falls back to not suppressing.
-        if ([sb instancesRespondToSelector:NSSelectorFromString(@"quitTopApplication:")]) {
-            MSHookMessageEx(sb, NSSelectorFromString(@"quitTopApplication:"),
-                            (IMP)ADQuitTopApplication, (IMP *)&origQuitTop);
-            ADLog("hooked quitTopApplication:");
+        SEL quitSel = NSSelectorFromString(@"quitTopApplication:");
+        Method quitMethod = class_getInstanceMethod(sb, quitSel);
+        if (quitMethod != NULL) {
+            const char *enc = method_getTypeEncoding(quitMethod);
+            MSHookMessageEx(sb, quitSel, (IMP)ADQuitTopApplication, (IMP *)&origQuitTop);
+            ADLog("hooked quitTopApplication: enc=%s", enc ? enc : "?");
         } else {
             ADLog("quitTopApplication: not found; toggle mode will not suppress quit");
         }
         ADLog("hooked down=%p up=%p held=%p", origMenuDown, origMenuUp, origMenuHeld);
+        ADLogMatchingSelectors(sb, "SpringBoard");
+    }
+
+    Class uic = objc_getClass("SBUIController");
+    if (uic) {
+        SEL clickSel = NSSelectorFromString(@"clickedMenuButton");
+        Method clickMethod = class_getInstanceMethod(uic, clickSel);
+        if (clickMethod != NULL) {
+            const char *enc = method_getTypeEncoding(clickMethod);
+            MSHookMessageEx(uic, clickSel, (IMP)ADClickedMenuButton, (IMP *)&origClickedMenuButton);
+            ADLog("hooked SBUIController clickedMenuButton enc=%s", enc ? enc : "?");
+        } else {
+            ADLog("SBUIController clickedMenuButton not found");
+        }
+        ADLogMatchingSelectors(uic, "SBUIController");
     }
 
     Class ac = objc_getClass("SBAssistantController");

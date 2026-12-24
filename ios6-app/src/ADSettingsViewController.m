@@ -157,7 +157,7 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
     switch (section) {
         case ADSettingsSectionConnection:  return 4; // host, port, name, reconnect
         case ADSettingsSectionTrigger:     return 3; // hold, toggle, touch
-        case ADSettingsSectionInteraction: return 4; // always-on, haptic, sound, keep
+        case ADSettingsSectionInteraction: return 3; // always-on, haptic, sound
         case ADSettingsSectionTweak:       return 1; // master switch
     }
     return 0;
@@ -213,8 +213,7 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
             switch (indexPath.row) {
                 case 0: key = ADKeyScreenAlwaysOn;  title = @"屏幕常亮"; break;
                 case 1: key = ADKeyHapticOnStart;   title = @"开始时震动"; break;
-                case 2: key = ADKeySoundOnStart;    title = @"开始时提示音"; break;
-                default: key = ADKeyKeepLastRecording; title = @"保留最近一条录音"; break;
+                default: key = ADKeySoundOnStart;   title = @"开始时提示音"; break;
             }
             cell.textLabel.text = title;
             cell.accessoryType = [self boolForKey:key]
@@ -279,8 +278,7 @@ static NSString *const ADCellIdentifier = @"ADSettingsCell";
             switch (indexPath.row) {
                 case 0: key = ADKeyScreenAlwaysOn; break;
                 case 1: key = ADKeyHapticOnStart; break;
-                case 2: key = ADKeySoundOnStart; break;
-                default: key = ADKeyKeepLastRecording; break;
+                default: key = ADKeySoundOnStart; break;
             }
             [self setBool:![self boolForKey:key] forKey:key];
             [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ADSettingsSectionInteraction]

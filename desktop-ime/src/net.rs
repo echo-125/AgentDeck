@@ -21,8 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{
-    self, AudioStart, Frame, FRAME_AUDIO_PCM, FRAME_AUDIO_START, FRAME_AUDIO_STOP, FRAME_HELLO,
-    FRAME_PING, FRAME_PONG, FRAME_RESULT,
+    self, AudioStart, Frame, KeyActionRequest, FRAME_AUDIO_PCM, FRAME_AUDIO_START,
+    FRAME_AUDIO_STOP, FRAME_HELLO, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG, FRAME_RESULT,
 };
 use crate::state::{AppState, ConnectionId, DeviceSession, Notify};
 
@@ -1106,6 +1106,36 @@ fn serve_connection(
                             }
                         }
                     }
+                }
+            }
+            FRAME_KEY_ACTION => {
+                if let Some(req) = KeyActionRequest::from_json(&frame.payload) {
+                    if shared.state.toggles.auto_inject() {
+                        match crate::win::inject::send_key_action(req.key, req.repeat) {
+                            Ok(msg) => {
+                                crate::win::log::info(&msg);
+                                shared.state.set_last_inject(msg);
+                            }
+                            Err(err) => {
+                                let msg = format!("远程按键未执行: {err}");
+                                crate::win::log::warn(&msg);
+                                shared.state.set_last_inject(msg);
+                            }
+                        }
+                    } else {
+                        let msg = format!(
+                            "跳过远程按键 {}（自动上屏已关闭）",
+                            req.key.label()
+                        );
+                        crate::win::log::info(&msg);
+                        shared.state.set_last_inject(msg);
+                    }
+                    shared.state.notify(Notify::Status);
+                } else {
+                    crate::win::log::warn(&format!(
+                        "忽略非法 KEY_ACTION 帧（{} 字节）",
+                        frame.payload.len()
+                    ));
                 }
             }
             // RESULT / PONG are server-to-device; unknown frame types are

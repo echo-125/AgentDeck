@@ -16,9 +16,14 @@ pub const FRAME_PING: u8 = 0x05;
 pub const FRAME_PONG: u8 = 0x06;
 pub const FRAME_HELLO: u8 = 0x07;
 pub const FRAME_HELLO_ACK: u8 = 0x08;
+pub const FRAME_KEY_ACTION: u8 = 0x09;
 
 /// Upper bound for one frame; a 60 s 16 kHz mono chunk is ~1.9 MB.
 pub const MAX_PAYLOAD: usize = 4 << 20;
+/// Upper bound for a `KEY_ACTION` JSON payload.
+pub const MAX_KEY_ACTION_BYTES: usize = 256;
+/// Maximum number of synthetic key presses accepted in a single `KEY_ACTION`.
+pub const MAX_KEY_ACTION_REPEAT: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -342,6 +347,54 @@ impl AudioStart {
     }
 }
 
+/// Allowed remote key actions sent by `FRAME_KEY_ACTION` (`0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Backspace,
+    Enter,
+}
+
+impl KeyAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyAction::Backspace => "退格",
+            KeyAction::Enter => "回车",
+        }
+    }
+}
+
+/// Parsed `KEY_ACTION` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyActionRequest {
+    pub key: KeyAction,
+    pub repeat: u32,
+}
+
+impl KeyActionRequest {
+    /// Parses a bounded JSON payload. Returns `None` for empty, oversized,
+    /// malformed, or unknown keys so callers can safely ignore them without
+    /// dropping the connection.
+    pub fn from_json(payload: &[u8]) -> Option<Self> {
+        if payload.is_empty() || payload.len() > MAX_KEY_ACTION_BYTES {
+            return None;
+        }
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            key: String,
+            #[serde(default)]
+            repeat: Option<u32>,
+        }
+        let raw: Raw = serde_json::from_slice(payload).ok()?;
+        let key = match raw.key.trim().to_ascii_lowercase().as_str() {
+            "backspace" => KeyAction::Backspace,
+            "enter" => KeyAction::Enter,
+            _ => return None,
+        };
+        let repeat = raw.repeat.unwrap_or(1).clamp(1, MAX_KEY_ACTION_REPEAT);
+        Some(KeyActionRequest { key, repeat })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +600,47 @@ mod tests {
             matches!(got, Err(FrameError::PayloadTooLarge(_))),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn key_action_parses_backspace_and_enter_with_clamped_repeat() {
+        assert_eq!(
+            KeyActionRequest::from_json(br#"{"key":"backspace"}"#),
+            Some(KeyActionRequest {
+                key: KeyAction::Backspace,
+                repeat: 1,
+            })
+        );
+        assert_eq!(
+            KeyActionRequest::from_json(br#"{"key":"ENTER","repeat":3}"#),
+            Some(KeyActionRequest {
+                key: KeyAction::Enter,
+                repeat: 3,
+            })
+        );
+        assert_eq!(
+            KeyActionRequest::from_json(br#"{"key":"backspace","repeat":0}"#),
+            Some(KeyActionRequest {
+                key: KeyAction::Backspace,
+                repeat: 1,
+            })
+        );
+        assert_eq!(
+            KeyActionRequest::from_json(br#"{"key":"backspace","repeat":99}"#),
+            Some(KeyActionRequest {
+                key: KeyAction::Backspace,
+                repeat: MAX_KEY_ACTION_REPEAT,
+            })
+        );
+    }
+
+    #[test]
+    fn key_action_rejects_empty_oversized_broken_or_unknown_payloads() {
+        assert!(KeyActionRequest::from_json(b"").is_none());
+        assert!(KeyActionRequest::from_json(b"{oops").is_none());
+        assert!(KeyActionRequest::from_json(br#"{"key":"escape"}"#).is_none());
+        assert!(KeyActionRequest::from_json(br#"{"repeat":1}"#).is_none());
+        let oversized = vec![b' '; MAX_KEY_ACTION_BYTES + 1];
+        assert!(KeyActionRequest::from_json(&oversized).is_none());
     }
 }

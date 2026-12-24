@@ -38,6 +38,7 @@ static const uint8_t kFramePing       = 0x05;
 static const uint8_t kFramePong       = 0x06;
 static const uint8_t kFrameHello      = 0x07;
 static const uint8_t kFrameHelloAck   = 0x08;
+static const uint8_t kFrameKeyAction  = 0x09;
 
 /// How long to wait between reconnect attempts, in seconds. The first few are
 /// quick so a transient blip heals fast; after that it backs off so a PC that is
@@ -45,6 +46,7 @@ static const uint8_t kFrameHelloAck   = 0x08;
 static const NSTimeInterval kRetryFast = 1.0;
 static const NSTimeInterval kRetrySlow = 3.0;
 static const int kFastRetries = 5;
+static const NSUInteger kDefaultMaxAutoRetries = 10;
 
 /// Send a keepalive this often.
 static const NSTimeInterval kPingSeconds = 8.0;
@@ -95,6 +97,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     NSString *_hostValue;
     NSInteger _portValue;
     NSString *_deviceNameValue;
+    NSUInteger _maxAutoRetriesValue;
     ADNetState _state;
     /// Complete frames waiting to be transmitted.
     NSMutableArray *_txQueue;
@@ -159,6 +162,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         _hostValue = @"192.168.1.100";
         _portValue = 7801;
         _deviceNameValue = @"iPhone 4s";
+        _maxAutoRetriesValue = kDefaultMaxAutoRetries;
     }
     return self;
 }
@@ -218,6 +222,19 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     NSString *copy = [deviceName copy];
     pthread_mutex_lock(&_lock);
     _deviceNameValue = copy;
+    pthread_mutex_unlock(&_lock);
+}
+
+- (NSUInteger)maxAutoRetries {
+    pthread_mutex_lock(&_lock);
+    NSUInteger v = _maxAutoRetriesValue;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (void)setMaxAutoRetries:(NSUInteger)maxAutoRetries {
+    pthread_mutex_lock(&_lock);
+    _maxAutoRetriesValue = maxAutoRetries;
     pthread_mutex_unlock(&_lock);
 }
 
@@ -316,6 +333,17 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     [self _enqueueFrameType:kFrameAudioStop payload:nil];
 }
 
+- (BOOL)sendKeyAction:(NSString *)key {
+    if (![key isKindOfClass:[NSString class]]) return NO;
+    if (![key isEqualToString:@"backspace"] && ![key isEqualToString:@"enter"]) {
+        return NO;
+    }
+    NSDictionary *body = @{ @"key": key };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+    if (json == nil) return NO;
+    return [self _enqueueFrameType:kFrameKeyAction payload:json];
+}
+
 #pragma mark - queueing
 
 /// Evicts queued frames until `need` more bytes fit. PCM is discarded first
@@ -356,10 +384,10 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 ///    before HELLO_ACK can never leak into a new session.
 ///  * START/STOP/PING/PONG are only accepted on a live connection.
 ///  * The queue is bounded (kMaxTxBytes); oldest PCM is evicted first.
-- (void)_enqueueFrameType:(uint8_t)type payload:(NSData *)payload {
-    if (type == kFrameHello) return;
+- (BOOL)_enqueueFrameType:(uint8_t)type payload:(NSData *)payload {
+    if (type == kFrameHello) return NO;
     NSUInteger n = payload.length;
-    if (n > kMaxFramePayload) return;
+    if (n > kMaxFramePayload) return NO;
     NSData *frame = ADMakeFrame(type, payload);
 
     pthread_mutex_lock(&_lock);
@@ -370,6 +398,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         case kFrameAudioStop:  accept = (_connected && _audioOpen); break;
         case kFramePing:       accept = (_connected && _handshaked); break;
         case kFramePong:       accept = _connected; break;
+        case kFrameKeyAction:  accept = (_connected && _handshaked); break;
         default:               accept = NO; break;
     }
     if (accept && ![self _makeRoomLocked:frame.length]) accept = NO;
@@ -384,6 +413,7 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         [self _wakeWorkerLocked];
     }
     pthread_mutex_unlock(&_lock);
+    return accept;
 }
 
 #pragma mark - state
@@ -515,6 +545,26 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 - (void)_drainWakePipe {
     uint8_t drain[64];
     while (read(_wake[0], drain, sizeof(drain)) > 0) {}
+}
+
+/// Parks the worker thread with zero polling until `stop` or `reconnectNow`
+/// writes to the wake pipe. Worker only.
+- (void)_waitUntilWoken {
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = _wake[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (pfd.revents & POLLIN) {
+            [self _drainWakePipe];
+        }
+        return;
+    }
 }
 
 #pragma mark - transmit (worker thread only)
@@ -767,8 +817,38 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 
             int fd = [self _openSocketToHost:host port:port];
             if (fd < 0) {
-                [self _setState:ADNetStateOffline detail:@"connect failed"];
+                pthread_mutex_lock(&_lock);
+                BOOL pendingStop = _stopRequested;
+                BOOL pendingReconnect = _reconnectRequested;
+                if (pendingReconnect) _reconnectRequested = NO;
+                pthread_mutex_unlock(&_lock);
+                if (pendingStop) break;
+                if (pendingReconnect) {
+                    attempts = 0;
+                    continue;
+                }
+
                 attempts++;
+                NSUInteger limit = self.maxAutoRetries;
+                if (limit > 0 && attempts >= limit) {
+                    NSString *countStr = [NSString stringWithFormat:@"%lu",
+                                          (unsigned long)attempts];
+                    [self _setState:ADNetStateStopped detail:countStr];
+                    for (;;) {
+                        [self _waitUntilWoken];
+                        pthread_mutex_lock(&_lock);
+                        stop = _stopRequested;
+                        BOOL reconnect = _reconnectRequested;
+                        if (reconnect) _reconnectRequested = NO;
+                        pthread_mutex_unlock(&_lock);
+                        if (stop || reconnect) break;
+                    }
+                    if (stop) break;
+                    attempts = 0;
+                    continue;
+                }
+
+                [self _setState:ADNetStateOffline detail:@"connect failed"];
                 NSTimeInterval wait = (attempts <= kFastRetries) ? kRetryFast : kRetrySlow;
                 [self _waitSeconds:wait];
                 pthread_mutex_lock(&_lock);

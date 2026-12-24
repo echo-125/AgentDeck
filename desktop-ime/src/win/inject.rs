@@ -47,7 +47,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_V,
+    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyImage, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
@@ -970,6 +970,55 @@ pub fn press_chord(chord: Chord) -> bool {
 
 pub fn press_enter() -> bool {
     press_sequence(&[(VK_RETURN, false), (VK_RETURN, true)])
+}
+
+/// Sends a single remote key action (`backspace` or `enter`) to the foreground
+/// window while enforcing the exact same own/shell/fullscreen/UIPI safety
+/// guards as text injection. Returns a human-readable summary on success or a
+/// block/failure reason on error.
+pub fn send_key_action(key: crate::protocol::KeyAction, repeat: u32) -> Result<String, String> {
+    let count = repeat.clamp(1, crate::protocol::MAX_KEY_ACTION_REPEAT);
+    let _tx = clipboard_mutex();
+
+    let Some(target) = sample_target() else {
+        return Err("没有前台窗口".into());
+    };
+    if target.own {
+        return Err("焦点在本工具自己的窗口上，已跳过远程按键".into());
+    }
+    if target.shell {
+        return Err(format!("焦点在桌面/任务栏（{}），已跳过远程按键", target.class));
+    }
+    if target.fullscreen {
+        let app = target_label(&target);
+        return Err(format!("焦点在全屏应用（{app}），已跳过远程按键"));
+    }
+    if target.elevated {
+        let app = target_label(&target);
+        return Err(format!("目标窗口 {app} 为管理员权限（UIPI 拦截），已跳过远程按键"));
+    }
+    if !target.still_foreground() {
+        return Err("前台窗口已变化，已取消远程按键".into());
+    }
+
+    let vk = match key {
+        crate::protocol::KeyAction::Backspace => VK_BACK,
+        crate::protocol::KeyAction::Enter => VK_RETURN,
+    };
+    let app = target_label(&target);
+    for i in 0..count {
+        if i > 0 && !target.still_foreground() {
+            return Err("前台窗口已变化，已中断远程按键".into());
+        }
+        if !press_sequence(&[(vk, false), (vk, true)]) {
+            return Err(format!("远程按键 {} 注入失败（SendInput 被拒绝）", key.label()));
+        }
+    }
+    if count == 1 {
+        Ok(format!("已发送按键 {} → {}", key.label(), app))
+    } else {
+        Ok(format!("已发送按键 {}×{} → {}", key.label(), count, app))
+    }
 }
 
 /// Sends text directly via `KEYEVENTF_UNICODE` without touching the clipboard.
