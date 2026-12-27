@@ -29,16 +29,14 @@ pub fn from_wide(buf: &[u16]) -> String {
 }
 
 /// Posts a UI notification. Safe from any thread; a zero handle (window not
-/// created yet) is silently ignored.
-pub fn post_notify(hwnd: *mut std::ffi::c_void, tag: Notify) {
+/// created yet) is silently ignored. Returns whether the message was queued.
+pub fn post_notify(hwnd: *mut std::ffi::c_void, tag: Notify) -> bool {
     if hwnd.is_null() {
-        return;
+        return false;
     }
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-    unsafe {
-        let _ = PostMessageW(HWND(hwnd), MSG_NOTIFY, WPARAM(tag as usize), LPARAM(0));
-    }
+    unsafe { PostMessageW(HWND(hwnd), MSG_NOTIFY, WPARAM(tag as usize), LPARAM(0)).is_ok() }
 }
 
 #[cfg(test)]

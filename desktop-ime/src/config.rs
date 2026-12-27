@@ -68,6 +68,31 @@ impl AsrBackend {
     }
 }
 
+/// Display mode for the persistent floating mini status window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MiniWindowMode {
+    #[default]
+    Pill,
+    Ball,
+}
+
+impl MiniWindowMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            MiniWindowMode::Pill => MiniWindowMode::Ball,
+            MiniWindowMode::Ball => MiniWindowMode::Pill,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MiniWindowMode::Pill => "胶囊",
+            MiniWindowMode::Ball => "悬浮球",
+        }
+    }
+}
+
 /// `f32::clamp` lets NaN through and leaves infinities at the boundaries, so a
 /// hand-edited `nan`/`inf` in TOML could poison audio math and model flags.
 fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -266,6 +291,15 @@ pub struct Config {
     pub save_last_wav: bool,
     /// Show the minimal click-through floating status pill near the cursor.
     pub overlay_enabled: bool,
+    /// Show the persistent always-on-top draggable mini status window.
+    pub mini_window_enabled: bool,
+    /// `"pill"` (compact bar) or `"ball"` (circular badge).
+    pub mini_window_mode: MiniWindowMode,
+    /// Saved top-left screen coordinates for the mini window.
+    pub mini_window_x: Option<i32>,
+    pub mini_window_y: Option<i32>,
+    /// Global opacity (100..=255) for the mini window layered surface.
+    pub mini_window_opacity: u8,
     pub asr: AsrSettings,
     pub corrections: Vec<TermRule>,
     pub presets: Vec<Preset>,
@@ -295,6 +329,11 @@ impl Default for Config {
             rules_file: "rules.txt".into(),
             save_last_wav: true,
             overlay_enabled: true,
+            mini_window_enabled: true,
+            mini_window_mode: MiniWindowMode::Pill,
+            mini_window_x: None,
+            mini_window_y: None,
+            mini_window_opacity: 235,
             asr: AsrSettings::default(),
             corrections: default_rules(),
             presets: vec![Preset::default()],
@@ -406,6 +445,7 @@ impl Config {
         }
         self.restore_delay_ms = self.restore_delay_ms.clamp(20, 2000);
         self.paste_delay_ms = self.paste_delay_ms.clamp(10, 2000);
+        self.mini_window_opacity = self.mini_window_opacity.clamp(100, 255);
         self.asr.silence_rms =
             finite_or(self.asr.silence_rms, crate::audio::SILENCE_RMS).clamp(0.0001, 0.5);
         self.asr.min_voice_seconds =
@@ -764,5 +804,29 @@ temperature = nan
         assert!(apps.contains(&"wt.exe".to_string()));
         // A browser must not be in it.
         assert!(!apps.contains(&"chrome.exe".to_string()));
+    }
+
+    #[test]
+    fn mini_window_defaults_round_trip_and_clamp_opacity() {
+        let c = Config::default();
+        assert!(c.mini_window_enabled);
+        assert_eq!(c.mini_window_mode, MiniWindowMode::Pill);
+        assert_eq!(c.mini_window_x, None);
+        assert_eq!(c.mini_window_y, None);
+        assert_eq!(c.mini_window_opacity, 235);
+
+        let custom = Config {
+            mini_window_enabled: false,
+            mini_window_mode: MiniWindowMode::Ball,
+            mini_window_x: Some(-120),
+            mini_window_y: Some(40),
+            mini_window_opacity: 10,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(custom.mini_window_opacity, 100);
+        let toml_text = toml::to_string_pretty(&custom).unwrap();
+        let back: Config = toml::from_str(&toml_text).unwrap();
+        assert_eq!(back, custom);
     }
 }

@@ -41,13 +41,14 @@ impl Tray {
     }
 
     /// Shows the context menu and returns the chosen command id, or 0.
-    pub fn popup_menu(&self, auto_inject: bool, engine_running: bool) -> i32 {
+    pub fn popup_menu(&self, auto_inject: bool, engine_running: bool, mini_enabled: bool) -> i32 {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return 0;
             };
             let open = wide("打开主窗口");
             let toggle = wide("自动上屏");
+            let mini = wide("显示迷你悬浮窗");
             let engine = wide(if engine_running {
                 "停止 ASR 服务"
             } else {
@@ -69,6 +70,17 @@ impl Tray {
                     },
                 id::TRAY_TOGGLE_INJECT as usize,
                 pcwstr(&toggle),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING
+                    | if mini_enabled {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                id::TRAY_TOGGLE_MINI as usize,
+                pcwstr(&mini),
             );
             let _ = AppendMenuW(
                 menu,

@@ -138,6 +138,41 @@ impl InjectReport {
             format!("未上屏: {}", self.note)
         }
     }
+
+    /// Compact single-line summary for the main window without verbose
+    /// parenthetical diagnostics (those stay in the hover tooltip).
+    pub fn short_summary(&self) -> String {
+        if self.delivered {
+            if self.restored {
+                format!("已上屏 → {}", self.target_app)
+            } else if self.note.contains("其他程序修改") {
+                format!("已上屏 → {} · 剪贴板已保留", self.target_app)
+            } else {
+                format!("已上屏 → {} · 剪贴板未还原", self.target_app)
+            }
+        } else if self.note.contains("本工具自己的窗口") {
+            "前台已拦截 · 本工具窗口".into()
+        } else if self.note.contains("桌面/任务栏") {
+            "前台已拦截 · 桌面/任务栏".into()
+        } else if self.note.contains("全屏应用") {
+            "前台已拦截 · 全屏应用".into()
+        } else if self.note.contains("UIPI") || self.note.contains("管理员权限") {
+            "前台已拦截 · 管理员窗口".into()
+        } else if self.note.contains("前台窗口已变化") {
+            "已取消 · 前台窗口变化".into()
+        } else {
+            format!("未上屏 · {}", clip_chars(&self.note, 18))
+        }
+    }
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
 }
 
 /// The paste chord a given executable needs.
@@ -972,9 +1007,11 @@ pub fn press_enter() -> bool {
     press_sequence(&[(VK_RETURN, false), (VK_RETURN, true)])
 }
 
-/// Sends a single remote key action (`backspace` or `enter`) to the foreground
-/// window while enforcing the exact same own/shell/fullscreen/UIPI safety
-/// guards as text injection. Returns a human-readable summary on success or a
+/// Sends a single remote key action (`backspace`, `enter`, `comma`, `period`)
+/// to the foreground window while enforcing the exact same
+/// own/shell/fullscreen/UIPI safety guards as text injection. Punctuation
+/// (`comma`/`period`) goes straight through `KEYEVENTF_UNICODE` without
+/// touching the clipboard. Returns a human-readable summary on success or a
 /// block/failure reason on error.
 pub fn send_key_action(key: crate::protocol::KeyAction, repeat: u32) -> Result<String, String> {
     let count = repeat.clamp(1, crate::protocol::MAX_KEY_ACTION_REPEAT);
@@ -1001,11 +1038,32 @@ pub fn send_key_action(key: crate::protocol::KeyAction, repeat: u32) -> Result<S
         return Err("前台窗口已变化，已取消远程按键".into());
     }
 
+    let app = target_label(&target);
+    if let Some(text) = key.unicode_text() {
+        for i in 0..count {
+            if i > 0 && !target.still_foreground() {
+                return Err("前台窗口已变化，已中断远程按键".into());
+            }
+            let (ok, dropped) = type_unicode(text);
+            if !ok || dropped > 0 {
+                return Err(format!(
+                    "远程标点 {} 注入失败（有 {dropped} 个字符被系统拒绝）",
+                    key.label()
+                ));
+            }
+        }
+        return if count == 1 {
+            Ok(format!("已输入 {text} → {app}"))
+        } else {
+            Ok(format!("已输入 {text}×{count} → {app}"))
+        };
+    }
+
     let vk = match key {
         crate::protocol::KeyAction::Backspace => VK_BACK,
         crate::protocol::KeyAction::Enter => VK_RETURN,
+        crate::protocol::KeyAction::Comma | crate::protocol::KeyAction::Period => unreachable!(),
     };
-    let app = target_label(&target);
     for i in 0..count {
         if i > 0 && !target.still_foreground() {
             return Err("前台窗口已变化，已中断远程按键".into());
@@ -1574,5 +1632,47 @@ mod tests {
         assert!(!restore(hwnd, &Backup::NonText));
         assert_eq!(read_text(hwnd), Backup::Text("ours".into()));
         let _ = restore(hwnd, &original);
+    }
+
+    #[test]
+    fn short_summary_condenses_delivery_and_block_reasons() {
+        let ok = InjectReport {
+            delivered: true,
+            target_app: "Antigravity.exe".into(),
+            chord: Chord::CtrlV,
+            restored: true,
+            note: String::new(),
+        };
+        assert_eq!(ok.short_summary(), "已上屏 → Antigravity.exe");
+
+        let kept = InjectReport {
+            delivered: true,
+            target_app: "Antigravity.exe".into(),
+            chord: Chord::CtrlV,
+            restored: false,
+            note: "剪贴板已被其他程序修改，未覆盖还原".into(),
+        };
+        assert_eq!(
+            kept.short_summary(),
+            "已上屏 → Antigravity.exe · 剪贴板已保留"
+        );
+
+        assert_eq!(
+            InjectReport::blocked("焦点在本工具自己的窗口上，已跳过上屏").short_summary(),
+            "前台已拦截 · 本工具窗口"
+        );
+        assert_eq!(
+            InjectReport::blocked("焦点在桌面/任务栏（Progman），不盲投").short_summary(),
+            "前台已拦截 · 桌面/任务栏"
+        );
+        assert_eq!(
+            InjectReport::blocked("焦点在全屏应用（game.exe），已跳过上屏").short_summary(),
+            "前台已拦截 · 全屏应用"
+        );
+        assert_eq!(
+            InjectReport::blocked("目标窗口 cmd.exe 为管理员权限（UIPI 拦截），已跳过上屏")
+                .short_summary(),
+            "前台已拦截 · 管理员窗口"
+        );
     }
 }

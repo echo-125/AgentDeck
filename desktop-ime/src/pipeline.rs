@@ -64,7 +64,7 @@ impl Pipeline {
         };
 
         if pre.skipped {
-            self.state.set_level(0.0, "空闲");
+            self.state.set_idle_if_quiet();
             self.state.set_last_inject(pre.reason.to_string());
             self.state.notify(Notify::Status);
             return Outcome {
@@ -76,7 +76,7 @@ impl Pipeline {
             };
         }
 
-        self.state.set_level(pre.stats.rms, "推理中");
+        self.state.set_level_if_not_recording(pre.stats.rms, "推理中");
         self.state.notify(Notify::Status);
 
         let wav_bytes = audio::pcm_to_wav(&pre.pcm, rate, channels, 16);
@@ -143,10 +143,11 @@ impl Pipeline {
 
         if !err.is_empty() {
             crate::win::log::warn(&format!("识别失败: {err}"));
-            self.state.set_level(0.0, "出错");
-            self.state.set_last_inject(err.clone());
+            self.state.set_level_if_not_recording(0.0, "出错");
+            self.state
+                .record_inject_event(false, true, short_asr_error(&err), err.clone(), "");
         } else if text.trim().is_empty() {
-            self.state.set_level(0.0, "空闲");
+            self.state.set_idle_if_quiet();
             self.state.set_last_inject("识别结果为空");
         } else if self.state.toggles.auto_inject() {
             let policy = crate::win::inject::InjectPolicy {
@@ -163,13 +164,21 @@ impl Pipeline {
                 &text,
                 &policy,
             );
-            crate::win::log::info(&report.summary());
-            self.state.set_last_inject(report.summary());
-            self.state.set_level(0.0, "空闲");
-        } else {
+            let full = report.summary();
+            let short = report.short_summary();
+            crate::win::log::info(&full);
+            let preview = if report.delivered {
+                text.trim().to_string()
+            } else {
+                String::new()
+            };
             self.state
-                .set_last_inject(format!("仅调试转写（未上屏）: {text}"));
-            self.state.set_level(0.0, "空闲");
+                .record_inject_event(report.delivered, !report.delivered, short, full, preview);
+            self.state.set_idle_if_quiet();
+        } else {
+            let full = format!("仅调试转写（未上屏）: {text}");
+            self.state.set_last_inject(full);
+            self.state.set_idle_if_quiet();
         }
 
         self.state.notify(Notify::History);
@@ -269,6 +278,16 @@ impl Pipeline {
 
 fn describe(e: &AsrError) -> String {
     e.to_string()
+}
+
+fn short_asr_error(err: &str) -> String {
+    if err.contains("超时") {
+        "识别超时".into()
+    } else if err.contains("不可达") {
+        "ASR 未连接".into()
+    } else {
+        "识别失败".into()
+    }
 }
 
 #[cfg(test)]

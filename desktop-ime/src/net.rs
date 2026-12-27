@@ -51,6 +51,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bounded outbound queue: frame count and total encoded bytes.
 pub const WRITE_QUEUE_FRAMES: usize = 64;
 pub const WRITE_QUEUE_BYTES: usize = protocol::MAX_PAYLOAD + 64 * 1024;
+/// Minimum spacing between meter/overlay notifications during PCM streaming.
+const LEVEL_NOTIFY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Tunable server limits. The defaults are the production values; tests use
 /// shorter deadlines where a 120 s wait would be impractical.
@@ -981,6 +983,7 @@ fn serve_connection(
     let mut pcm_overflow: Option<String> = None;
     let mut stray_pcm_reported = false;
     let mut compat_first_pcm = matches!(pending.as_ref().map(|f| f.kind), Some(FRAME_AUDIO_PCM));
+    let mut last_level_update: Option<Instant> = None;
 
     loop {
         let frame = match pending.take() {
@@ -1055,6 +1058,7 @@ fn serve_connection(
                 pcm_overflow = None;
                 stray_pcm_reported = false;
                 compat_first_pcm = false;
+                last_level_update = None;
                 if !shared.state.touch_connection(conn, &session_id, Some(true)) {
                     keep_going = false;
                 } else {
@@ -1072,6 +1076,7 @@ fn serve_connection(
                     recording = true;
                     pcm_overflow = None;
                     stray_pcm_reported = false;
+                    last_level_update = None;
                     if !shared.state.touch_connection(conn, &session_id, Some(true)) {
                         keep_going = false;
                     } else {
@@ -1099,18 +1104,27 @@ fn serve_connection(
                         pcm_overflow = Some(pcm_limit_message(limit, limits));
                     } else {
                         pcm.extend_from_slice(&frame.payload);
-                        shared.state.set_level(level_of(&pcm, audio), "录音中");
-                        shared.state.notify(Notify::Level);
+                        let now = Instant::now();
+                        if last_level_update
+                            .map_or(true, |t| now.duration_since(t) >= LEVEL_NOTIFY_INTERVAL)
+                        {
+                            last_level_update = Some(now);
+                            shared.state.set_level(level_of(&pcm, audio), "录音中");
+                            shared.state.notify(Notify::Level);
+                        }
                     }
                 }
             }
             FRAME_AUDIO_STOP => {
                 if !recording {
+                    shared.state.reconcile_phase();
+                    shared.state.notify(Notify::Devices);
                     keep_going = result_error(&outbound, "收到 AUDIO_STOP，但当前没有进行中的录音");
                 } else {
                     recording = false;
                     compat_first_pcm = false;
                     stray_pcm_reported = false;
+                    last_level_update = None;
                     let overflow = pcm_overflow.take();
                     let data = std::mem::take(&mut pcm);
                     let utterance_audio = audio;
@@ -1120,12 +1134,14 @@ fn serve_connection(
                         // Spec §4: overflow invalidates the utterance and is
                         // reported once when AUDIO_STOP arrives.
                         shared.state.clear_recording(conn, &session_id);
+                        shared.state.reconcile_phase();
                         shared.state.notify(Notify::Devices);
                         keep_going = result_error(&outbound, &err);
                     } else if data.is_empty() {
-                        // Empty STOP: reset to idle, never count an utterance,
-                        // and still answer with an error RESULT.
+                        // Empty STOP (including client cancel): reset to idle,
+                        // never count an utterance, and still answer RESULT.
                         shared.state.clear_recording(conn, &session_id);
+                        shared.state.reconcile_phase();
                         shared.state.notify(Notify::Devices);
                         keep_going = result_error(&outbound, "音频为空，未提交识别");
                     } else if in_flight
@@ -1134,6 +1150,7 @@ fn serve_connection(
                     {
                         // Per-connection limit: one ASR job in flight.
                         shared.state.clear_recording(conn, &session_id);
+                        shared.state.reconcile_phase();
                         shared.state.notify(Notify::Devices);
                         keep_going = result_error(&outbound, "上一段音频仍在识别中，请稍后重试");
                     } else {
@@ -1142,10 +1159,12 @@ fn serve_connection(
                         } else {
                             hello.device_name.clone()
                         };
+                        let pending_guard = AsrPendingGuard::new(shared.state.clone());
                         let job = AsrJob {
                             state: shared.state.clone(),
                             outbound: outbound.clone(),
                             in_flight: in_flight.clone(),
+                            pending_guard,
                             pcm: data,
                             rate: utterance_audio.rate,
                             channels: utterance_audio.channels,
@@ -1157,11 +1176,13 @@ fn serve_connection(
                                 shared
                                     .state
                                     .touch_connection(conn, &session_id, Some(false));
+                                shared.state.reconcile_phase();
                                 shared.state.notify(Notify::Devices);
                             }
                             Err(_) => {
                                 in_flight.store(false, Ordering::Release);
                                 shared.state.clear_recording(conn, &session_id);
+                                shared.state.reconcile_phase();
                                 shared.state.notify(Notify::Devices);
                                 keep_going = result_error(&outbound, "识别队列已满，请稍后重试");
                             }
@@ -1175,12 +1196,29 @@ fn serve_connection(
                         match crate::win::inject::send_key_action(req.key, req.repeat) {
                             Ok(msg) => {
                                 crate::win::log::info(&msg);
-                                shared.state.set_last_inject(msg);
+                                if let Some(ch) = req.key.unicode_text() {
+                                    let preview = ch.repeat(req.repeat as usize);
+                                    shared.state.record_inject_event(
+                                        true,
+                                        false,
+                                        msg.clone(),
+                                        msg,
+                                        preview,
+                                    );
+                                } else {
+                                    shared.state.set_last_inject(msg);
+                                }
                             }
                             Err(err) => {
-                                let msg = format!("远程按键未执行: {err}");
-                                crate::win::log::warn(&msg);
-                                shared.state.set_last_inject(msg);
+                                let full = format!("远程按键未执行: {err}");
+                                crate::win::log::warn(&full);
+                                shared.state.record_inject_event(
+                                    false,
+                                    true,
+                                    short_key_error(&err),
+                                    full,
+                                    "",
+                                );
                             }
                         }
                     } else {
@@ -1211,16 +1249,39 @@ fn serve_connection(
     // Ownership-checked cleanup: a kicked old connection never removes the
     // slot that a newer connection with the same device_id now owns.
     shared.state.remove_device_if_owned(conn, &session_id);
+    shared.state.reconcile_phase();
     shared.state.notify(Notify::Devices);
     finish_connection(&outbound, &stream, writer);
 }
 
 // --- bounded ASR queue and worker pool --------------------------------------
 
+/// Tracks a queued/running ASR job in `AppState` and reconciles the UI phase
+/// when the job finishes, panics, or is dropped on queue-full/shutdown.
+struct AsrPendingGuard {
+    state: Arc<AppState>,
+}
+
+impl AsrPendingGuard {
+    fn new(state: Arc<AppState>) -> Self {
+        state.begin_asr();
+        AsrPendingGuard { state }
+    }
+}
+
+impl Drop for AsrPendingGuard {
+    fn drop(&mut self) {
+        self.state.end_asr();
+        self.state.reconcile_phase();
+        self.state.notify(Notify::Status);
+    }
+}
+
 struct AsrJob {
     state: Arc<AppState>,
     outbound: Outbound,
     in_flight: Arc<AtomicBool>,
+    pending_guard: AsrPendingGuard,
     pcm: Vec<u8>,
     rate: u32,
     channels: u16,
@@ -1322,13 +1383,21 @@ fn asr_worker(shared: Arc<ServerShared>) {
                     "err": err,
                 })
             }
-            Err(_) => serde_json::json!({
-                "ok": false,
-                "text": "",
-                "ms": 0,
-                "err": "识别过程异常",
-            }),
+            Err(_) => {
+                job.state
+                    .record_inject_event(false, true, "识别异常", "识别过程异常", "");
+                job.state.set_level_if_not_recording(0.0, "出错");
+                serde_json::json!({
+                    "ok": false,
+                    "text": "",
+                    "ms": 0,
+                    "err": "识别过程异常",
+                })
+            }
         };
+        // Release the pending ASR slot and reconcile the UI phase before
+        // sending RESULT so the overlay clears promptly.
+        drop(job.pending_guard);
         // Clear in_flight BEFORE enqueueing RESULT so a client that starts the
         // next utterance immediately on receipt never hits a spurious busy error.
         job.in_flight.store(false, Ordering::Release);
@@ -1357,6 +1426,17 @@ fn level_of(pcm: &[u8], audio: AudioStart) -> f32 {
         return 0.0;
     }
     ((sum / n as f64).sqrt() as f32 * 4.0).clamp(0.0, 1.0)
+}
+
+fn short_key_error(err: &str) -> String {
+    if err.contains("本工具自己的窗口") || err.contains("桌面/任务栏") || err.contains("全屏应用") || err.contains("UIPI") || err.contains("管理员权限")
+    {
+        "前台已拦截".into()
+    } else if err.contains("前台窗口已变化") {
+        "前台已变化".into()
+    } else {
+        "按键被拒绝".into()
+    }
 }
 
 /// Device list rendered for the monitor tab.

@@ -5,7 +5,7 @@
 //! nudges the window with a `WM_APP` message. Nothing here touches Win32.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,19 @@ impl Toggles {
     }
 }
 
+/// Structured outcome of the most recent delivery/error event so the mini
+/// window only triggers transient flashes on new events (not on timer ticks),
+/// and the main window can display a short line with a full diagnostic tooltip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InjectEvent {
+    pub seq: u64,
+    pub ok: bool,
+    pub is_error: bool,
+    pub short: String,
+    pub detail: String,
+    pub preview: String,
+}
+
 pub struct AppState {
     pub config: Mutex<Config>,
     /// Serializes whole read-modify-save cycles without holding the in-memory
@@ -148,9 +161,19 @@ pub struct AppState {
     pub level: Mutex<LevelState>,
     /// Last injection outcome, shown in the monitor tab.
     pub last_inject: Mutex<String>,
+    /// Full diagnostic text for the last injection/status message (tooltip).
+    last_inject_detail: Mutex<String>,
+    /// Monotonic event snapshot for transient flashes on the mini window.
+    last_inject_event: Mutex<InjectEvent>,
     /// A config.toml that failed to parse; shown once in the monitor tab so a
     /// hand-edit mistake is visible instead of silently reverting to defaults.
     pub config_error: Mutex<Option<String>>,
+    /// Number of queued + running network ASR jobs tracked so phase transitions
+    /// never revert to idle early or get stuck on "录音中".
+    pending_asr: AtomicUsize,
+    /// Coalesces `Notify::Level` so bursty PCM packets cannot flood the UI
+    /// message queue and delay `AUDIO_STOP` / overlay teardown.
+    level_notify_pending: AtomicBool,
     /// Set once the window exists so workers can post to it.
     pub hwnd: AtomicU64,
     pub started_at: Instant,
@@ -168,7 +191,11 @@ impl AppState {
             toggles,
             level: Mutex::new(LevelState::default()),
             last_inject: Mutex::new(String::new()),
+            last_inject_detail: Mutex::new(String::new()),
+            last_inject_event: Mutex::new(InjectEvent::default()),
             config_error: Mutex::new(config_error),
+            pending_asr: AtomicUsize::new(0),
+            level_notify_pending: AtomicBool::new(false),
             hwnd: AtomicU64::new(0),
             started_at: Instant::now(),
         })
@@ -315,6 +342,38 @@ impl AppState {
         }
     }
 
+    pub fn active_recording_count(&self) -> usize {
+        self.devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|d| d.recording)
+            .count()
+    }
+
+    pub fn begin_asr(&self) {
+        self.pending_asr.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn end_asr(&self) {
+        let mut cur = self.pending_asr.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.pending_asr.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn pending_asr_count(&self) -> usize {
+        self.pending_asr.load(Ordering::Acquire)
+    }
+
     pub fn set_level(&self, rms: f32, phase: &str) {
         let mut lv = self.level.lock().unwrap_or_else(|e| e.into_inner());
         lv.rms = rms;
@@ -323,16 +382,115 @@ impl AppState {
         }
     }
 
+    /// Sets the level/phase only when no connected device is currently
+    /// recording, so one finished/processing utterance never clobbers another
+    /// device's active `"录音中"` indicator.
+    pub fn set_level_if_not_recording(&self, rms: f32, phase: &str) {
+        if self.active_recording_count() > 0 {
+            return;
+        }
+        self.set_level(rms, phase);
+    }
+
+    /// Sets the phase to idle only when no device is recording and no network
+    /// ASR job is queued or running.
+    pub fn set_idle_if_quiet(&self) {
+        if self.active_recording_count() > 0 || self.pending_asr_count() > 0 {
+            return;
+        }
+        self.set_level(0.0, "空闲");
+    }
+
+    /// Repairs stale `"录音中"` / `"推理中"` phases against the actual live
+    /// device recording flags and pending ASR job count. Leaves `"出错"` alone
+    /// so the overlay error toast can finish displaying.
+    pub fn reconcile_phase(&self) {
+        let recording = self.active_recording_count();
+        let pending_asr = self.pending_asr_count();
+        if recording > 0 {
+            return;
+        }
+        let mut lv = self.level.lock().unwrap_or_else(|e| e.into_inner());
+        if pending_asr > 0 {
+            if lv.phase == "录音中" {
+                lv.rms = 0.0;
+                lv.phase = "推理中".to_string();
+            }
+        } else if lv.phase == "录音中" || lv.phase == "推理中" {
+            lv.rms = 0.0;
+            lv.phase = "空闲".to_string();
+        }
+    }
+
     pub fn level(&self) -> LevelState {
         self.level.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn clear_level_notify(&self) {
+        self.level_notify_pending.store(false, Ordering::Release);
+    }
+
     pub fn set_last_inject(&self, msg: impl Into<String>) {
-        *self.last_inject.lock().unwrap_or_else(|e| e.into_inner()) = msg.into();
+        let text = msg.into();
+        *self.last_inject.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
+        *self
+            .last_inject_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = text;
+    }
+
+    /// Updates both the concise status line and full tooltip detail, and bumps
+    /// the monotonic event sequence so the mini window flashes exactly once.
+    pub fn record_inject_event(
+        &self,
+        ok: bool,
+        is_error: bool,
+        short: impl Into<String>,
+        detail: impl Into<String>,
+        preview: impl Into<String>,
+    ) {
+        let short = short.into();
+        let detail = detail.into();
+        let preview = preview.into();
+        *self.last_inject.lock().unwrap_or_else(|e| e.into_inner()) = short.clone();
+        *self
+            .last_inject_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = detail.clone();
+        let mut ev = self
+            .last_inject_event
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ev.seq = ev.seq.wrapping_add(1);
+        ev.ok = ok;
+        ev.is_error = is_error;
+        ev.short = short;
+        ev.detail = detail;
+        ev.preview = preview;
     }
 
     pub fn last_inject(&self) -> String {
         self.last_inject
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn last_inject_detail(&self) -> String {
+        let detail = self
+            .last_inject_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if detail.is_empty() {
+            self.last_inject()
+        } else {
+            detail
+        }
+    }
+
+    pub fn last_inject_event(&self) -> InjectEvent {
+        self.last_inject_event
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -346,12 +504,20 @@ impl AppState {
     }
 
     /// Posts a repaint request. Safe to call before the window exists.
+    /// High-frequency `Notify::Level` updates are coalesced so at most one is
+    /// pending in the UI queue at a time.
     pub fn notify(&self, tag: Notify) {
         let raw = self.hwnd.load(Ordering::Acquire);
         if raw == 0 {
             return;
         }
-        crate::win::post_notify(raw as *mut std::ffi::c_void, tag);
+        if tag == Notify::Level && self.level_notify_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let posted = crate::win::post_notify(raw as *mut std::ffi::c_void, tag);
+        if !posted && tag == Notify::Level {
+            self.level_notify_pending.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -573,5 +739,102 @@ mod tests {
         assert_eq!(st.device_snapshot().sessions[0].utterances, 1);
         assert!(st.touch_connection(ConnectionId(9), "a", None));
         assert_eq!(st.device_snapshot().sessions[0].utterances, 1);
+    }
+
+    #[test]
+    fn reconcile_phase_clears_stale_recording_and_processing() {
+        let st = state();
+        st.set_level(0.7, "录音中");
+        st.reconcile_phase();
+        let lv = st.level();
+        assert_eq!(lv.phase, "空闲");
+        assert_eq!(lv.rms, 0.0);
+
+        st.set_level(0.4, "推理中");
+        st.reconcile_phase();
+        let lv = st.level();
+        assert_eq!(lv.phase, "空闲");
+        assert_eq!(lv.rms, 0.0);
+    }
+
+    #[test]
+    fn reconcile_phase_moves_recording_to_processing_when_asr_pending() {
+        let st = state();
+        st.set_level(0.5, "录音中");
+        st.begin_asr();
+        st.reconcile_phase();
+        let lv = st.level();
+        assert_eq!(lv.phase, "推理中");
+        assert_eq!(lv.rms, 0.0);
+
+        st.end_asr();
+        st.reconcile_phase();
+        assert_eq!(st.level().phase, "空闲");
+    }
+
+    #[test]
+    fn reconcile_phase_preserves_recording_and_error() {
+        let st = state();
+        st.upsert_device(session("a", true));
+        st.set_level(0.6, "录音中");
+        st.reconcile_phase();
+        assert_eq!(st.level().phase, "录音中");
+        assert!((st.level().rms - 0.6).abs() < 1e-6);
+
+        st.remove_device("a");
+        st.set_level(0.0, "出错");
+        st.reconcile_phase();
+        assert_eq!(st.level().phase, "出错");
+    }
+
+    #[test]
+    fn pipeline_helpers_do_not_clobber_active_recording_or_pending_asr() {
+        let st = state();
+        st.upsert_device(session("a", true));
+        st.set_level(0.8, "录音中");
+        st.set_level_if_not_recording(0.1, "推理中");
+        st.set_level_if_not_recording(0.0, "出错");
+        st.set_idle_if_quiet();
+        assert_eq!(st.level().phase, "录音中");
+
+        st.remove_device("a");
+        st.begin_asr();
+        st.set_level_if_not_recording(0.2, "推理中");
+        st.set_idle_if_quiet();
+        assert_eq!(st.level().phase, "推理中");
+
+        st.end_asr();
+        st.set_idle_if_quiet();
+        assert_eq!(st.level().phase, "空闲");
+    }
+
+    #[test]
+    fn end_asr_saturates_at_zero() {
+        let st = state();
+        st.end_asr();
+        assert_eq!(st.pending_asr_count(), 0);
+        st.begin_asr();
+        st.end_asr();
+        st.end_asr();
+        assert_eq!(st.pending_asr_count(), 0);
+    }
+
+    #[test]
+    fn record_inject_event_bumps_seq_while_set_last_inject_does_not() {
+        let st = state();
+        assert_eq!(st.last_inject_event().seq, 0);
+        st.set_last_inject("正在启动");
+        assert_eq!(st.last_inject_event().seq, 0);
+        assert_eq!(st.last_inject(), "正在启动");
+        assert_eq!(st.last_inject_detail(), "正在启动");
+
+        st.record_inject_event(true, false, "已上屏 → Code.exe", "完整诊断信息", "你好");
+        let ev = st.last_inject_event();
+        assert_eq!(ev.seq, 1);
+        assert!(ev.ok);
+        assert!(!ev.is_error);
+        assert_eq!(ev.preview, "你好");
+        assert_eq!(st.last_inject(), "已上屏 → Code.exe");
+        assert_eq!(st.last_inject_detail(), "完整诊断信息");
     }
 }

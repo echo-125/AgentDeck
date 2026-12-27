@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, InvalidateRect, HFONT, WHITE_BRUSH,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, GetStockObject, InvalidateRect,
+    RoundRect, SelectObject, HFONT, PS_SOLID, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -20,28 +21,30 @@ use windows::Win32::UI::Controls::{
     LVIF_PARAM, LVIF_STATE, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMTEXTW, LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
-    LVS_SHOWSELALWAYS, NMHDR, NMLISTVIEW, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW, TCIF_TEXT,
-    TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
-    WC_LISTVIEWW, WC_TABCONTROLW,
+    LVS_SHOWSELALWAYS, NMHDR, NMLISTVIEW, TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX,
+    TTTOOLINFOW, WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgItem,
-    GetDlgCtrlID, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
-    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_BOTTOM,
-    IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY,
-    WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID,
+    GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA,
+    HCURSOR, HICON, HMENU, HWND_BOTTOM, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY,
+    WM_PAINT, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     WS_VSCROLL,
 };
 
@@ -53,14 +56,15 @@ use crate::win::{from_wide, pcwstr, wide};
 
 pub const CLASS_NAME: &str = "AgentDeckIMEWindow";
 pub const WINDOW_TITLE: &str = "AgentDeck";
+const METER_CLASS: &str = "AgentDeckIMEMeter";
 
 const BASE_W: i32 = 512;
-const BASE_H_COLLAPSED: i32 = 224;
-const BASE_H_EXPANDED: i32 = 540;
-const BASE_H_TAB: i32 = 492;
-const MARGIN: i32 = 10;
+const BASE_H_COLLAPSED: i32 = 232;
+const BASE_H_EXPANDED: i32 = 548;
+const BASE_H_TAB: i32 = 496;
+const MARGIN: i32 = 12;
 const ROW: i32 = 26;
-const GAP: i32 = 8;
+const GAP: i32 = 9;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 700;
 
@@ -68,7 +72,8 @@ const TIMER_MS: u32 = 700;
 /// text never wraps behind adjacent controls.
 const SS_CENTERIMAGE_STYLE: u32 = 0x0200;
 const SS_ENDELLIPSIS_STYLE: u32 = 0x4000;
-const SINGLE_LINE_STATIC: u32 = SS_CENTERIMAGE_STYLE | SS_ENDELLIPSIS_STYLE;
+const SS_NOTIFY_STYLE: u32 = 0x0100;
+const SINGLE_LINE_STATIC: u32 = SS_CENTERIMAGE_STYLE | SS_ENDELLIPSIS_STYLE | SS_NOTIFY_STYLE;
 
 fn short_model_name(name: &str) -> &str {
     let s = name.strip_prefix("ggml-").unwrap_or(name);
@@ -95,6 +100,17 @@ pub struct Ui {
     pub tray: Option<crate::win::tray::Tray>,
     pub mic: Option<crate::win::mic::MicCapture>,
     pub overlay: Option<super::overlay::Overlay>,
+    pub mini: Option<super::mini_window::MiniWindow>,
+    tooltip: HWND,
+    tip_status: String,
+    tip_devices: String,
+    tip_last: String,
+    cached_status: String,
+    cached_devices: String,
+    cached_last: String,
+    cached_inject_btn: String,
+    cached_enter_btn: String,
+    cached_hist_btn: String,
     /// Cached slow probes. They are refreshed on worker threads; the UI only
     /// ever reads these fields.
     lan_ip: String,
@@ -106,6 +122,135 @@ pub struct Ui {
     /// Indices into `Config::presets` for the rows shown in the preset combo
     /// (`note:` pseudo-presets are excluded from the dropdown).
     preset_indices: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MeterState {
+    level: f32,
+    mode: MeterMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeterMode {
+    Idle,
+    Recording,
+    Processing,
+}
+
+unsafe extern "system" fn meter_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCDESTROY => {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MeterState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if !raw.is_null() {
+                drop(Box::from_raw(raw));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, PAINTSTRUCT};
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let white = windows::Win32::Graphics::Gdi::HBRUSH(GetStockObject(WHITE_BRUSH).0);
+            let _ = FillRect(hdc, &rc, white);
+
+            let h = (rc.bottom - rc.top).max(1);
+            let radius = h;
+            let track_brush = CreateSolidBrush(COLORREF(0x00EE_E9E6));
+            let track_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00E1_D9D3));
+            let old_brush = SelectObject(hdc, track_brush);
+            let old_pen = SelectObject(hdc, track_pen);
+            let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            let _ = DeleteObject(track_pen);
+            let _ = DeleteObject(track_brush);
+
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const MeterState;
+            if !raw.is_null() {
+                let st = *raw;
+                let (fill_frac, color) = match st.mode {
+                    MeterMode::Idle => (0.0, COLORREF(0)),
+                    MeterMode::Recording => {
+                        let c = if st.level > 0.72 {
+                            COLORREF(0x0026_8BEE) // warm amber peak highlight
+                        } else {
+                            COLORREF(0x005D_B32F) // vibrant emerald green
+                        };
+                        (st.level.sqrt().clamp(0.06, 1.0), c)
+                    }
+                    MeterMode::Processing => (0.38, COLORREF(0x0040_A6E9)),
+                };
+                if fill_frac > 0.0 {
+                    let inner_w = (rc.right - rc.left - 2).max(1);
+                    let fw = ((inner_w as f32 * fill_frac).round() as i32)
+                        .clamp(h.min(inner_w), inner_w);
+                    let fill_brush = CreateSolidBrush(color);
+                    let null_pen = GetStockObject(windows::Win32::Graphics::Gdi::NULL_PEN);
+                    let ob = SelectObject(hdc, fill_brush);
+                    let op = SelectObject(hdc, null_pen);
+                    let _ = RoundRect(
+                        hdc,
+                        rc.left + 1,
+                        rc.top + 1,
+                        rc.left + 1 + fw + 1,
+                        rc.bottom,
+                        radius,
+                        radius,
+                    );
+                    SelectObject(hdc, op);
+                    SelectObject(hdc, ob);
+                    let _ = DeleteObject(fill_brush);
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_meter_class() {
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let name = wide(METER_CLASS);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(meter_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: pcwstr(&name),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    });
+}
+
+fn update_meter(meter: HWND, level: f32, mode: MeterMode) {
+    let raw = unsafe { GetWindowLongPtrW(meter, GWLP_USERDATA) } as *mut MeterState;
+    if raw.is_null() {
+        return;
+    }
+    let next = MeterState {
+        level: level.clamp(0.0, 1.0),
+        mode,
+    };
+    let prev = unsafe { *raw };
+    if prev != next {
+        unsafe {
+            *raw = next;
+            let _ = InvalidateRect(meter, None, false);
+        }
+    }
 }
 
 /// Owned result of a blocking job. Deliberately contains no pointers and no
@@ -382,6 +527,17 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             tray: None,
             mic: None,
             overlay: None,
+            mini: None,
+            tooltip: HWND::default(),
+            tip_status: String::new(),
+            tip_devices: String::new(),
+            tip_last: String::new(),
+            cached_status: String::new(),
+            cached_devices: String::new(),
+            cached_last: String::new(),
+            cached_inject_btn: String::new(),
+            cached_enter_btn: String::new(),
+            cached_hist_btn: String::new(),
             lan_ip: String::new(),
             lan_inflight: false,
             lan_polled: None,
@@ -392,8 +548,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         });
         ui.font = make_font(ui.dpi);
         ui.font_bold = make_font_bold(ui.dpi);
+        let cfg = ui.state.config();
         ui.overlay = super::overlay::Overlay::create(ui.dpi);
+        ui.mini = super::mini_window::MiniWindow::create(
+            hwnd,
+            ui.dpi,
+            cfg.mini_window_mode,
+            cfg.mini_window_opacity,
+            cfg.mini_window_x,
+            cfg.mini_window_y,
+        );
         build_controls(&mut ui);
+        attach_tooltips(&mut ui);
         load_config_into_controls(&mut ui);
         refresh_models(&mut ui);
         refresh_history(&mut ui);
@@ -439,6 +605,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         drop(ui.tray.take());
         drop(ui.mic.take());
         drop(ui.overlay.take());
+        drop(ui.mini.take());
+        if !ui.tooltip.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(ui.tooltip);
+            }
+            ui.tooltip = HWND::default();
+        }
         if !ui.font.0.is_null() {
             unsafe {
                 let _ = DeleteObject(ui.font);
@@ -511,10 +684,32 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         MSG_NOTIFY => {
             let tag = wparam.0;
+            if tag == Notify::Level as usize {
+                ui.state.clear_level_notify();
+            }
             if tag == Notify::History as usize {
                 refresh_history(ui);
             }
             refresh_status(ui);
+            LRESULT(0)
+        }
+        super::mini_window::MSG_MINI_CMD => {
+            on_mini_command(ui, wparam.0 as i32);
+            LRESULT(0)
+        }
+        super::mini_window::MSG_MINI_POS => {
+            let x = wparam.0 as u32 as i32;
+            let y = lparam.0 as i32;
+            let _ = ui.state.mutate_config(|c| {
+                c.mini_window_x = Some(x);
+                c.mini_window_y = Some(y);
+            });
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(mini) = ui.mini.as_mut() {
+                mini.ensure_on_screen();
+            }
             LRESULT(0)
         }
         crate::win::tray::TRAY_CALLBACK => {
@@ -671,8 +866,112 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
 
 fn show_main_window(ui: &Ui) {
     unsafe {
-        let _ = ShowWindow(ui.hwnd, SW_SHOW);
+        if IsIconic(ui.hwnd).as_bool() {
+            let _ = ShowWindow(ui.hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(ui.hwnd, SW_SHOW);
+        }
         let _ = SetForegroundWindow(ui.hwnd);
+    }
+}
+
+fn toggle_main_window(ui: &Ui) {
+    let visible = unsafe { IsWindowVisible(ui.hwnd).as_bool() && !IsIconic(ui.hwnd).as_bool() };
+    if visible {
+        unsafe {
+            let _ = ShowWindow(ui.hwnd, SW_HIDE);
+        }
+    } else {
+        show_main_window(ui);
+    }
+}
+
+fn attach_tooltips(ui: &mut Ui) {
+    let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    let tip = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            TOOLTIPS_CLASSW,
+            pcwstr(&wide("")),
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+            0,
+            0,
+            0,
+            0,
+            ui.hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if tip.is_invalid() {
+        return;
+    }
+    unsafe {
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(420));
+    }
+    for ctrl in [id::STATUS, id::MON_DEVICES, id::MON_LAST] {
+        if let Some(child) = ui.child(ctrl) {
+            let mut empty = wide("");
+            let ti = TTTOOLINFOW {
+                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd: ui.hwnd,
+                uId: child.0 as usize,
+                lpszText: windows::core::PWSTR(empty.as_mut_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    tip,
+                    TTM_ADDTOOLW,
+                    WPARAM(0),
+                    LPARAM(&ti as *const TTTOOLINFOW as isize),
+                );
+            }
+        }
+    }
+    ui.tooltip = tip;
+}
+
+fn set_control_tooltip(tooltip: HWND, owner: HWND, ctrl: Option<HWND>, cached: &mut String, text: &str) {
+    let Some(target) = ctrl else {
+        return;
+    };
+    if tooltip.is_invalid() || cached.as_str() == text {
+        return;
+    }
+    *cached = text.to_string();
+    let mut w = wide(text);
+    let ti = TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        hwnd: owner,
+        uId: target.0 as usize,
+        lpszText: windows::core::PWSTR(w.as_mut_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            tooltip,
+            TTM_UPDATETIPTEXTW,
+            WPARAM(0),
+            LPARAM(&ti as *const TTTOOLINFOW as isize),
+        );
+    }
+}
+
+fn set_cached_text(parent: HWND, ctrl: i32, cached: &mut String, text: &str) {
+    if cached.as_str() != text {
+        *cached = text.to_string();
+        if let Ok(h) = unsafe { GetDlgItem(parent, ctrl) } {
+            let w = wide(text);
+            unsafe {
+                let _ = SetWindowTextW(h, pcwstr(&w));
+            }
+        }
     }
 }
 
@@ -741,9 +1040,9 @@ fn relayout(ui: &Ui) {
     let gap = scale(GAP, dpi);
 
     // Compact single-row header: bold status on the left, two quick toggles right.
-    let inject_w = scale(96, dpi);
-    let enter_w = scale(68, dpi);
-    let top_y = scale(9, dpi);
+    let inject_w = scale(98, dpi);
+    let enter_w = scale(72, dpi);
+    let top_y = scale(10, dpi);
     let status_w = (cw - 2 * m - inject_w - enter_w - gap - scale(8, dpi)).max(scale(120, dpi));
     place(ui, id::STATUS, Rect::new(m, top_y, status_w, row), dpi);
     place(
@@ -759,8 +1058,8 @@ fn relayout(ui: &Ui) {
         dpi,
     );
 
-    let tabs_y = top_y + row + scale(9, dpi);
-    let tabs_h = (ch - tabs_y - m).max(scale(116, dpi));
+    let tabs_y = top_y + row + scale(10, dpi);
+    let tabs_h = (ch - tabs_y - m).max(scale(120, dpi));
     place(ui, id::TABS, Rect::new(m, tabs_y, cw - 2 * m, tabs_h), dpi);
 
     let mut inner = RECT {
@@ -807,17 +1106,17 @@ fn place(ui: &Ui, ctrl: i32, r: Rect, _dpi: u32) {
 fn layout_monitor(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     let row = scale(ROW, dpi);
     let gap = scale(GAP, dpi);
-    let info_h = scale(20, dpi);
-    let meter_h = scale(9, dpi);
-    let mut cy = y + scale(2, dpi);
+    let info_h = scale(22, dpi);
+    let meter_h = scale(10, dpi);
+    let mut cy = y + scale(3, dpi);
 
     // Always-visible compact summary card.
     place(ui, id::MON_DEVICES, Rect::new(x, cy, w, info_h), dpi);
     cy += info_h + scale(6, dpi);
     place(ui, id::MON_METER, Rect::new(x, cy, w, meter_h), dpi);
-    cy += meter_h + scale(7, dpi);
+    cy += meter_h + scale(8, dpi);
     place(ui, id::MON_LAST, Rect::new(x, cy, w, info_h), dpi);
-    cy += info_h + scale(10, dpi);
+    cy += info_h + scale(11, dpi);
 
     // Compact primary button strip: Mic | Import WAV | Expand/Collapse History
     let bw3 = (w - gap * 2) / 3;
@@ -1241,18 +1540,23 @@ fn build_controls(ui: &mut Ui) {
         WINDOW_EX_STYLE(0),
         id::MON_DEVICES,
     ));
+    ensure_meter_class();
+    let meter_class = wide(METER_CLASS);
     monitor.push(create_child(
         parent,
-        PROGRESS_CLASSW,
+        pcwstr(&meter_class),
         "",
         0,
         WINDOW_EX_STYLE(0),
         id::MON_METER,
     ));
     if let Some(meter) = ui.child(id::MON_METER) {
+        let initial = Box::into_raw(Box::new(MeterState {
+            level: 0.0,
+            mode: MeterMode::Idle,
+        }));
         unsafe {
-            SendMessageW(meter, PBM_SETRANGE32, WPARAM(0), LPARAM(100));
-            SendMessageW(meter, PBM_SETPOS, WPARAM(0), LPARAM(0));
+            SetWindowLongPtrW(meter, GWLP_USERDATA, initial as isize);
         }
     }
     monitor.push(create_child(
@@ -1776,6 +2080,10 @@ fn refresh_status(ui: &mut Ui) {
     }
 
     let st = &ui.state;
+    if ui.mic.is_none() {
+        st.reconcile_phase();
+    }
+    let cfg = st.config();
     let engine = st.engine.status();
     let dev = st.device_snapshot();
     let lv = st.level();
@@ -1805,17 +2113,22 @@ fn refresh_status(ui: &mut Ui) {
     } else {
         format!("{dot} · {phase} · {model}{cfg_warn}")
     };
-    ui.set_text(id::STATUS, &text);
-    ui.set_text(
+    let hwnd = ui.hwnd;
+    set_cached_text(hwnd, id::STATUS, &mut ui.cached_status, &text);
+    set_cached_text(
+        hwnd,
         id::BTN_TOGGLE_INJECT,
+        &mut ui.cached_inject_btn,
         if st.toggles.auto_inject() {
             "自动上屏: 开"
         } else {
             "自动上屏: 关"
         },
     );
-    ui.set_text(
+    set_cached_text(
+        hwnd,
         id::BTN_TOGGLE_ENTER,
+        &mut ui.cached_enter_btn,
         if st.toggles.auto_enter() {
             "回车: 开"
         } else {
@@ -1823,66 +2136,159 @@ fn refresh_status(ui: &mut Ui) {
         },
     );
 
-    // Monitor tab live text.
-    //
-    // These are STATIC controls, which do not word-wrap by default: a long line
-    // is simply clipped. Each of the three sits on one row, so each is one line.
-    let devices = crate::net::device_lines(st);
-    let device_line = if dev.sessions.is_empty() {
-        "设备: 暂无（可用「本机测试麦」或「导入 WAV」）".to_string()
-    } else {
-        format!(
-            "设备 {}/{}: {}",
-            dev.active,
-            dev.sessions.len(),
-            devices.join("  |  ")
-        )
-    };
-    ui.set_text(id::MON_DEVICES, &device_line);
-    let pct = (lv.rms.clamp(0.0, 1.0) * 100.0).round() as usize;
-    if let Some(meter) = ui.child(id::MON_METER) {
-        unsafe {
-            SendMessageW(meter, PBM_SETPOS, WPARAM(pct), LPARAM(0));
-        }
-    }
-    let hist_label = if ui.history_expanded {
-        format!("收起历史 ({})", ui.history_count)
-    } else {
-        format!("展开历史 ({})", ui.history_count)
-    };
-    ui.set_text(id::MON_BTN_TOGGLE_HIST, &hist_label);
-    let last = st.last_inject();
-    let engine_note = if engine.running {
-        format!("端口 {}", engine.port)
-    } else if engine.last_error.is_empty() {
-        "服务未启动".to_string()
-    } else {
-        engine.last_error.clone()
-    };
     let lan = if ui.lan_ip.is_empty() {
         "…".to_string()
     } else {
         ui.lan_ip.clone()
     };
-    ui.set_text(
-        id::MON_LAST,
-        &format!(
-            "最近: {} · 监听 {}:{} · {}",
-            if last.is_empty() {
-                "（尚无识别结果）"
-            } else {
-                &last
-            },
-            lan,
-            st.config().listen_port,
-            engine_note,
-        ),
+    let listen_label = format!("{lan}:{}", cfg.listen_port);
+
+    // Monitor tab live text (denoised single-line summaries; full diagnostics
+    // live in hover tooltips so nothing gets harshly truncated at default width).
+    let device_line = format_device_summary(&dev, &listen_label);
+    set_cached_text(hwnd, id::MON_DEVICES, &mut ui.cached_devices, &device_line);
+
+    let meter_mode = if lv.phase == "录音中" || dev.recording > 0 {
+        MeterMode::Recording
+    } else if lv.phase == "推理中" {
+        MeterMode::Processing
+    } else {
+        MeterMode::Idle
+    };
+    if let Some(meter) = ui.child(id::MON_METER) {
+        update_meter(meter, lv.rms, meter_mode);
+    }
+
+    let hist_label = if ui.history_expanded {
+        format!("收起历史 ({})", ui.history_count)
+    } else {
+        format!("展开历史 ({})", ui.history_count)
+    };
+    set_cached_text(
+        hwnd,
+        id::MON_BTN_TOGGLE_HIST,
+        &mut ui.cached_hist_btn,
+        &hist_label,
     );
 
+    let last = st.last_inject();
+    let last_detail = st.last_inject_detail();
+    let engine_note = if engine.running {
+        format!("{} · 端口 {}", engine.backend.label(), engine.port)
+    } else if engine.last_error.is_empty() {
+        "服务未启动".to_string()
+    } else {
+        engine.last_error.clone()
+    };
+    let last_line = if !last.is_empty() {
+        format!("最近: {last}")
+    } else if !engine.running && !engine.last_error.is_empty() {
+        format!("状态: {}", engine.last_error)
+    } else {
+        "最近: 暂无识别结果".to_string()
+    };
+    set_cached_text(hwnd, id::MON_LAST, &mut ui.cached_last, &last_line);
+
+    // Hover tooltips carry the full technical diagnostics.
+    let status_tip = format!(
+        "AgentDeck {}\n后端: {} · 端口 {}\n模型: {}\n监听: {}\n运行: {}",
+        if engine.running { "就绪" } else { "已停止" },
+        engine.backend.label(),
+        engine.port,
+        if engine.model.is_empty() {
+            "未选模型"
+        } else {
+            &engine.model
+        },
+        listen_label,
+        crate::state::uptime_label(st.started_at),
+    );
+    let dev_tip = format!(
+        "监听: {}\n{}",
+        listen_label,
+        crate::net::device_lines(st).join("\n")
+    );
+    let last_tip = if last_detail.is_empty() {
+        format!("监听: {listen_label}\n{engine_note}")
+    } else {
+        format!("{last_detail}\n监听: {listen_label}\n{engine_note}")
+    };
+    set_control_tooltip(
+        ui.tooltip,
+        ui.hwnd,
+        ui.child(id::STATUS),
+        &mut ui.tip_status,
+        &status_tip,
+    );
+    set_control_tooltip(
+        ui.tooltip,
+        ui.hwnd,
+        ui.child(id::MON_DEVICES),
+        &mut ui.tip_devices,
+        &dev_tip,
+    );
+    set_control_tooltip(
+        ui.tooltip,
+        ui.hwnd,
+        ui.child(id::MON_LAST),
+        &mut ui.tip_last,
+        &last_tip,
+    );
+
+    // Persistent mini window vs legacy transient overlay (never stack both).
+    let ev = st.last_inject_event();
+    if let Some(mini) = ui.mini.as_mut() {
+        let mini_phase = if lv.phase == "录音中" || dev.recording > 0 {
+            "录音中"
+        } else if lv.phase == "推理中" {
+            "推理中"
+        } else if !engine.running {
+            "已停止"
+        } else if dev.sessions.is_empty() {
+            "未连接"
+        } else {
+            "待命"
+        };
+        let mini_dev = if let Some(first) = dev.sessions.first() {
+            if dev.sessions.len() == 1 {
+                format!("{} ({})", first.display(), first.remote)
+            } else {
+                format!("{} 台已连接", dev.sessions.len())
+            }
+        } else {
+            "未连接".to_string()
+        };
+        let mini_tip = if last.is_empty() {
+            format!(
+                "AgentDeck · {mini_phase}\n设备: {mini_dev}\n监听: {listen_label}\n模型: {model}"
+            )
+        } else {
+            format!(
+                "AgentDeck · {mini_phase}\n设备: {mini_dev}\n监听: {listen_label}\n模型: {model}\n最近: {last}"
+            )
+        };
+        mini.update(super::mini_window::MiniUpdateInput {
+            enabled: cfg.mini_window_enabled,
+            mode: cfg.mini_window_mode,
+            opacity: cfg.mini_window_opacity,
+            engine_running: engine.running,
+            device_count: dev.sessions.len(),
+            recording: dev.recording > 0,
+            phase: &lv.phase,
+            level: lv.rms,
+            event_seq: ev.seq,
+            event_ok: ev.ok,
+            event_is_error: ev.is_error,
+            event_short: &ev.short,
+            event_preview: &ev.preview,
+            auto_inject: st.toggles.auto_inject(),
+            auto_enter: st.toggles.auto_enter(),
+            tooltip: &mini_tip,
+        });
+    }
     if let Some(overlay) = ui.overlay.as_mut() {
-        let cfg = st.config();
-        let last_err = st.last_inject();
-        overlay.update_from_status(cfg.overlay_enabled, &lv.phase, lv.rms, &last_err);
+        let show_legacy = cfg.overlay_enabled && !cfg.mini_window_enabled;
+        overlay.update_from_status(show_legacy, &lv.phase, lv.rms, &last);
     }
 
     // Model tab status.
@@ -2586,9 +2992,11 @@ fn on_tray_menu(ui: &mut Ui) {
     let Some(tray) = ui.tray.as_ref() else {
         return;
     };
+    let mini_enabled = ui.state.config().mini_window_enabled;
     let cmd = tray.popup_menu(
         ui.state.toggles.auto_inject(),
         ui.state.engine.status().running,
+        mini_enabled,
     );
     match cmd {
         id::TRAY_OPEN => show_main_window(ui),
@@ -2596,6 +3004,12 @@ fn on_tray_menu(ui: &mut Ui) {
             let next = !ui.state.toggles.auto_inject();
             ui.state.toggles.set_auto_inject(next);
             let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            refresh_status(ui);
+        }
+        id::TRAY_TOGGLE_MINI => {
+            let _ = ui
+                .state
+                .mutate_config(|c| c.mini_window_enabled = !c.mini_window_enabled);
             refresh_status(ui);
         }
         id::TRAY_TOGGLE_ENGINE => {
@@ -2610,6 +3024,57 @@ fn on_tray_menu(ui: &mut Ui) {
             let _ = DestroyWindow(ui.hwnd);
         },
         _ => {}
+    }
+}
+
+fn on_mini_command(ui: &mut Ui, cmd: i32) {
+    match cmd {
+        id::MINI_OPEN => show_main_window(ui),
+        id::MINI_TOGGLE_MAIN => toggle_main_window(ui),
+        id::MINI_TOGGLE_MODE => {
+            let _ = ui
+                .state
+                .mutate_config(|c| c.mini_window_mode = c.mini_window_mode.toggled());
+            refresh_status(ui);
+        }
+        id::MINI_TOGGLE_INJECT => {
+            let next = !ui.state.toggles.auto_inject();
+            ui.state.toggles.set_auto_inject(next);
+            let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            refresh_status(ui);
+        }
+        id::MINI_TOGGLE_ENTER => {
+            let next = !ui.state.toggles.auto_enter();
+            ui.state.toggles.set_auto_enter(next);
+            let _ = ui.state.mutate_config(|c| c.auto_enter = next);
+            refresh_status(ui);
+        }
+        id::MINI_HIDE => {
+            let _ = ui.state.mutate_config(|c| c.mini_window_enabled = false);
+            refresh_status(ui);
+        }
+        id::MINI_QUIT => unsafe {
+            let _ = DestroyWindow(ui.hwnd);
+        },
+        _ => {}
+    }
+}
+
+fn format_device_summary(dev: &crate::state::DeviceSnapshot, listen_label: &str) -> String {
+    match dev.sessions.len() {
+        0 => format!("未连接 · 监听 {listen_label}"),
+        1 => {
+            let d = &dev.sessions[0];
+            let state = if d.recording { "录音中" } else { "待命" };
+            format!("已连接 · {} ({}) · {state}", d.display(), d.remote)
+        }
+        n => {
+            if let Some(rec) = dev.sessions.iter().find(|d| d.recording) {
+                format!("已连接 {n} 台 · {} 录音中", rec.display())
+            } else {
+                format!("已连接 {n} 台 · {} 等", dev.sessions[0].display())
+            }
+        }
     }
 }
 
@@ -2651,5 +3116,50 @@ mod tests {
         );
         assert_eq!(short_model_name("custom.bin"), "custom");
         assert_eq!(short_model_name("未选模型"), "未选模型");
+    }
+
+    #[test]
+    fn device_summary_is_concise_without_protocol_noise() {
+        use crate::state::{ConnectionId, DeviceSession, DeviceSnapshot};
+        let empty = DeviceSnapshot::default();
+        assert_eq!(
+            format_device_summary(&empty, "192.168.1.100:7801"),
+            "未连接 · 监听 192.168.1.100:7801"
+        );
+
+        let now = Instant::now();
+        let make = |id: &str, name: &str, rec: bool| DeviceSession {
+            connection_id: ConnectionId(1),
+            device_id: id.into(),
+            device_name: name.into(),
+            platform: "ios6".into(),
+            trigger_mode: "hold".into(),
+            remote: "192.168.1.101".into(),
+            connected_at: now,
+            last_seen: now,
+            handshaked: true,
+            recording: rec,
+            detail: "proto2 16000Hz/1ch".into(),
+            utterances: 0,
+        };
+        let one = DeviceSnapshot {
+            sessions: vec![make("a", "iPhone 4s", false)],
+            active: 1,
+            recording: 0,
+        };
+        let s = format_device_summary(&one, "192.168.1.100:7801");
+        assert_eq!(s, "已连接 · iPhone 4s (192.168.1.101) · 待命");
+        assert!(!s.contains("proto2"));
+        assert!(!s.contains("16000Hz"));
+
+        let two = DeviceSnapshot {
+            sessions: vec![make("a", "iPhone 4s", false), make("b", "iPad", true)],
+            active: 2,
+            recording: 1,
+        };
+        assert_eq!(
+            format_device_summary(&two, "192.168.1.100:7801"),
+            "已连接 2 台 · iPad 录音中"
+        );
     }
 }

@@ -90,6 +90,16 @@ pub mod id {
     pub const TRAY_TOGGLE_INJECT: i32 = 901;
     pub const TRAY_TOGGLE_ENGINE: i32 = 902;
     pub const TRAY_QUIT: i32 = 903;
+    pub const TRAY_TOGGLE_MINI: i32 = 904;
+
+    // Mini window context menu
+    pub const MINI_OPEN: i32 = 910;
+    pub const MINI_TOGGLE_MODE: i32 = 911;
+    pub const MINI_TOGGLE_INJECT: i32 = 912;
+    pub const MINI_TOGGLE_ENTER: i32 = 913;
+    pub const MINI_HIDE: i32 = 914;
+    pub const MINI_QUIT: i32 = 915;
+    pub const MINI_TOGGLE_MAIN: i32 = 916;
 }
 
 pub const TAB_TITLES: [&str; 3] = ["监控与记录", "模型管理", "参数微调"];
@@ -204,7 +214,15 @@ mod tests {
             id::TRAY_OPEN,
             id::TRAY_TOGGLE_INJECT,
             id::TRAY_TOGGLE_ENGINE,
+            id::TRAY_TOGGLE_MINI,
             id::TRAY_QUIT,
+            id::MINI_OPEN,
+            id::MINI_TOGGLE_MODE,
+            id::MINI_TOGGLE_INJECT,
+            id::MINI_TOGGLE_ENTER,
+            id::MINI_HIDE,
+            id::MINI_QUIT,
+            id::MINI_TOGGLE_MAIN,
         ];
         let mut seen = std::collections::HashSet::new();
         for v in ids {

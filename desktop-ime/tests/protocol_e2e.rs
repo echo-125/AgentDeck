@@ -1497,6 +1497,10 @@ fn key_action_handles_valid_and_invalid_payloads_without_dropping_connection() {
         .unwrap();
     sock.write_all(&encode(FRAME_KEY_ACTION, br#"{"key":"enter","repeat":2}"#))
         .unwrap();
+    sock.write_all(&encode(FRAME_KEY_ACTION, br#"{"key":"comma"}"#))
+        .unwrap();
+    sock.write_all(&encode(FRAME_KEY_ACTION, br#"{"key":"period","repeat":2}"#))
+        .unwrap();
 
     sock.write_all(&encode(FRAME_PING, b"after-keys")).unwrap();
     let pong = read_frame(&mut sock);
@@ -1506,8 +1510,8 @@ fn key_action_handles_valid_and_invalid_payloads_without_dropping_connection() {
     assert!(
         wait_until(Duration::from_secs(2), || st
             .last_inject()
-            .contains("回车")),
-        "expected last_inject to record remote enter action, got {:?}",
+            .contains("句号")),
+        "expected last_inject to record remote period action, got {:?}",
         st.last_inject()
     );
 
@@ -1544,5 +1548,189 @@ fn udp_discovery_answers_magic_probe_with_server_port() {
     assert_eq!(json["port"], port);
     assert_eq!(json["server"], "AgentDeck IME");
 
+    server.stop();
+}
+
+#[test]
+fn empty_audio_stop_clears_recording_phase_immediately() {
+    let st = state();
+    let server = start_server(&st, ServerLimits::default());
+    let mut sock = connect(server.port());
+    handshake(
+        &mut sock,
+        &serde_json::json!({ "device_id": "empty-stop", "device_name": "phone" }),
+    );
+    assert!(wait_for_device(&st, "empty-stop"));
+
+    sock.write_all(&encode(FRAME_AUDIO_START, br#"{"rate":16000,"ch":1}"#))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        st.level().phase == "录音中"
+    }));
+
+    // Client cancel or ultra-quick stop: AUDIO_STOP with no PCM.
+    sock.write_all(&encode(FRAME_AUDIO_STOP, b"")).unwrap();
+    let res = read_result(&mut sock);
+    assert_eq!(res["ok"], false);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            st.level().phase == "空闲" && st.level().rms == 0.0
+        }),
+        "expected phase to return to idle after empty STOP, got {:?}",
+        st.level()
+    );
+
+    drop(sock);
+    server.stop();
+}
+
+#[test]
+fn overflow_audio_stop_clears_recording_phase() {
+    let st = state();
+    let limits = ServerLimits {
+        max_pcm_bytes: 64,
+        ..ServerLimits::default()
+    };
+    let server = start_server(&st, limits);
+    let mut sock = connect(server.port());
+    handshake(
+        &mut sock,
+        &serde_json::json!({ "device_id": "overflow-stop", "device_name": "phone" }),
+    );
+    assert!(wait_for_device(&st, "overflow-stop"));
+
+    sock.write_all(&encode(FRAME_AUDIO_START, br#"{"rate":16000,"ch":1}"#))
+        .unwrap();
+    sock.write_all(&encode(FRAME_AUDIO_PCM, &[1u8; 128]))
+        .unwrap();
+    sock.write_all(&encode(FRAME_AUDIO_STOP, b"")).unwrap();
+    let res = read_result(&mut sock);
+    assert_eq!(res["ok"], false);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            st.level().phase == "空闲" && st.level().rms == 0.0
+        }),
+        "expected phase to return to idle after overflow STOP, got {:?}",
+        st.level()
+    );
+
+    drop(sock);
+    server.stop();
+}
+
+#[test]
+fn disconnect_mid_recording_clears_recording_phase() {
+    let st = state();
+    let server = start_server(&st, ServerLimits::default());
+    let mut sock = connect(server.port());
+    handshake(
+        &mut sock,
+        &serde_json::json!({ "device_id": "drop-mid", "device_name": "phone" }),
+    );
+    assert!(wait_for_device(&st, "drop-mid"));
+
+    sock.write_all(&encode(FRAME_AUDIO_START, br#"{"rate":16000,"ch":1}"#))
+        .unwrap();
+    sock.write_all(&encode(FRAME_AUDIO_PCM, &tone_pcm(1600)))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        st.level().phase == "录音中"
+    }));
+
+    drop(sock);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            st.device_snapshot().sessions.is_empty()
+                && st.level().phase == "空闲"
+                && st.level().rms == 0.0
+        }),
+        "expected phase to clear after mid-recording disconnect, got {:?}",
+        st.level()
+    );
+
+    server.stop();
+}
+
+#[test]
+fn audio_stop_transitions_to_processing_then_idle_without_leaving_recording() {
+    let asr = FakeAsr::start(250, "你好世界");
+    let st = state_with_engine(asr.port);
+    let server = start_server(&st, ServerLimits::default());
+    let mut sock = connect(server.port());
+    handshake(
+        &mut sock,
+        &serde_json::json!({ "device_id": "normal-stop", "device_name": "phone" }),
+    );
+    assert!(wait_for_device(&st, "normal-stop"));
+
+    send_utterance(&mut sock, &tone_pcm(12_800));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            st.level().phase == "推理中"
+        }),
+        "expected phase to enter processing promptly after STOP, got {:?}",
+        st.level()
+    );
+
+    let res = read_result(&mut sock);
+    assert_eq!(res["ok"], true);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            st.level().phase == "空闲" && st.pending_asr_count() == 0
+        }),
+        "expected phase to return to idle after ASR completes, got {:?}",
+        st.level()
+    );
+
+    drop(sock);
+    server.stop();
+}
+
+#[test]
+fn stopping_one_device_keeps_recording_phase_for_another_device() {
+    let st = state();
+    let server = start_server(&st, ServerLimits::default());
+    let mut a = connect(server.port());
+    let mut b = connect(server.port());
+    handshake(
+        &mut a,
+        &serde_json::json!({ "device_id": "dev-a", "device_name": "A" }),
+    );
+    handshake(
+        &mut b,
+        &serde_json::json!({ "device_id": "dev-b", "device_name": "B" }),
+    );
+    assert!(wait_for_device(&st, "dev-a"));
+    assert!(wait_for_device(&st, "dev-b"));
+
+    a.write_all(&encode(FRAME_AUDIO_START, br#"{"rate":16000,"ch":1}"#))
+        .unwrap();
+    b.write_all(&encode(FRAME_AUDIO_START, br#"{"rate":16000,"ch":1}"#))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        st.active_recording_count() == 2 && st.level().phase == "录音中"
+    }));
+
+    // Empty STOP on A must clear A's flag while keeping B's "录音中" phase.
+    a.write_all(&encode(FRAME_AUDIO_STOP, b"")).unwrap();
+    let res_a = read_result(&mut a);
+    assert_eq!(res_a["ok"], false);
+    assert!(wait_until(Duration::from_secs(2), || {
+        st.active_recording_count() == 1
+    }));
+    assert_eq!(st.level().phase, "录音中");
+
+    // Once B also stops, phase returns to idle.
+    b.write_all(&encode(FRAME_AUDIO_STOP, b"")).unwrap();
+    let res_b = read_result(&mut b);
+    assert_eq!(res_b["ok"], false);
+    assert!(wait_until(Duration::from_secs(2), || {
+        st.active_recording_count() == 0 && st.level().phase == "空闲"
+    }));
+
+    drop(a);
+    drop(b);
     server.stop();
 }

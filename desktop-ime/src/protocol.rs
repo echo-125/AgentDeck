@@ -352,6 +352,8 @@ impl AudioStart {
 pub enum KeyAction {
     Backspace,
     Enter,
+    Comma,
+    Period,
 }
 
 impl KeyAction {
@@ -359,6 +361,18 @@ impl KeyAction {
         match self {
             KeyAction::Backspace => "退格",
             KeyAction::Enter => "回车",
+            KeyAction::Comma => "逗号",
+            KeyAction::Period => "句号",
+        }
+    }
+
+    /// Direct Unicode text emitted via `KEYEVENTF_UNICODE` without touching the
+    /// clipboard. Returns `None` for virtual-key actions (`Backspace`/`Enter`).
+    pub fn unicode_text(self) -> Option<&'static str> {
+        match self {
+            KeyAction::Comma => Some("，"),
+            KeyAction::Period => Some("。"),
+            KeyAction::Backspace | KeyAction::Enter => None,
         }
     }
 }
@@ -388,6 +402,8 @@ impl KeyActionRequest {
         let key = match raw.key.trim().to_ascii_lowercase().as_str() {
             "backspace" => KeyAction::Backspace,
             "enter" => KeyAction::Enter,
+            "comma" => KeyAction::Comma,
+            "period" => KeyAction::Period,
             _ => return None,
         };
         let repeat = raw.repeat.unwrap_or(1).clamp(1, MAX_KEY_ACTION_REPEAT);
@@ -618,6 +634,24 @@ mod tests {
                 repeat: 3,
             })
         );
+        assert_eq!(
+            KeyActionRequest::from_json(br#"{"key":"comma"}"#),
+            Some(KeyActionRequest {
+                key: KeyAction::Comma,
+                repeat: 1,
+            })
+        );
+        assert_eq!(
+            KeyActionRequest::from_json(br#"{"key":"PERIOD","repeat":2}"#),
+            Some(KeyActionRequest {
+                key: KeyAction::Period,
+                repeat: 2,
+            })
+        );
+        assert_eq!(KeyAction::Comma.unicode_text(), Some("，"));
+        assert_eq!(KeyAction::Period.unicode_text(), Some("。"));
+        assert_eq!(KeyAction::Backspace.unicode_text(), None);
+        assert_eq!(KeyAction::Enter.unicode_text(), None);
         assert_eq!(
             KeyActionRequest::from_json(br#"{"key":"backspace","repeat":0}"#),
             Some(KeyActionRequest {
