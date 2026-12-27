@@ -6,17 +6,23 @@
 #import "ADRootViewController.h"
 #import "ADSettingsViewController.h"
 #import "ADSettings.h"
+#import "ADThemeManager.h"
+#import "ADFeedbackManager.h"
 
 @implementation ADAppDelegate
 
 - (BOOL)application:(UIApplication *)application
 didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    ADTheme *theme = [ADThemeManager sharedManager].currentTheme;
+    // Warm up feedback manager early so the first tap has zero WAV generation lag.
+    [ADFeedbackManager sharedManager];
+
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-    self.window.backgroundColor = [UIColor whiteColor];
+    self.window.backgroundColor = theme.bgBottomColor;
 
     ADRootViewController *root = [[ADRootViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:root];
-    nav.navigationBar.barStyle = UIBarStyleDefault;
+    [theme applyToNavigationController:nav navigationItem:root.navigationItem];
     self.window.rootViewController = nav;
     [self.window makeKeyAndVisible];
     return YES;
@@ -86,6 +92,20 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
         if ([root respondsToSelector:@selector(captureScreenshot)]) {
             [root performSelector:@selector(captureScreenshot)];
         }
+        return YES;
+    }
+    if ([host isEqualToString:@"cancelhud"]) {
+        ADRootViewController *root = [nav.viewControllers objectAtIndex:0];
+        [nav popToRootViewControllerAnimated:NO];
+        if ([root respondsToSelector:@selector(debugPreviewCancelArmed)]) {
+            [root performSelector:@selector(debugPreviewCancelArmed)];
+        }
+        return YES;
+    }
+    if ([host hasPrefix:@"theme_"]) {
+        NSString *tid = [host substringFromIndex:6];
+        [[ADThemeManager sharedManager] selectThemeWithId:tid];
+        [nav popToRootViewControllerAnimated:NO];
         return YES;
     }
 #endif

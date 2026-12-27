@@ -1,11 +1,12 @@
 //
-//  ADRootViewController.m — the main voice screen.
+//  ADRootViewController.m — heterogeneous 4-layout voice & punctuation screen
+//  (iOS 6.1.3 / 320x480pt exact math, gracefully scaled on 320x568pt).
 //
-//  Layout is a plain UINavigationController-based screen: the 20 pt status bar
-//  stays, the nav bar sits below it, and everything else is laid out from
-//  `self.view.bounds` at viewDidLoad. Nothing uses auto layout, because iOS 6
-//  needs no constraints for a single portrait screen and the PoC showed that
-//  hand-laid frames are easier to reason about on a 320x416 content area.
+//  Layout archetypes on 320x416pt content box:
+//    1. ADThemeLayoutClassic   — stacked skeuo cards, 144x54 primary keys, 32pt 3-seg bar, 300x140 PTT
+//    2. ADThemeLayoutTapeDeck  — recessed LCD, 3x34pt micro switches, 66x136 paddles, 148 ring + 132 orange dial
+//    3. ADThemeLayoutCyberDeck — chamfered HUD + scope, 128/160 chamfer keys, 28pt F-keys, 300x146 launch trigger
+//    4. ADThemeLayoutAuroraOrb — borderless top + 4pt glow line, stadium pills, 136 orb + 2x46pt corner bubbles
 //
 
 #import "ADRootViewController.h"
@@ -13,6 +14,10 @@
 #import "ADSettingsViewController.h"
 #import "ADRecorder.h"
 #import "ADNetClient.h"
+#import "ADFeedbackManager.h"
+#import "ADThemeManager.h"
+#import "ADThemedViews.h"
+#import "ADCancelHUDView.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <notify.h>
@@ -24,10 +29,13 @@
 #import <pthread.h>
 #import <stdio.h>
 
-#define AD_MAX_LOG 5
+#define AD_MAX_HISTORY 30
 #define AD_LOG_PATH "/var/mobile/agentdeck_app.log"
-/// Rotate to `<path>.1` once the log grows past this many bytes.
 static const long long AD_MAX_LOG_BYTES = 256 * 1024;
+
+static const CGFloat ADCancelPullStartDy = 12.0;
+static const CGFloat ADCancelEnterDy = 58.0;
+static const CGFloat ADCancelExitDy = 42.0;
 
 static void ADTrace(const char *fmt, ...) {
     static pthread_mutex_t logLock = PTHREAD_MUTEX_INITIALIZER;
@@ -56,8 +64,6 @@ static void ADTrace(const char *fmt, ...) {
         pthread_mutex_unlock(&logLock);
         return;
     }
-    // vsnprintf returns the length that *would* have been written. Clamp it to
-    // what actually fit in the stack buffer before appending the newline (C9).
     if ((size_t)n > sizeof(buf) - 2) n = (int)(sizeof(buf) - 2);
     buf[n++] = '\n';
     ssize_t w = write(fd, buf, (size_t)n);
@@ -74,8 +80,6 @@ static void ADTrace(const char *fmt, ...) {
     pthread_mutex_unlock(&logLock);
 }
 
-/// Darwin-notification trampoline. Declared up front because `registerNotifications`
-/// refers to it before its definition at the bottom of the file.
 static void ADOnDarwin(CFNotificationCenterRef center, void *observer, CFStringRef name,
                        const void *object, CFDictionaryRef info);
 
@@ -89,29 +93,70 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     ADUtteranceInterrupted = 6,
 };
 
-@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate>
+@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate, UITableViewDataSource, UITableViewDelegate, ADPTTButtonTrackingDelegate>
+@property (nonatomic, strong) UIImageView *bgImageView;
+@property (nonatomic, assign) CGSize lastBgSize;
+@property (nonatomic, copy) NSString *lastBgThemeId;
+
+// Status card
+@property (nonatomic, strong) ADThemedCardView *statusPanel;
+@property (nonatomic, strong) ADStatusDotView *statusDot;
 @property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UILabel *detailLabel;
-@property (nonatomic, strong) UILabel *linkLabel;
-@property (nonatomic, strong) UILabel *modeLabel;
-@property (nonatomic, strong) UIView *meterFill;
-@property (nonatomic, strong) UIView *meterTrack;
-@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UIButton *linkBadge; // Tappable reconnect pill on all skins
+@property (nonatomic, strong) ADStatusDotView *linkDot;
+@property (nonatomic, strong) UILabel *linkBadgeLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+@property (nonatomic, strong) ADMeterView *meterView;
+
+// TapeDeck hardware silkscreen labels (hidden on other layouts)
+@property (nonatomic, strong) UILabel *deckSilkLabel;
+@property (nonatomic, strong) UILabel *deckDialCaption;
+
+// Recent recognition card (strictly 2 lines in all skins)
+@property (nonatomic, strong) ADThemedCardView *logPanel;
+@property (nonatomic, strong) UIButton *logHeaderButton;
+@property (nonatomic, strong) UILabel *logCaption;
 @property (nonatomic, strong) UIButton *clipboardButton;
-@property (nonatomic, strong) UIButton *backspaceButton;
-@property (nonatomic, strong) UIButton *enterButton;
-@property (nonatomic, strong) UIButton *reconnectButton;
+@property (nonatomic, strong) UIButton *expandButton;
+@property (nonatomic, strong) UIView *logDivider;
+@property (nonatomic, strong) UIView *collapsedRowsView;
+@property (nonatomic, strong) UILabel *recentRow0;
+@property (nonatomic, strong) UILabel *recentRow1;
+
+// Unified expanded recent-history modal overlay (0.22s animation)
+@property (nonatomic, strong) UIButton *historyBackdrop;
+@property (nonatomic, strong) ADThemedCardView *historyOverlayPanel;
+@property (nonatomic, strong) UILabel *overlayCaption;
+@property (nonatomic, strong) UIButton *overlayCopyButton;
+@property (nonatomic, strong) UIButton *overlayCloseButton;
+@property (nonatomic, strong) UIView *overlayDivider;
+@property (nonatomic, strong) UITableView *historyTable;
+@property (nonatomic, assign) BOOL logExpanded;
+@property (nonatomic, assign) NSTimeInterval copyFlashUntil;
+@property (nonatomic, assign) NSTimeInterval toastUntil;
+@property (nonatomic, copy) NSString *toastMessage;
+
+// Primary & auxiliary keys
+@property (nonatomic, strong) ADKeyButton *backspaceButton;
+@property (nonatomic, strong) ADKeyButton *enterButton;
+@property (nonatomic, strong) ADKeyButton *commaButton;
+@property (nonatomic, strong) ADKeyButton *periodButton;
+@property (nonatomic, strong) ADKeyButton *reconnectButton;
 @property (nonatomic, strong) NSTimer *backspaceRepeatTimer;
 @property (nonatomic, assign) BOOL backspaceRepeating;
-@property (nonatomic, strong) UIView *logPanel;
-@property (nonatomic, strong) UIView *statusPanel;
-@property (nonatomic, strong) UIButton *pttButton;
-@property (nonatomic, strong) UILabel *pttTitle;
+
+// Main PTT control + slide-up cancel HUD
+@property (nonatomic, strong) ADPTTButton *pttButton;
+@property (nonatomic, strong) ADCancelHUDView *cancelHUD;
+
+// Dim overlay
 @property (nonatomic, strong) UIView *dimOverlay;
 @property (nonatomic, strong) NSTimer *dimTimer;
 @property (nonatomic, assign) BOOL dimWhenIdle;
 @property (nonatomic, assign) BOOL alwaysOn;
-@property (nonatomic, strong) NSMutableArray *logLines;
+
+// State
+@property (nonatomic, strong) NSMutableArray *historyEntries; // newest at end; display reversed
 @property (nonatomic, strong) ADRecorder *recorder;
 @property (nonatomic, strong) NSTimer *uiTimer;
 @property (nonatomic, strong) ADNetClient *net;
@@ -120,6 +165,8 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 @property (nonatomic, assign) double netRttMs;
 @property (nonatomic, assign) BOOL handshaked;
 @property (nonatomic, assign) BOOL recording;
+@property (nonatomic, assign) BOOL pendingStart;
+@property (nonatomic, assign) NSUInteger startToken;
 @property (nonatomic, assign) BOOL touchRecording;
 @property (nonatomic, assign) BOOL touchCancelArmed;
 @property (nonatomic, assign) BOOL homeRecording;
@@ -128,13 +175,11 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 @property (nonatomic, assign) NSTimeInterval lastDuration;
 @property (nonatomic, assign) NSUInteger lastBytes;
 @property (nonatomic, assign) NSTimeInterval clipFlashUntil;
+@property (nonatomic, assign) NSTimeInterval ignoreEmptyCancelResultUntil;
 @property (nonatomic, assign) ADUtteranceState utteranceState;
 @property (nonatomic, copy) NSString *lastResultText;
 @property (nonatomic, copy) NSString *lastErrorText;
 @property (nonatomic, assign) ADTriggerMode triggerMode;
-@property (nonatomic, assign) int toggleToken;
-/// Guards the unified end-of-recording path against re-entry from the
-/// synchronous recorderDidStop callback.
 @property (nonatomic, assign) BOOL endingRecording;
 @property (nonatomic, assign) BOOL interruptedRecording;
 @end
@@ -145,20 +190,16 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    ADTrace("viewDidLoad %.0fx%.0f nav=%.0f status=%.0f frame=%s",
+    ADTrace("viewDidLoad %.0fx%.0f nav=%.0f status=%.0f",
             self.view.bounds.size.width, self.view.bounds.size.height,
             self.navigationController.navigationBar.frame.size.height,
-            [UIApplication sharedApplication].statusBarFrame.size.height,
-            [NSStringFromCGRect(self.view.frame) UTF8String]);
+            [UIApplication sharedApplication].statusBarFrame.size.height);
 
     self.title = @"语音输入";
-    self.view.backgroundColor = [UIColor colorWithRed:0.94 green:0.94 blue:0.95 alpha:1.0];
-    self.logLines = [NSMutableArray array];
+    self.historyEntries = [NSMutableArray array];
     self.recorder = [[ADRecorder alloc] init];
     self.recorder.delegate = self;
 
-    // Left: the settings screen. Right: an always-available escape hatch, so a
-    // misbehaving tweak can never trap the user inside this app.
     self.navigationItem.leftBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"设置"
                                          style:UIBarButtonItemStyleBordered
@@ -172,20 +213,33 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
     self.netRttMs = -1.0;
     self.utteranceState = ADUtteranceIdle;
+
+    self.bgImageView = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    self.bgImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.bgImageView];
+
     [self buildStatusPanel];
     [self buildLogPanel];
+    [self buildDeckLabels];
+    [self buildActionKeys];
     [self buildPTTButton];
+    [self buildHistoryOverlay];
+    [self buildCancelHUD];
     [self buildDimOverlay];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onThemeDidChange:)
+                                                 name:ADThemeDidChangeNotification
+                                               object:nil];
+
     [self registerNotifications];
     [self registerAudioNotifications];
+    [self applyTheme];
     [self applySettings];
     [self startNetwork];
-    [self appendLog:@"[App] 就绪"];
+    [self appendEntryKind:@"sys" text:@"就绪" meta:nil];
     [self resetDimTimer];
 
-    // Debug builds only: write one screenshot shortly after launch so a
-    // headless deploy can be checked without touching the phone. Release
-    // packages never take startup screenshots.
 #if AD_DEBUG
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self captureScreenshot]; });
@@ -193,10 +247,6 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 }
 
 #if AD_DEBUG
-/// Saves the current screen to /var/mobile/agentdeck_screenshot.png.
-///
-/// `UIGetScreenImage` is the iOS 6 private entry point that includes the status
-/// bar; the layer render is only a fallback for when the symbol is unavailable.
 - (void)captureScreenshot {
     typedef CGImageRef (*ScreenImageFn)(void);
     static ScreenImageFn screenFn = NULL;
@@ -224,14 +274,26 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [png writeToFile:@"/var/mobile/agentdeck_screenshot.png" atomically:YES];
     ADTrace("screenshot %lu bytes", (unsigned long)[png length]);
 }
+
+- (void)debugPreviewCancelArmed {
+    ADTrace("debugPreviewCancelArmed");
+    self.pttButton.recordingActive = YES;
+    self.pttButton.audioLevel = 0.62f;
+    self.pttButton.cancelProgress = 1.0;
+    [self setPTTVisualState:ADPTTVisualCancelArmed];
+    self.meterView.active = YES;
+    self.meterView.level = 0.62f;
+    self.statusLabel.text = @"录音中 1.8s";
+    self.statusDot.dotColor = [ADThemeManager sharedManager].currentTheme.recordingColor;
+    self.cancelHUD.frame = self.view.bounds;
+    [self.cancelHUD showHintAboveFrame:self.pttButton.frame];
+    [self.cancelHUD updateWithVerticalDistance:76.0 armed:YES];
+}
 #endif
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // `viewDidLoad` runs before the navigation controller has applied its bar
-    // inset, so the bottom-anchored rows are positioned here, where the geometry
-    // is final. Re-running it is cheap and also covers a return from settings.
-    [self layoutBottomAnchoredViews];
+    [self applyTheme];
     [self applySettings];
 }
 
@@ -240,51 +302,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self stopBackspaceRepeat];
     [self stopDimTimer];
     [self hideDimOverlay];
-}
-
-/// Positions every block against the real content box.
-///
-/// The four blocks are laid out bottom-up from a single margin constant, so the
-/// gaps stay even and the button never touches the screen edge:
-///
-///   [ status card 104 ]  8  [ log panel (fills) ]  8  [ 退格 | 回车 | 重连 42 ]  8  [ PTT 90 ]  10
-- (void)layoutBottomAnchoredViews {
-    CGFloat width = self.view.bounds.size.width;
-    CGFloat height = [self contentHeight];
-    const CGFloat margin = 10.0;
-    const CGFloat gap = 8.0;
-    const CGFloat pttH = 90.0;
-    const CGFloat rowH = 42.0;
-    const CGFloat statusH = 104.0;
-    const CGFloat side = 10.0;
-    const CGFloat innerW = width - side * 2.0;
-    const CGFloat btnGap = 8.0;
-    const CGFloat reconnectW = 68.0;
-    const CGFloat keyW = floorf((innerW - reconnectW - btnGap * 2.0) / 2.0);
-    const CGFloat enterW = innerW - reconnectW - btnGap * 2.0 - keyW;
-
-    // Bottom-up: PTT sits `margin` above the edge, the action bar above it.
-    CGFloat pttY = height - margin - pttH;
-    CGFloat rowY = pttY - gap - rowH;
-    CGFloat logBottom = rowY - gap;
-
-    self.backspaceButton.frame = CGRectMake(side, rowY, keyW, rowH);
-    self.enterButton.frame = CGRectMake(side + keyW + btnGap, rowY, enterW, rowH);
-    self.reconnectButton.frame = CGRectMake(side + keyW + btnGap + enterW + btnGap, rowY, reconnectW, rowH);
-    self.pttButton.frame = CGRectMake(side, pttY, innerW, pttH);
-    self.pttTitle.frame = CGRectMake(0, (pttH - 34.0) / 2.0, innerW, 34.0);
-
-    // Top-down: the status card starts one margin below the nav bar.
-    CGFloat statusY = margin;
-    self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
-
-    CGFloat logTop = statusY + statusH + gap;
-    CGFloat logH = logBottom - logTop;
-    if (logH < 56.0) logH = 56.0;
-    self.logPanel.frame = CGRectMake(side, logTop, innerW, logH);
-    self.logView.frame = CGRectMake(10, 24, innerW - 20, logH - 28);
-    self.clipboardButton.frame = CGRectMake(innerW - 58, 2, 48, 20);
-    self.dimOverlay.frame = self.view.bounds;
+    [self.pttButton stopAmbientAnimations];
 }
 
 - (void)viewDidUnload {
@@ -310,132 +328,400 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     return o == UIInterfaceOrientationPortrait;
 }
 
-#pragma mark - 布局
+#pragma mark - 4 套异构布局引擎（精确适配 320×416pt，兼顾 320×504pt）
 
-- (CGFloat)contentTop {
-    // Zero, deliberately.
-    //
-    // A UINavigationController positions its child view *below* the bar, so
-    // y=0 in this view's coordinate space is already just under the nav bar.
-    // Adding the 44 pt bar height here is what produced the blank strip between
-    // the bar and the first card.
-    return 0.0;
+- (void)layoutLogCardSubviewsWithWidth:(CGFloat)innerW height:(CGFloat)h headerH:(CGFloat)headerH {
+    self.logHeaderButton.frame = CGRectMake(0, 0, innerW, headerH);
+    self.logCaption.frame = CGRectMake(12, floorf((headerH - 18.0) * 0.5), 110, 18);
+    self.expandButton.frame = CGRectMake(innerW - 58, floorf((headerH - 22.0) * 0.5), 50, 22);
+    self.clipboardButton.frame = CGRectMake(innerW - 102, floorf((headerH - 22.0) * 0.5), 42, 22);
+    self.logDivider.frame = CGRectMake(10, headerH, innerW - 20, 1);
+    CGFloat bodyH = h - headerH - 1.0;
+    self.collapsedRowsView.frame = CGRectMake(0, headerH + 1.0, innerW, bodyH);
+    CGFloat rowH = floorf((bodyH - 6.0) * 0.5);
+    if (rowH < 16.0) rowH = 16.0;
+    self.recentRow0.frame = CGRectMake(12, 3.0, innerW - 24, rowH);
+    self.recentRow1.frame = CGRectMake(12, 3.0 + rowH + 1.0, innerW - 24, rowH);
 }
 
-/// Height available to this view. `bounds.size.height` already excludes the nav
-/// bar because the controller inset the frame.
-- (CGFloat)contentHeight {
-    return self.view.bounds.size.height;
+- (void)layoutHistoryOverlayForTheme:(ADTheme *)t {
+    CGFloat w = self.view.bounds.size.width;
+    CGFloat h = self.view.bounds.size.height;
+    CGFloat overlayH = MIN(238.0 + MAX(0.0, h - 416.0) * 0.45, h - 104.0);
+    CGFloat overlayY = (t.layoutStyle == ADThemeLayoutAuroraOrb) ? 62.0 : 72.0;
+    CGFloat innerW = w - 20.0;
+    self.historyBackdrop.frame = self.view.bounds;
+    self.historyOverlayPanel.frame = CGRectMake(10.0, overlayY, innerW, overlayH);
+    self.overlayCaption.frame = CGRectMake(14.0, 6.0, 118.0, 20.0);
+    self.overlayCloseButton.frame = CGRectMake(innerW - 60.0, 4.0, 52.0, 24.0);
+    self.overlayCopyButton.frame = CGRectMake(innerW - 106.0, 4.0, 44.0, 24.0);
+    self.overlayDivider.frame = CGRectMake(10.0, 32.0, innerW - 20.0, 1.0);
+    self.historyTable.frame = CGRectMake(4.0, 34.0, innerW - 8.0, overlayH - 40.0);
 }
+
+- (void)layoutAllViews {
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    CGFloat width = self.view.bounds.size.width;
+    CGFloat height = self.view.bounds.size.height;
+    const CGFloat side = 10.0;
+    const CGFloat innerW = width - side * 2.0;
+    const CGFloat extra = MAX(0.0, height - 416.0);
+
+    self.bgImageView.frame = self.view.bounds;
+    self.dimOverlay.frame = self.view.bounds;
+    self.cancelHUD.frame = self.view.bounds;
+
+    // Reset layout-specific optional visibility / parentage.
+    self.deckSilkLabel.hidden = YES;
+    self.deckDialCaption.hidden = YES;
+    self.reconnectButton.hidden = NO;
+    self.logDivider.hidden = NO;
+    self.meterView.hidden = NO;
+
+    switch (t.layoutStyle) {
+        case ADThemeLayoutTapeDeck: {
+            // --- 皮肤 2: 工业随身听 (TE TP-7 / Braun T3) ---
+            CGFloat statusY = 8.0;
+            CGFloat statusH = 54.0;
+            CGFloat logY = 70.0;
+            CGFloat logH = 66.0;
+            CGFloat switchY = 148.0 + floorf(extra * 0.08);
+            CGFloat consoleShift = floorf(extra * 0.42);
+            CGFloat consoleCenterY = 301.0 + consoleShift;
+
+            self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
+            self.statusDot.frame = CGRectMake(14, 17, 10, 10);
+            self.metaLabel.frame = CGRectMake(14, 33, innerW - 28, 13);
+            [self layoutStatusHeaderForTheme:t];
+
+            self.logPanel.frame = CGRectMake(side, logY, innerW, logH);
+            [self layoutLogCardSubviewsWithWidth:innerW height:logH headerH:24.0];
+
+            // 3x 34x34pt concave circular micro switches + right hardware silkscreen.
+            self.commaButton.frame = CGRectMake(10, switchY, 34, 34);
+            self.periodButton.frame = CGRectMake(54, switchY, 34, 34);
+            self.reconnectButton.frame = CGRectMake(98, switchY, 34, 34);
+            self.deckSilkLabel.hidden = NO;
+            self.deckSilkLabel.frame = CGRectMake(140, switchY, innerW - 130, 34);
+
+            // Core console: left 66x136 paddle | 148 ring + 132 orange dial | right 66x136 paddle.
+            CGFloat ringSize = 148.0;
+            CGFloat dialSize = 132.0;
+            CGFloat paddleW = 66.0;
+            CGFloat paddleH = 136.0;
+            CGFloat ringX = floorf((width - ringSize) * 0.5);
+            CGFloat ringY = floorf(consoleCenterY - ringSize * 0.5);
+            CGFloat dialX = floorf((width - dialSize) * 0.5);
+            CGFloat dialY = floorf(consoleCenterY - dialSize * 0.5);
+            CGFloat paddleY = floorf(consoleCenterY - paddleH * 0.5);
+
+            if (self.meterView.superview != self.view) {
+                [self.view insertSubview:self.meterView belowSubview:self.pttButton];
+            }
+            self.meterView.frame = CGRectMake(ringX, ringY, ringSize, ringSize);
+            self.pttButton.frame = CGRectMake(dialX, dialY, dialSize, dialSize);
+            self.backspaceButton.frame = CGRectMake(10, paddleY, paddleW, paddleH);
+            self.enterButton.frame = CGRectMake(width - 10 - paddleW, paddleY, paddleW, paddleH);
+
+            self.deckDialCaption.hidden = NO;
+            self.deckDialCaption.frame = CGRectMake(ringX - 10, ringY + ringSize + 6.0, ringSize + 20, 16.0);
+            break;
+        }
+
+        case ADThemeLayoutCyberDeck: {
+            // --- 皮肤 3: 赛博战术台 (LCARS / 45° Chamfered HUD) ---
+            CGFloat statusY = 8.0;
+            CGFloat statusH = 60.0;
+            CGFloat logY = 76.0;
+            CGFloat logH = 68.0;
+            CGFloat primaryY = 154.0 + floorf(extra * 0.14);
+            CGFloat primaryH = 56.0 + MIN(12.0, floorf(extra * 0.14));
+            CGFloat tagY = primaryY + primaryH + 10.0;
+            CGFloat tagH = 28.0;
+            CGFloat pttY = tagY + tagH + 10.0;
+            CGFloat pttH = MAX(146.0, height - 12.0 - pttY);
+
+            self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
+            self.statusDot.frame = CGRectMake(12, 13, 10, 10);
+            self.metaLabel.frame = CGRectMake(124, 34, 72, 16);
+            if (self.meterView.superview != self.statusPanel) {
+                [self.statusPanel addSubview:self.meterView];
+            }
+            self.meterView.frame = CGRectMake(innerW - 92.0, 11.0, 80.0, 38.0);
+            [self layoutStatusHeaderForTheme:t];
+
+            self.logPanel.frame = CGRectMake(side, logY, innerW, logH);
+            [self layoutLogCardSubviewsWithWidth:innerW height:logH headerH:25.0];
+
+            // Asymmetric chamfered primary controls: 43% backspace (128) | 53% enter (160).
+            CGFloat bsW = floorf(innerW * 0.4267); // 128pt on 300
+            CGFloat entGap = 12.0;
+            CGFloat entW = innerW - bsW - entGap;  // 160pt on 300
+            self.backspaceButton.frame = CGRectMake(side, primaryY, bsW, primaryH);
+            self.enterButton.frame = CGRectMake(side + bsW + entGap, primaryY, entW, primaryH);
+
+            // Slim trapezoid/chamfer F-key tags directly above launch trigger.
+            CGFloat tagGap = 9.0;
+            CGFloat tagW = floorf((innerW - tagGap * 2.0) / 3.0); // 94pt
+            self.commaButton.frame = CGRectMake(side, tagY, tagW, tagH);
+            self.periodButton.frame = CGRectMake(side + tagW + tagGap, tagY, tagW, tagH);
+            self.reconnectButton.frame = CGRectMake(side + (tagW + tagGap) * 2.0, tagY, innerW - (tagW + tagGap) * 2.0, tagH);
+
+            self.pttButton.frame = CGRectMake(side, pttY, innerW, pttH);
+            break;
+        }
+
+        case ADThemeLayoutAuroraOrb: {
+            // --- 皮肤 4: 极光光球 (Borderless + Stadium Pills + Orb + Satellite Bubbles) ---
+            CGFloat statusY = 6.0;
+            CGFloat statusH = 50.0;
+            CGFloat logY = 62.0;
+            CGFloat logH = 68.0;
+            CGFloat pillY = 144.0 + floorf(extra * 0.14);
+            CGFloat pillH = 50.0;
+            CGFloat stageTop = pillY + pillH + 10.0;
+            CGFloat stageBot = height - 12.0;
+            CGFloat orbSize = 136.0;
+            CGFloat orbY = floorf((stageTop + stageBot) * 0.5 - orbSize * 0.5);
+
+            self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
+            self.statusDot.frame = CGRectMake(4, 14, 11, 11);
+            self.metaLabel.frame = CGRectMake(20, 30, innerW - 30, 12);
+            if (self.meterView.superview != self.statusPanel) {
+                [self.statusPanel addSubview:self.meterView];
+            }
+            self.meterView.frame = CGRectMake(0, 46, innerW, 4);
+            [self layoutStatusHeaderForTheme:t];
+
+            self.logPanel.frame = CGRectMake(side, logY, innerW, logH);
+            [self layoutLogCardSubviewsWithWidth:innerW height:logH headerH:25.0];
+
+            // Pair of full-rounded stadium pills (cornerRadius = 25).
+            CGFloat pillGap = 16.0;
+            CGFloat pillW = floorf((innerW - pillGap) * 0.5); // 142pt
+            self.backspaceButton.frame = CGRectMake(side, pillY, pillW, pillH);
+            self.enterButton.frame = CGRectMake(side + pillW + pillGap, pillY, innerW - pillW - pillGap, pillH);
+
+            // Central glowing breathing orb + left/right 46x46 satellite bubbles.
+            self.pttButton.frame = CGRectMake(floorf((width - orbSize) * 0.5), orbY, orbSize, orbSize);
+            CGFloat bubY = 336.0 + floorf(extra * 0.72);
+            self.commaButton.frame = CGRectMake(22.0, bubY, 46.0, 46.0);
+            self.periodButton.frame = CGRectMake(width - 22.0 - 46.0, bubY, 46.0, 46.0);
+            // Reconnect lives on the top glass IP pill in AuroraOrb.
+            self.reconnectButton.hidden = YES;
+            break;
+        }
+
+        default: {
+            // --- 皮肤 1: 经典拟物 (Exact 320x416pt math) ---
+            CGFloat statusY = 8.0;
+            CGFloat statusH = 66.0;
+            CGFloat logY = 82.0;
+            CGFloat logH = 70.0;
+            CGFloat primaryY = 162.0 + floorf(extra * 0.16);
+            CGFloat primaryH = 54.0 + MIN(12.0, floorf(extra * 0.14));
+            CGFloat segY = primaryY + primaryH + 8.0;
+            CGFloat segH = 32.0;
+            CGFloat pttY = segY + segH + 10.0;
+            CGFloat pttH = MAX(140.0, height - 10.0 - pttY);
+
+            self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
+            self.statusDot.frame = CGRectMake(12, 13, 12, 12);
+            self.metaLabel.frame = CGRectMake(12, 34, innerW - 24, 13);
+            if (self.meterView.superview != self.statusPanel) {
+                [self.statusPanel addSubview:self.meterView];
+            }
+            self.meterView.frame = CGRectMake(12, 51, innerW - 24, 7);
+            [self layoutStatusHeaderForTheme:t];
+
+            self.logPanel.frame = CGRectMake(side, logY, innerW, logH);
+            [self layoutLogCardSubviewsWithWidth:innerW height:logH headerH:26.0];
+
+            // Prominent side-by-side raised Backspace & Enter (144x54pt).
+            CGFloat keyGap = 12.0;
+            CGFloat keyW = floorf((innerW - keyGap) * 0.5); // 144pt
+            self.backspaceButton.frame = CGRectMake(side, primaryY, keyW, primaryH);
+            self.enterButton.frame = CGRectMake(side + keyW + keyGap, primaryY, innerW - keyW - keyGap, primaryH);
+
+            // Slim fused 3-segment auxiliary bar (32pt tall).
+            CGFloat segW = floorf(innerW / 3.0); // 100pt
+            self.commaButton.frame = CGRectMake(side, segY, segW, segH);
+            self.periodButton.frame = CGRectMake(side + segW, segY, segW, segH);
+            self.reconnectButton.frame = CGRectMake(side + segW * 2.0, segY, innerW - segW * 2.0, segH);
+
+            self.pttButton.frame = CGRectMake(side, pttY, innerW, pttH);
+            break;
+        }
+    }
+
+    [self layoutHistoryOverlayForTheme:t];
+    [self refreshBackgroundImageIfNeeded];
+}
+
+- (void)layoutStatusHeaderForTheme:(ADTheme *)t {
+    CGFloat innerW = self.statusPanel.bounds.size.width;
+    if (innerW < 100.0) return;
+
+    UIFont *pillFont = self.linkBadgeLabel.font ?: [UIFont boldSystemFontOfSize:10.5];
+    NSString *badgeText = self.linkBadgeLabel.text ?: @"";
+    CGSize textSz = [badgeText sizeWithFont:pillFont];
+
+    if (t.layoutStyle == ADThemeLayoutCyberDeck) {
+        CGFloat maxLeftW = innerW - 108.0; // 8pt clearance inside vertical divider at innerW-100
+        self.statusLabel.frame = CGRectMake(26.0, 6.0, maxLeftW - 26.0, 22.0);
+        CGFloat pillW = MIN(108.0, MAX(68.0, ceilf(textSz.width) + 22.0));
+        self.linkBadge.frame = CGRectMake(12.0, 32.0, pillW, 20.0);
+        self.linkDot.frame = CGRectMake(6.0, 6.0, 8.0, 8.0);
+        self.linkBadgeLabel.frame = CGRectMake(17.0, 0.0, pillW - 22.0, 20.0);
+        self.metaLabel.frame = CGRectMake(12.0 + pillW + 6.0, 34.0, MAX(16.0, maxLeftW - pillW - 18.0), 16.0);
+        return;
+    }
+
+    CGFloat rightPad = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 14.0
+                     : (t.layoutStyle == ADThemeLayoutAuroraOrb ? 0.0 : 12.0);
+    CGFloat pillY = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 11.0
+                  : (t.layoutStyle == ADThemeLayoutAuroraOrb ? 7.0 : 8.0);
+    CGFloat pillH = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 20.0 : 22.0;
+    CGFloat pillW = MIN(136.0, MAX(66.0, ceilf(textSz.width) + 26.0));
+    CGFloat pillX = innerW - rightPad - pillW;
+
+    self.linkBadge.frame = CGRectMake(pillX, pillY, pillW, pillH);
+    self.linkDot.frame = CGRectMake(7.0, (pillH - 8.0) * 0.5, 8.0, 8.0);
+    self.linkBadgeLabel.frame = CGRectMake(18.0, 0.0, pillW - 24.0, pillH);
+
+    CGFloat titleX = (t.layoutStyle == ADThemeLayoutAuroraOrb) ? 20.0 : 28.0;
+    CGFloat titleY = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 10.0 : 6.0;
+    CGFloat titleW = MAX(60.0, pillX - titleX - 8.0);
+    self.statusLabel.frame = CGRectMake(titleX, titleY, titleW, 25.0);
+}
+
+#pragma mark - 构建视图
 
 - (void)buildStatusPanel {
-    CGFloat top = [self contentTop] + 12.0;
-    CGFloat width = self.view.bounds.size.width;
-
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, top, width - 20, 104)];
+    ADThemedCardView *panel = [[ADThemedCardView alloc] initWithFrame:CGRectMake(10, 8, 300, 66)];
+    panel.cardRole = ADCardRoleStatus;
     self.statusPanel = panel;
-    panel.backgroundColor = [UIColor whiteColor];
-    panel.layer.cornerRadius = 10.0;
-    // A plain background colour (not a rounded clip) keeps this off the
-    // offscreen-render path that made iOS 6 scroll slowly in the PoC.
-    panel.layer.borderWidth = 1.0;
-    panel.layer.borderColor = [UIColor colorWithWhite:0.85 alpha:1.0].CGColor;
     [self.view addSubview:panel];
 
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 10, width - 48, 26)];
+    self.statusDot = [[ADStatusDotView alloc] initWithFrame:CGRectMake(12, 13, 12, 12)];
+    [panel addSubview:self.statusDot];
+
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(28, 6, 138, 25)];
     self.statusLabel.backgroundColor = [UIColor clearColor];
-    self.statusLabel.textColor = [UIColor darkTextColor];
-    self.statusLabel.font = [UIFont boldSystemFontOfSize:20];
     self.statusLabel.text = @"待命";
+    self.statusLabel.adjustsFontSizeToFitWidth = YES;
+    self.statusLabel.minimumScaleFactor = 0.78;
     [panel addSubview:self.statusLabel];
 
-    self.detailLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, width - 48, 16)];
-    self.detailLabel.backgroundColor = [UIColor clearColor];
-    self.detailLabel.textColor = [UIColor grayColor];
-    self.detailLabel.font = [UIFont systemFontOfSize:12];
-    [panel addSubview:self.detailLabel];
+    // Tappable connection capsule triggers reconnect across ALL 4 skins.
+    self.linkBadge = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.linkBadge.frame = CGRectMake(176, 8, 112, 22);
+    self.linkBadge.layer.borderWidth = 1.0;
+    [self.linkBadge addTarget:self action:@selector(onLinkBadgeDown:)
+             forControlEvents:UIControlEventTouchDown];
+    [self.linkBadge addTarget:self action:@selector(onLinkBadgeUp:)
+             forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside
+                            | UIControlEventTouchCancel];
+    [self.linkBadge addTarget:self action:@selector(onReconnect:)
+             forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:self.linkBadge];
 
-    self.linkLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 52, width - 48, 16)];
-    self.linkLabel.backgroundColor = [UIColor clearColor];
-    self.linkLabel.textColor = [UIColor grayColor];
-    self.linkLabel.font = [UIFont systemFontOfSize:12];
-    [panel addSubview:self.linkLabel];
+    self.linkDot = [[ADStatusDotView alloc] initWithFrame:CGRectMake(7, 7, 8, 8)];
+    self.linkDot.userInteractionEnabled = NO;
+    [self.linkBadge addSubview:self.linkDot];
 
-    self.modeLabel = [[UILabel alloc] initWithFrame:CGRectMake(14, 70, width - 48, 16)];
-    self.modeLabel.backgroundColor = [UIColor clearColor];
-    self.modeLabel.textColor = [UIColor grayColor];
-    self.modeLabel.font = [UIFont systemFontOfSize:12];
-    [panel addSubview:self.modeLabel];
+    self.linkBadgeLabel = [[UILabel alloc] initWithFrame:CGRectMake(18, 0, 88, 22)];
+    self.linkBadgeLabel.backgroundColor = [UIColor clearColor];
+    self.linkBadgeLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.linkBadgeLabel.userInteractionEnabled = NO;
+    self.linkBadgeLabel.text = @"未连接";
+    [self.linkBadge addSubview:self.linkBadgeLabel];
 
-    self.meterTrack = [[UIView alloc] initWithFrame:CGRectMake(14, 90, width - 48, 6)];
-    self.meterTrack.backgroundColor = [UIColor colorWithWhite:0.90 alpha:1.0];
-    [panel addSubview:self.meterTrack];
+    self.metaLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 34, 276, 13)];
+    self.metaLabel.backgroundColor = [UIColor clearColor];
+    self.metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [panel addSubview:self.metaLabel];
 
-    self.meterFill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 6)];
-    self.meterFill.backgroundColor = [UIColor colorWithRed:0.20 green:0.65 blue:0.35 alpha:1.0];
-    [self.meterTrack addSubview:self.meterFill];
+    self.meterView = [[ADMeterView alloc] initWithFrame:CGRectMake(12, 51, 276, 7)];
+    [panel addSubview:self.meterView];
 }
 
 - (void)buildLogPanel {
-    CGFloat top = [self contentTop] + 124.0;
-    CGFloat width = self.view.bounds.size.width;
-    // The log panel fills whatever is left between the status panel and the
-    // button row, so the same layout works on a 3.5" 4s without hand-tuning.
-    CGFloat pttH = 96.0;
-    CGFloat rowY = [self contentTop] + [self contentHeight] - 12.0 - 36.0 - 10.0 - pttH;
-    CGFloat logH = rowY - 10.0 - top;
-    if (logH < 60.0) logH = 60.0;
-
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, top, width - 20, logH)];
+    ADThemedCardView *panel = [[ADThemedCardView alloc] initWithFrame:CGRectMake(10, 82, 300, 70)];
+    panel.cardRole = ADCardRoleLog;
     self.logPanel = panel;
-    panel.backgroundColor = [UIColor whiteColor];
-    panel.layer.cornerRadius = 10.0;
-    panel.layer.borderWidth = 1.0;
-    panel.layer.borderColor = [UIColor colorWithWhite:0.85 alpha:1.0].CGColor;
     [self.view addSubview:panel];
 
-    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(14, 6, 160, 14)];
-    caption.backgroundColor = [UIColor clearColor];
-    caption.text = @"最近识别";
-    caption.textColor = [UIColor grayColor];
-    caption.font = [UIFont boldSystemFontOfSize:11];
-    [panel addSubview:caption];
+    self.logHeaderButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.logHeaderButton.backgroundColor = [UIColor clearColor];
+    [self.logHeaderButton addTarget:self action:@selector(onToggleLogExpand:)
+                   forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:self.logHeaderButton];
+
+    self.logCaption = [[UILabel alloc] initWithFrame:CGRectMake(12, 4, 110, 18)];
+    self.logCaption.backgroundColor = [UIColor clearColor];
+    self.logCaption.text = @"最近识别";
+    self.logCaption.userInteractionEnabled = NO;
+    [panel addSubview:self.logCaption];
 
     self.clipboardButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.clipboardButton.frame = CGRectMake(width - 20 - 58, 2, 48, 20);
     [self.clipboardButton setTitle:@"复制" forState:UIControlStateNormal];
-    [self.clipboardButton setTitleColor:[UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0]
-                               forState:UIControlStateNormal];
-    self.clipboardButton.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     [self.clipboardButton addTarget:self action:@selector(onCopyLastResult:)
                    forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:self.clipboardButton];
 
-    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(10, 24, width - 40, logH - 28)];
-    self.logView.backgroundColor = [UIColor clearColor];
-    self.logView.textColor = [UIColor darkTextColor];
-    self.logView.font = [UIFont systemFontOfSize:11];
-    self.logView.editable = NO;
-    self.logView.scrollEnabled = YES;
-    self.logView.userInteractionEnabled = YES;
-    [panel addSubview:self.logView];
+    self.expandButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.expandButton setTitle:@"展开 ▾" forState:UIControlStateNormal];
+    [self.expandButton addTarget:self action:@selector(onToggleLogExpand:)
+                forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:self.expandButton];
+
+    self.logDivider = [[UIView alloc] initWithFrame:CGRectMake(10, 26, 280, 1)];
+    [panel addSubview:self.logDivider];
+
+    self.collapsedRowsView = [[UIView alloc] initWithFrame:CGRectMake(0, 27, 300, 43)];
+    self.collapsedRowsView.backgroundColor = [UIColor clearColor];
+    [panel addSubview:self.collapsedRowsView];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+                                   initWithTarget:self action:@selector(onToggleLogExpand:)];
+    [self.collapsedRowsView addGestureRecognizer:tap];
+
+    self.recentRow0 = [[UILabel alloc] initWithFrame:CGRectMake(12, 3, 276, 18)];
+    self.recentRow0.backgroundColor = [UIColor clearColor];
+    self.recentRow0.numberOfLines = 1;
+    self.recentRow0.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.collapsedRowsView addSubview:self.recentRow0];
+
+    self.recentRow1 = [[UILabel alloc] initWithFrame:CGRectMake(12, 22, 276, 18)];
+    self.recentRow1.backgroundColor = [UIColor clearColor];
+    self.recentRow1.numberOfLines = 1;
+    self.recentRow1.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.collapsedRowsView addSubview:self.recentRow1];
 }
 
-- (void)buildPTTButton {
-    CGFloat width = self.view.bounds.size.width;
-    // Pin the button row to the bottom of the *view*, not of the screen: with a
-    // nav bar the view starts below it, so `bounds.size.height` already excludes
-    // the 20 pt status bar and the 44 pt nav bar. Using the screen height here
-    // is what pushed the button off the bottom edge.
-    CGFloat pttH = 90.0;
-    CGFloat rowH = 42.0;
-    CGFloat rowY = [self contentTop] + [self contentHeight] - 10.0 - rowH - 8.0 - pttH;
-    CGFloat pttY = rowY + rowH + 8.0;
+- (void)buildDeckLabels {
+    self.deckSilkLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.deckSilkLabel.backgroundColor = [UIColor clearColor];
+    self.deckSilkLabel.textAlignment = NSTextAlignmentRight;
+    self.deckSilkLabel.text = @"CH-1 · 16K";
+    self.deckSilkLabel.hidden = YES;
+    [self.view addSubview:self.deckSilkLabel];
 
-    self.backspaceButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    self.backspaceButton.frame = CGRectMake(10, rowY, 108, rowH);
-    [self.backspaceButton setTitle:@"⌫ 退格" forState:UIControlStateNormal];
-    self.backspaceButton.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    self.deckDialCaption = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.deckDialCaption.backgroundColor = [UIColor clearColor];
+    self.deckDialCaption.textAlignment = NSTextAlignmentCenter;
+    self.deckDialCaption.text = @"HOLD TO REC · TP-1";
+    self.deckDialCaption.hidden = YES;
+    [self.view addSubview:self.deckDialCaption];
+}
+
+- (void)buildActionKeys {
+    // Primary controls: Backspace & Enter
+    self.backspaceButton = [[ADKeyButton alloc] initWithFrame:CGRectMake(10, 162, 144, 54)];
+    self.backspaceButton.primaryKey = YES;
+    self.backspaceButton.vectorGlyph = ADVectorGlyphBackspace;
+    self.backspaceButton.labelText = @"退格";
     [self.backspaceButton addTarget:self action:@selector(onBackspaceDown:)
                    forControlEvents:UIControlEventTouchDown];
     [self.backspaceButton addTarget:self action:@selector(onBackspaceUp:)
@@ -443,51 +729,95 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
                                   | UIControlEventTouchCancel];
     [self.view addSubview:self.backspaceButton];
 
-    self.enterButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    self.enterButton.frame = CGRectMake(126, rowY, 108, rowH);
-    [self.enterButton setTitle:@"↵ 回车" forState:UIControlStateNormal];
-    self.enterButton.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    self.enterButton = [[ADKeyButton alloc] initWithFrame:CGRectMake(166, 162, 144, 54)];
+    self.enterButton.primaryKey = YES;
+    self.enterButton.vectorGlyph = ADVectorGlyphEnter;
+    self.enterButton.labelText = @"回车";
     [self.enterButton addTarget:self action:@selector(onEnter:)
                forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.enterButton];
 
-    self.reconnectButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-    self.reconnectButton.frame = CGRectMake(242, rowY, 68, rowH);
-    [self.reconnectButton setTitle:@"重连" forState:UIControlStateNormal];
-    self.reconnectButton.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    // Auxiliary micro keys: Comma, Period, Reconnect (vector glyphs = mathematically centered)
+    self.commaButton = [[ADKeyButton alloc] initWithFrame:CGRectMake(10, 224, 100, 32)];
+    self.commaButton.vectorGlyph = ADVectorGlyphComma;
+    [self.commaButton addTarget:self action:@selector(onComma:)
+               forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.commaButton];
+
+    self.periodButton = [[ADKeyButton alloc] initWithFrame:CGRectMake(110, 224, 100, 32)];
+    self.periodButton.vectorGlyph = ADVectorGlyphPeriod;
+    [self.periodButton addTarget:self action:@selector(onPeriod:)
+                forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.periodButton];
+
+    self.reconnectButton = [[ADKeyButton alloc] initWithFrame:CGRectMake(210, 224, 100, 32)];
+    self.reconnectButton.mutedKey = YES;
+    self.reconnectButton.vectorGlyph = ADVectorGlyphReconnect;
     [self.reconnectButton addTarget:self action:@selector(onReconnect:)
                    forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.reconnectButton];
+}
 
-    self.pttButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.pttButton.frame = CGRectMake(10, pttY, width - 20, pttH);
-    self.pttButton.backgroundColor = [UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0];
-    self.pttButton.layer.cornerRadius = 10.0;
-    [self.pttButton addTarget:self action:@selector(onPTTTouchDown:)
-             forControlEvents:UIControlEventTouchDown];
-    [self.pttButton addTarget:self action:@selector(onPTTDragExit:)
-             forControlEvents:UIControlEventTouchDragExit];
-    [self.pttButton addTarget:self action:@selector(onPTTDragEnter:)
-             forControlEvents:UIControlEventTouchDragEnter];
-    [self.pttButton addTarget:self action:@selector(onPTTTouchUpInside:)
-             forControlEvents:UIControlEventTouchUpInside];
-    [self.pttButton addTarget:self action:@selector(onPTTTouchUpOutside:)
-             forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+- (void)buildPTTButton {
+    self.pttButton = [[ADPTTButton alloc] initWithFrame:CGRectMake(10, 266, 300, 140)];
+    self.pttButton.mainText = @"按住说话";
+    self.pttButton.trackingDelegate = self;
     [self.view addSubview:self.pttButton];
+}
 
-    self.pttTitle = [[UILabel alloc] initWithFrame:CGRectMake(0, (pttH - 34.0) / 2.0, width - 20, 34.0)];
-    self.pttTitle.backgroundColor = [UIColor clearColor];
-    self.pttTitle.text = @"按住说话";
-    self.pttTitle.textAlignment = NSTextAlignmentCenter;
-    self.pttTitle.textColor = [UIColor whiteColor];
-    self.pttTitle.font = [UIFont boldSystemFontOfSize:26];
-    self.pttTitle.userInteractionEnabled = NO;
-    [self.pttButton addSubview:self.pttTitle];
+- (void)buildHistoryOverlay {
+    self.historyBackdrop = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.historyBackdrop.frame = self.view.bounds;
+    self.historyBackdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.50];
+    self.historyBackdrop.alpha = 0.0;
+    self.historyBackdrop.hidden = YES;
+    [self.historyBackdrop addTarget:self action:@selector(onCloseLogOverlay:)
+                   forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.historyBackdrop];
+
+    self.historyOverlayPanel = [[ADThemedCardView alloc] initWithFrame:CGRectMake(10, 72, 300, 238)];
+    self.historyOverlayPanel.cardRole = ADCardRoleOverlay;
+    self.historyOverlayPanel.alpha = 0.0;
+    self.historyOverlayPanel.hidden = YES;
+    [self.view addSubview:self.historyOverlayPanel];
+
+    self.overlayCaption = [[UILabel alloc] initWithFrame:CGRectMake(14, 6, 118, 20)];
+    self.overlayCaption.backgroundColor = [UIColor clearColor];
+    self.overlayCaption.text = @"最近识别";
+    [self.historyOverlayPanel addSubview:self.overlayCaption];
+
+    self.overlayCopyButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.overlayCopyButton setTitle:@"复制" forState:UIControlStateNormal];
+    [self.overlayCopyButton addTarget:self action:@selector(onCopyLastResult:)
+                     forControlEvents:UIControlEventTouchUpInside];
+    [self.historyOverlayPanel addSubview:self.overlayCopyButton];
+
+    self.overlayCloseButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    [self.overlayCloseButton setTitle:@"收起 ▴" forState:UIControlStateNormal];
+    [self.overlayCloseButton addTarget:self action:@selector(onCloseLogOverlay:)
+                      forControlEvents:UIControlEventTouchUpInside];
+    [self.historyOverlayPanel addSubview:self.overlayCloseButton];
+
+    self.overlayDivider = [[UIView alloc] initWithFrame:CGRectMake(10, 32, 280, 1)];
+    [self.historyOverlayPanel addSubview:self.overlayDivider];
+
+    self.historyTable = [[UITableView alloc] initWithFrame:CGRectMake(4, 34, 292, 198)
+                                                     style:UITableViewStylePlain];
+    self.historyTable.dataSource = self;
+    self.historyTable.delegate = self;
+    self.historyTable.backgroundColor = [UIColor clearColor];
+    self.historyTable.backgroundView = nil;
+    [self.historyOverlayPanel addSubview:self.historyTable];
+}
+
+- (void)buildCancelHUD {
+    self.cancelHUD = [[ADCancelHUDView alloc] initWithFrame:self.view.bounds];
+    [self.view addSubview:self.cancelHUD];
 }
 
 - (void)buildDimOverlay {
     UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
-    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.82];
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.84];
     overlay.alpha = 0.0;
     overlay.hidden = YES;
     overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -507,6 +837,453 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.dimOverlay = overlay;
     [self.view addSubview:overlay];
 }
+
+#pragma mark - 主题应用与异构控件配置
+
+- (void)onThemeDidChange:(NSNotification *)note {
+    [self applyTheme];
+}
+
+- (void)refreshBackgroundImageIfNeeded {
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    CGSize sz = self.view.bounds.size;
+    if (sz.width < 1.0 || sz.height < 1.0) return;
+    if ([self.lastBgThemeId isEqualToString:t.themeId] && CGSizeEqualToSize(self.lastBgSize, sz)) {
+        return;
+    }
+    self.bgImageView.image = [t renderBackgroundImageForSize:sz];
+    self.lastBgSize = sz;
+    self.lastBgThemeId = t.themeId;
+    self.view.backgroundColor = t.bgBottomColor;
+}
+
+- (void)configureKeyGeometryForTheme:(ADTheme *)t {
+    // Clear previous per-layout flags cleanly.
+    NSArray *allKeys = @[ self.backspaceButton, self.enterButton, self.commaButton, self.periodButton, self.reconnectButton ];
+    for (ADKeyButton *k in allKeys) {
+        k.theme = t;
+        k.verticalLayout = NO;
+        k.symbolOnly = NO;
+        k.accentKey = NO;
+        k.tagPrefix = nil;
+        k.chamferTL = k.chamferTR = k.chamferBR = k.chamferBL = 0.0;
+    }
+
+    self.backspaceButton.labelText = @"退格";
+    self.enterButton.labelText = @"回车";
+
+    switch (t.layoutStyle) {
+        case ADThemeLayoutTapeDeck:
+            self.backspaceButton.keyShape = ADKeyShapeVerticalPaddle;
+            self.backspaceButton.verticalLayout = YES;
+            self.backspaceButton.glyphSize = 24.0;
+            self.backspaceButton.labelSize = 14.0;
+
+            self.enterButton.keyShape = ADKeyShapeVerticalPaddle;
+            self.enterButton.verticalLayout = YES;
+            self.enterButton.accentKey = YES;
+            self.enterButton.glyphSize = 24.0;
+            self.enterButton.labelSize = 14.0;
+
+            self.commaButton.keyShape = ADKeyShapeCircle;
+            self.commaButton.symbolOnly = YES;
+            self.commaButton.labelText = nil;
+            self.commaButton.glyphSize = 16.0;
+
+            self.periodButton.keyShape = ADKeyShapeCircle;
+            self.periodButton.symbolOnly = YES;
+            self.periodButton.labelText = nil;
+            self.periodButton.glyphSize = 16.0;
+
+            self.reconnectButton.keyShape = ADKeyShapeCircle;
+            self.reconnectButton.symbolOnly = YES;
+            self.reconnectButton.labelText = nil;
+            self.reconnectButton.glyphSize = 14.0;
+
+            self.pttButton.pttShape = ADPTTShapeDial;
+            break;
+
+        case ADThemeLayoutCyberDeck:
+            self.backspaceButton.keyShape = ADKeyShapeChamfer;
+            self.backspaceButton.chamferTL = 10.0;
+            self.backspaceButton.chamferBL = 10.0;
+            self.backspaceButton.glyphSize = 17.0;
+            self.backspaceButton.labelSize = 15.0;
+
+            self.enterButton.keyShape = ADKeyShapeChamfer;
+            self.enterButton.chamferTR = 10.0;
+            self.enterButton.chamferBR = 10.0;
+            self.enterButton.accentKey = YES;
+            self.enterButton.glyphSize = 17.0;
+            self.enterButton.labelSize = 16.0;
+
+            self.commaButton.keyShape = ADKeyShapeChamfer;
+            self.commaButton.chamferTL = 6.0;
+            self.commaButton.chamferBR = 6.0;
+            self.commaButton.tagPrefix = @"F1";
+            self.commaButton.labelText = nil;
+            self.commaButton.glyphSize = 13.0;
+
+            self.periodButton.keyShape = ADKeyShapeChamfer;
+            self.periodButton.chamferTL = 6.0;
+            self.periodButton.chamferBR = 6.0;
+            self.periodButton.tagPrefix = @"F2";
+            self.periodButton.labelText = nil;
+            self.periodButton.glyphSize = 13.0;
+
+            self.reconnectButton.keyShape = ADKeyShapeChamfer;
+            self.reconnectButton.chamferTL = 6.0;
+            self.reconnectButton.chamferBR = 6.0;
+            self.reconnectButton.tagPrefix = @"SYNC";
+            self.reconnectButton.labelText = nil;
+            self.reconnectButton.glyphSize = 11.0;
+
+            self.pttButton.pttShape = ADPTTShapeTrigger;
+            break;
+
+        case ADThemeLayoutAuroraOrb:
+            self.backspaceButton.keyShape = ADKeyShapeCapsule;
+            self.backspaceButton.glyphSize = 17.0;
+            self.backspaceButton.labelSize = 15.0;
+
+            self.enterButton.keyShape = ADKeyShapeCapsule;
+            self.enterButton.glyphSize = 17.0;
+            self.enterButton.labelSize = 15.0;
+
+            self.commaButton.keyShape = ADKeyShapeCircle;
+            self.commaButton.symbolOnly = YES;
+            self.commaButton.labelText = nil;
+            self.commaButton.glyphSize = 20.0;
+
+            self.periodButton.keyShape = ADKeyShapeCircle;
+            self.periodButton.symbolOnly = YES;
+            self.periodButton.labelText = nil;
+            self.periodButton.glyphSize = 20.0;
+
+            self.pttButton.pttShape = ADPTTShapeOrb;
+            break;
+
+        default:
+            self.backspaceButton.keyShape = ADKeyShapeRounded;
+            self.backspaceButton.glyphSize = 18.0;
+            self.backspaceButton.labelSize = 16.0;
+
+            self.enterButton.keyShape = ADKeyShapeRounded;
+            self.enterButton.glyphSize = 18.0;
+            self.enterButton.labelSize = 16.0;
+
+            self.commaButton.keyShape = ADKeyShapeSegmentLeft;
+            self.commaButton.symbolOnly = YES;
+            self.commaButton.labelText = nil;
+            self.commaButton.glyphSize = 16.0;
+
+            self.periodButton.keyShape = ADKeyShapeSegmentMid;
+            self.periodButton.symbolOnly = YES;
+            self.periodButton.labelText = nil;
+            self.periodButton.glyphSize = 16.0;
+
+            self.reconnectButton.keyShape = ADKeyShapeSegmentRight;
+            self.reconnectButton.labelText = @"重连";
+            self.reconnectButton.glyphSize = 12.0;
+            self.reconnectButton.labelSize = 12.5;
+
+            self.pttButton.pttShape = ADPTTShapeBar;
+            break;
+    }
+}
+
+- (void)applyTheme {
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    if (self.navigationController.topViewController == self) {
+        [t applyToNavigationController:self.navigationController navigationItem:self.navigationItem];
+    }
+
+    self.statusPanel.theme = t;
+    self.logPanel.theme = t;
+    self.historyOverlayPanel.theme = t;
+    self.meterView.theme = t;
+    self.pttButton.theme = t;
+
+    [self configureKeyGeometryForTheme:t];
+    [self layoutAllViews];
+
+    self.statusLabel.font = [t statusFont:(t.layoutStyle == ADThemeLayoutTapeDeck ? 16.0 : 19.0) bold:YES];
+    self.linkBadge.layer.cornerRadius = (t.layoutStyle == ADThemeLayoutCyberDeck) ? 2.0
+                                      : (t.layoutStyle == ADThemeLayoutTapeDeck ? 3.5 : 11.0);
+    self.linkBadgeLabel.font = [t monoFont:10.0 bold:YES];
+    self.metaLabel.font = [t statusFont:10.5 bold:NO];
+
+    self.deckSilkLabel.font = [t monoFont:9.5 bold:YES];
+    self.deckSilkLabel.textColor = t.textSecondary;
+    self.deckDialCaption.font = [t monoFont:9.5 bold:YES];
+    self.deckDialCaption.textColor = t.textSecondary;
+
+    self.logCaption.font = [t statusFont:11.0 bold:YES];
+    self.logCaption.textColor = t.textSecondary;
+    self.logDivider.backgroundColor = t.dividerColor;
+
+    self.overlayCaption.font = [t statusFont:12.5 bold:YES];
+    self.overlayCaption.textColor = t.textSecondary;
+    self.overlayDivider.backgroundColor = t.dividerColor;
+
+    UIColor *actionTextCol = (t.layoutStyle == ADThemeLayoutCyberDeck) ? t.accentColor : t.accentColor;
+    for (UIButton *b in @[ self.clipboardButton, self.expandButton, self.overlayCopyButton, self.overlayCloseButton ]) {
+        b.titleLabel.font = [t bodyFont:11.5 bold:YES];
+        [b setTitleColor:actionTextCol forState:UIControlStateNormal];
+        [b setTitleColor:t.textMuted forState:UIControlStateHighlighted];
+    }
+
+    self.historyTable.separatorColor = t.dividerColor;
+    [self.historyTable reloadData];
+    [self refreshCollapsedRows];
+    [self updateStatus];
+    [self.pttButton startAmbientAnimationIfNeeded];
+}
+
+#pragma mark - 最近识别统一浮层展开 / 收起 (0.22s)
+
+- (void)onToggleLogExpand:(id)sender {
+    [self resetDimTimer];
+    [self stopBackspaceRepeat];
+    [[ADFeedbackManager sharedManager] playFunctionKeyFeedbackAllowSound:!self.recording];
+    if (self.logExpanded) {
+        [self onCloseLogOverlay:nil];
+        return;
+    }
+
+    self.logExpanded = YES;
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    [self layoutHistoryOverlayForTheme:t];
+    [self.historyOverlayPanel setNeedsDisplay];
+    [self.historyTable reloadData];
+
+    self.historyBackdrop.hidden = NO;
+    self.historyOverlayPanel.hidden = NO;
+    [self.view bringSubviewToFront:self.historyBackdrop];
+    [self.view bringSubviewToFront:self.historyOverlayPanel];
+    if (!self.dimOverlay.hidden) [self.view bringSubviewToFront:self.dimOverlay];
+
+    self.historyBackdrop.alpha = 0.0;
+    self.historyOverlayPanel.alpha = 0.0;
+    self.historyOverlayPanel.transform = CGAffineTransformMakeScale(0.94, 0.94);
+
+    [self.expandButton setTitle:@"收起 ▴" forState:UIControlStateNormal];
+    [UIView animateWithDuration:0.22
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+                         self.historyBackdrop.alpha = 1.0;
+                         self.historyOverlayPanel.alpha = 1.0;
+                         self.historyOverlayPanel.transform = CGAffineTransformIdentity;
+                     }
+                     completion:nil];
+}
+
+- (void)onCloseLogOverlay:(id)sender {
+    if (!self.logExpanded) return;
+    self.logExpanded = NO;
+    [self.expandButton setTitle:@"展开 ▾" forState:UIControlStateNormal];
+    [UIView animateWithDuration:0.22
+                          delay:0.0
+                        options:UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+                         self.historyBackdrop.alpha = 0.0;
+                         self.historyOverlayPanel.alpha = 0.0;
+                         self.historyOverlayPanel.transform = CGAffineTransformMakeScale(0.95, 0.95);
+                     }
+                     completion:^(BOOL finished) {
+                         if (!self.logExpanded) {
+                             self.historyBackdrop.hidden = YES;
+                             self.historyOverlayPanel.hidden = YES;
+                             self.historyOverlayPanel.transform = CGAffineTransformIdentity;
+                         }
+                     }];
+}
+
+- (void)flashCopyCaption {
+    self.copyFlashUntil = [NSDate timeIntervalSinceReferenceDate] + 1.2;
+    self.logCaption.text = @"已复制 ✓";
+    self.overlayCaption.text = @"已复制 ✓";
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    self.logCaption.textColor = t.connectedColor;
+    self.overlayCaption.textColor = t.connectedColor;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       if ([NSDate timeIntervalSinceReferenceDate] >= self.copyFlashUntil - 0.05) {
+                           ADTheme *cur = [ADThemeManager sharedManager].currentTheme;
+                           self.logCaption.text = @"最近识别";
+                           self.overlayCaption.text = @"最近识别";
+                           self.logCaption.textColor = cur.textSecondary;
+                           self.overlayCaption.textColor = cur.textSecondary;
+                       }
+                   });
+}
+
+- (void)showShortToast:(NSString *)message {
+    self.toastMessage = message;
+    self.toastUntil = [NSDate timeIntervalSinceReferenceDate] + 1.5;
+    [self updateStatus];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.55 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       if ([NSDate timeIntervalSinceReferenceDate] >= self.toastUntil - 0.05) {
+                           self.toastMessage = nil;
+                           [self updateStatus];
+                       }
+                   });
+}
+
+- (void)onCopyLastResult:(id)sender {
+    [self resetDimTimer];
+    if (self.lastResultText.length == 0) {
+        [self showShortToast:@"暂无可复制结果"];
+        return;
+    }
+    [UIPasteboard generalPasteboard].string = self.lastResultText;
+    [[ADFeedbackManager sharedManager] playFunctionKeyFeedbackAllowSound:!self.recording];
+    [self flashCopyCaption];
+}
+
+- (void)refreshCollapsedRows {
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    NSMutableArray *results = [NSMutableArray array];
+    NSMutableArray *others = [NSMutableArray array];
+
+    for (NSInteger i = (NSInteger)self.historyEntries.count - 1; i >= 0; i--) {
+        NSDictionary *entry = [self.historyEntries objectAtIndex:(NSUInteger)i];
+        NSString *kind = [entry objectForKey:@"kind"];
+        if ([kind isEqualToString:@"result"]) {
+            if (results.count < 2) [results addObject:entry];
+        } else {
+            if (others.count < 2) [others addObject:entry];
+        }
+        if (results.count >= 2 && others.count >= 2) break;
+    }
+
+    NSMutableArray *display = [NSMutableArray arrayWithArray:results];
+    NSUInteger otherIdx = 0;
+    while (display.count < 2 && otherIdx < others.count) {
+        [display addObject:[others objectAtIndex:otherIdx++]];
+    }
+
+    NSArray *labels = @[ self.recentRow0, self.recentRow1 ];
+    for (NSUInteger i = 0; i < 2; i++) {
+        UILabel *lbl = [labels objectAtIndex:i];
+        if (i >= display.count) {
+            lbl.text = (i == 0) ? @"暂无识别记录" : @"";
+            lbl.textColor = t.textMuted;
+            lbl.font = [t bodyFont:11.5 bold:NO];
+            continue;
+        }
+        NSDictionary *entry = [display objectAtIndex:i];
+        NSString *kind = [entry objectForKey:@"kind"];
+        NSString *text = [entry objectForKey:@"text"] ?: @"";
+        NSString *time = [entry objectForKey:@"time"] ?: @"";
+        if ([kind isEqualToString:@"result"]) {
+            lbl.text = text;
+            lbl.textColor = (i == 0) ? t.textPrimary : t.textSecondary;
+            lbl.font = [t bodyFont:(i == 0 ? 12.5 : 12.0) bold:(i == 0)];
+        } else if ([kind isEqualToString:@"error"]) {
+            lbl.text = [NSString stringWithFormat:@"%@ · %@", time, text];
+            lbl.textColor = t.recordingColor;
+            lbl.font = [t bodyFont:11.5 bold:NO];
+        } else {
+            lbl.text = [NSString stringWithFormat:@"%@  %@", time, text];
+            lbl.textColor = t.textMuted;
+            lbl.font = [t monoFont:11.0 bold:NO];
+        }
+    }
+}
+
+#pragma mark - UITableViewDataSource / Delegate (展开态历史列表)
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.historyEntries.count;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSInteger idx = (NSInteger)self.historyEntries.count - 1 - indexPath.row;
+    if (idx < 0 || idx >= (NSInteger)self.historyEntries.count) return 30.0;
+    NSDictionary *entry = [self.historyEntries objectAtIndex:(NSUInteger)idx];
+    NSString *kind = [entry objectForKey:@"kind"];
+    if ([kind isEqualToString:@"result"]) {
+        NSString *text = [entry objectForKey:@"text"] ?: @"";
+        ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+        CGFloat maxW = MAX(120.0, tableView.bounds.size.width - 68.0);
+        CGSize sz = [text sizeWithFont:[t bodyFont:12.5 bold:NO]
+                     constrainedToSize:CGSizeMake(maxW, 42.0)
+                         lineBreakMode:NSLineBreakByTruncatingTail];
+        return MAX(34.0, sz.height + 14.0);
+    }
+    return 26.0;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cellId = @"ADHistoryRow";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                      reuseIdentifier:cellId];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor = [UIColor clearColor];
+        cell.textLabel.backgroundColor = [UIColor clearColor];
+        cell.detailTextLabel.backgroundColor = [UIColor clearColor];
+        cell.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    }
+
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    UIView *sel = [[UIView alloc] initWithFrame:cell.bounds];
+    sel.backgroundColor = t.tableCellSelectedColor;
+    cell.selectedBackgroundView = sel;
+
+    NSInteger idx = (NSInteger)self.historyEntries.count - 1 - indexPath.row;
+    NSDictionary *entry = [self.historyEntries objectAtIndex:(NSUInteger)idx];
+    NSString *kind = [entry objectForKey:@"kind"];
+    NSString *text = [entry objectForKey:@"text"] ?: @"";
+    NSString *time = [entry objectForKey:@"time"] ?: @"";
+    NSString *meta = [entry objectForKey:@"meta"];
+
+    if ([kind isEqualToString:@"result"]) {
+        cell.textLabel.text = text;
+        cell.textLabel.numberOfLines = 2;
+        cell.textLabel.font = [t bodyFont:12.5 bold:NO];
+        cell.textLabel.textColor = t.textPrimary;
+        cell.detailTextLabel.text = meta.length ? meta : time;
+        cell.detailTextLabel.font = [t monoFont:10.0 bold:NO];
+        cell.detailTextLabel.textColor = t.textMuted;
+    } else if ([kind isEqualToString:@"error"]) {
+        cell.textLabel.text = text;
+        cell.textLabel.numberOfLines = 1;
+        cell.textLabel.font = [t bodyFont:11.5 bold:NO];
+        cell.textLabel.textColor = t.recordingColor;
+        cell.detailTextLabel.text = time;
+        cell.detailTextLabel.font = [t monoFont:10.0 bold:NO];
+        cell.detailTextLabel.textColor = t.textMuted;
+    } else {
+        cell.textLabel.text = text;
+        cell.textLabel.numberOfLines = 1;
+        cell.textLabel.font = [t monoFont:11.0 bold:NO];
+        cell.textLabel.textColor = t.textMuted;
+        cell.detailTextLabel.text = time;
+        cell.detailTextLabel.font = [t monoFont:9.5 bold:NO];
+        cell.detailTextLabel.textColor = t.textMuted;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSInteger idx = (NSInteger)self.historyEntries.count - 1 - indexPath.row;
+    if (idx < 0 || idx >= (NSInteger)self.historyEntries.count) return;
+    NSDictionary *entry = [self.historyEntries objectAtIndex:(NSUInteger)idx];
+    NSString *text = [entry objectForKey:@"text"];
+    if (text.length == 0) return;
+    [UIPasteboard generalPasteboard].string = text;
+    [[ADFeedbackManager sharedManager] playFunctionKeyFeedbackAllowSound:!self.recording];
+    [self flashCopyCaption];
+    [self resetDimTimer];
+}
+
+#pragma mark - 暗屏防误触
 
 - (void)onDimOverlayTap:(id)sender {
     [self hideDimOverlay];
@@ -552,42 +1329,23 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     }];
 }
 
-- (void)onCopyLastResult:(id)sender {
-    if (self.lastResultText.length == 0) {
-        [self appendLog:@"[Copy] 暂无可复制结果"];
-        return;
-    }
-    [UIPasteboard generalPasteboard].string = self.lastResultText;
-    [self appendLog:@"[Copy] 已复制最近结果"];
-    [self resetDimTimer];
-}
-
 #pragma mark - 设置
 
 - (void)applySettings {
     NSDictionary *prefs = ADLoadPrefs();
     self.triggerMode = ADSanitizeTriggerMode([[prefs objectForKey:ADKeyTriggerMode] integerValue]);
 
-    // Screen-awake and the Home-key takeover are the two settings that change
-    // app behaviour rather than just the link, so they are applied here.
     BOOL alwaysOn = [[prefs objectForKey:ADKeyScreenAlwaysOn] boolValue];
     BOOL dimWhenIdle = [[prefs objectForKey:ADKeyDimWhenIdle] boolValue];
     self.alwaysOn = alwaysOn;
     self.dimWhenIdle = dimWhenIdle;
     [UIApplication sharedApplication].idleTimerDisabled = alwaysOn;
 
+    [[ADFeedbackManager sharedManager] reloadPrefs];
+
     self.recorder.gainDb = ADSanitizeMicGainDb([[prefs objectForKey:ADKeyMicGainDb] integerValue]);
     self.recorder.sessionMode = ADSanitizeAudioSessionMode(
         [[prefs objectForKey:ADKeyAudioSessionMode] integerValue]);
-
-    NSInteger gainDb = self.recorder.gainDb;
-    if (gainDb > 0) {
-        self.modeLabel.text = [NSString stringWithFormat:@"%@ · +%lddB",
-                               ADTriggerModeTitle(self.triggerMode), (long)gainDb];
-    } else {
-        self.modeLabel.text = [NSString stringWithFormat:@"唤起方式: %@",
-                               ADTriggerModeTitle(self.triggerMode)];
-    }
 
     NSString *name = ADSanitizeDeviceName([prefs objectForKey:ADKeyDeviceName]);
     NSString *host = ADSanitizeHost([prefs objectForKey:ADKeyPCHost]);
@@ -616,10 +1374,8 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self.navigationController pushViewController:vc animated:YES];
 }
 
-/// The escape hatch. `exit(0)` is what the PoC used and it is the only reliable
-/// way to leave on iOS 6 when a tweak may be holding the Home key.
 - (void)onExit:(id)sender {
-    [self appendLog:@"[App] 退出"];
+    [self appendEntryKind:@"sys" text:@"退出" meta:nil];
     exit(0);
 }
 
@@ -659,10 +1415,6 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
         [self handlePTTStop];
     } else if ([name isEqualToString:ADNotifyToggleFlip]) {
         [self handleToggleFlip];
-    } else if ([name isEqualToString:ADNotifyHomeDown]) {
-        [self appendLog:@"[Home] 按下"];
-    } else if ([name isEqualToString:ADNotifyHomeUp]) {
-        [self appendLog:@"[Home] 松手"];
     } else if ([name isEqualToString:ADNotifySettingsChanged]) {
         [self applySettings];
     }
@@ -671,24 +1423,17 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 #pragma mark - Home 事件
 
 - (void)handlePTTStart {
-    // Hold mode only. A toggle-mode tap never posts this.
     UIApplicationState appState = [UIApplication sharedApplication].applicationState;
-    ADTrace("handlePTTStart mode=%d recording=%d appState=%ld",
-            (int)self.triggerMode, (int)self.recording, (long)appState);
     if (appState != UIApplicationStateActive) return;
     if (self.triggerMode != ADTriggerModeHold) return;
-    if (self.recording) return;
+    if (self.recording || self.pendingStart) return;
     self.homeRecording = YES;
-    [self appendLog:@"[Home] 长按开始"];
+    self.touchRecording = NO;
+    [self.cancelHUD hideAnimated:NO];
     [self startRecordingFrom:@"Home"];
 }
 
 - (void)handlePTTStop {
-    ADTrace("handlePTTStop mode=%d home=%d rec=%d",
-            (int)self.triggerMode, (int)self.homeRecording, (int)self.recording);
-    // Do not re-check the trigger mode here: if the user switched modes while
-    // holding Home, the tweak still posts ptt.stop and the hold-started
-    // recording must end. `homeRecording` remembers that Home started it.
     if (!self.homeRecording) return;
     self.homeRecording = NO;
     [self stopRecordingFrom:@"Home"];
@@ -697,15 +1442,12 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 - (void)handleToggleFlip {
     UIApplicationState appState = [UIApplication sharedApplication].applicationState;
     if (self.triggerMode != ADTriggerModeToggle) return;
-    if (self.recording) {
-        [self appendLog:@"[Home] 短按停止"];
+    if (self.recording || self.pendingStart) {
         [self stopRecordingFrom:@"Toggle"];
     } else {
-        if (appState != UIApplicationStateActive) {
-            ADTrace("handleToggleFlip ignored: appState=%ld", (long)appState);
-            return;
-        }
-        [self appendLog:@"[Home] 短按开始"];
+        if (appState != UIApplicationStateActive) return;
+        self.touchRecording = NO;
+        [self.cancelHUD hideAnimated:NO];
         [self startRecordingFrom:@"Toggle"];
     }
 }
@@ -723,17 +1465,25 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     ADTrace("net start %s:%ld", [self.net.host UTF8String], (long)self.net.port);
 }
 
+- (void)onLinkBadgeDown:(id)sender {
+    self.linkBadge.alpha = 0.62;
+}
+
+- (void)onLinkBadgeUp:(id)sender {
+    self.linkBadge.alpha = 1.0;
+}
+
 - (void)onReconnect:(id)sender {
+    [self resetDimTimer];
+    [[ADFeedbackManager sharedManager] playFunctionKeyFeedbackAllowSound:!self.recording];
     [self requestReconnect];
 }
 
-/// Used by the settings screen's "重新连接" row and by the main screen button.
-/// Pulls in pending endpoint edits and always forces a reconnect, even when the
-/// address did not change.
 - (void)requestReconnect {
     [self applySettings];
     [self.net reconnectNow];
-    [self appendLog:@"[Net] 手动重连"];
+    [self showShortToast:@"正在重连…"];
+    [self appendEntryKind:@"sys" text:@"手动重连" meta:nil];
 }
 
 - (void)netClient:(ADNetClient *)client didChangeState:(ADNetState)state detail:(NSString *)detail {
@@ -745,16 +1495,17 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
         [self stopBackspaceRepeat];
     }
     if (state == ADNetStateConnected) {
-        [self appendLog:@"[Net] 已连接 PC"];
+        [self appendEntryKind:@"sys" text:@"已连接 PC" meta:nil];
     } else if (state == ADNetStateStopped) {
         if ([detail isEqualToString:@"wifi_off"]) {
-            [self appendLog:@"[Net] Wi-Fi 未连接，已暂停重连"];
+            [self appendEntryKind:@"sys" text:@"Wi-Fi 未连接，已暂停" meta:nil];
         } else {
-            [self appendLog:[NSString stringWithFormat:@"[Net] 重连 %@ 次失败，已停止",
-                             detail.length ? detail : @""]];
+            [self appendEntryKind:@"sys"
+                             text:[NSString stringWithFormat:@"重连 %@ 次失败，已停止", detail.length ? detail : @""]
+                             meta:nil];
         }
     } else if (state == ADNetStateOffline) {
-        [self appendLog:@"[Net] 离线，自动重连中"];
+        [self appendEntryKind:@"sys" text:@"离线，自动重连中" meta:nil];
     }
     [self updateStatus];
 }
@@ -763,7 +1514,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.handshaked = YES;
     NSString *session = [ack objectForKey:@"session"];
     if ([session isKindOfClass:[NSString class]] && session.length > 0) {
-        ADTrace("handshake session=%s", session.length ? [session UTF8String] : "?");
+        ADTrace("handshake session=%s", [session UTF8String]);
     }
     [self updateStatus];
 }
@@ -777,8 +1528,8 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     if (self.utteranceState == ADUtteranceWaiting || self.utteranceState == ADUtteranceRecording) {
         self.utteranceState = ADUtteranceInterrupted;
         self.lastErrorText = reason.length ? reason : @"连接中断";
-        [self appendLog:@"[Net] 连接中断，本句未完成"];
-        [self playFeedbackError];
+        [self appendEntryKind:@"error" text:@"连接中断，本句未完成" meta:nil];
+        [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:!self.recording];
         [self updateStatus];
     }
 }
@@ -788,68 +1539,53 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     NSString *text = [result objectForKey:@"text"];
     NSString *err = [result objectForKey:@"err"];
     NSNumber *ms = [result objectForKey:@"ms"];
+
+    // Suppress the synthetic "音频为空，未提交识别" error returned after an
+    // intentional slide-up cancel resets the PC session back to idle.
+    if (!ok && [NSDate timeIntervalSinceReferenceDate] < self.ignoreEmptyCancelResultUntil &&
+        [err isKindOfClass:[NSString class]] &&
+        [err rangeOfString:@"音频为空"].location != NSNotFound) {
+        self.ignoreEmptyCancelResultUntil = 0;
+        return;
+    }
+
     if (ok && [text isKindOfClass:[NSString class]] && text.length > 0) {
         self.lastResultText = text;
         self.lastErrorText = nil;
         self.utteranceState = ADUtteranceOK;
-        [self appendLog:[NSString stringWithFormat:@"%@ (%@ms)", text, ms ?: @0]];
+        NSString *meta = ms ? [NSString stringWithFormat:@"%@ms", ms] : nil;
+        [self appendEntryKind:@"result" text:text meta:meta];
     } else {
         NSString *reason = [err isKindOfClass:[NSString class]] && err.length ? err : @"未知错误";
         self.lastErrorText = reason;
         self.utteranceState = ADUtteranceFailed;
-        [self playFeedbackError];
-        [self appendLog:[NSString stringWithFormat:@"失败: %@", reason]];
+        [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:!self.recording];
+        [self appendEntryKind:@"error" text:[NSString stringWithFormat:@"失败: %@", reason] meta:nil];
     }
     [self updateStatus];
 }
 
-- (void)playFeedbackError {
-    NSDictionary *prefs = ADLoadPrefs();
-    if ([[prefs objectForKey:ADKeyHapticOnStart] boolValue]) {
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
-    }
-    if ([[prefs objectForKey:ADKeySoundOnStart] boolValue]) {
-        AudioServicesPlaySystemSound(1053);
-    }
-}
-
 #pragma mark - 录音
 
-- (void)startRecordingFrom:(NSString *)source {
+- (void)beginRecorderNowFrom:(NSString *)source {
+    self.pendingStart = NO;
     UIApplicationState appState = [UIApplication sharedApplication].applicationState;
-    ADTrace("startRecording enter src=%s rec=%d appState=%ld",
-            [source UTF8String], (int)self.recording, (long)appState);
-    if (appState != UIApplicationStateActive) {
-        ADTrace("startRecording refused: app not active");
+    if (appState != UIApplicationStateActive || self.recording || self.recorder.recording) {
         self.homeRecording = NO;
         self.touchRecording = NO;
+        [self.cancelHUD hideAnimated:YES];
         return;
     }
-    if (self.recording || self.recorder.recording) return;
-    self.lastBytes = 0;
-    self.lastDuration = 0;
-
-    NSDictionary *prefs = ADLoadPrefs();
-    ADTrace("startRecording prefs ok");
-    if ([[prefs objectForKey:ADKeyHapticOnStart] boolValue]) {
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
-        ADTrace("startRecording vibrated");
-    }
-    if ([[prefs objectForKey:ADKeySoundOnStart] boolValue]) {
-        AudioServicesPlaySystemSound(1113);
-    }
-
-    ADTrace("startRecording calling recorder start");
     if ([self.recorder start]) {
         self.recording = YES;
         self.touchCancelArmed = NO;
         self.utteranceState = ADUtteranceRecording;
         self.lastErrorText = nil;
+        self.pttButton.recordingActive = YES;
         [self hideDimOverlay];
         [self stopDimTimer];
         [self startUITimer];
-        [self setPTTActive:YES];
-        [self appendLog:[NSString stringWithFormat:@"[Audio] 开始 (%@)", source]];
+        [self setPTTVisualState:ADPTTVisualRecording];
         if (self.netState == ADNetStateConnected && self.handshaked) {
             [self.net sendAudioStart];
             self.audioSessionOpen = YES;
@@ -857,15 +1593,79 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
             self.audioSessionOpen = NO;
         }
         [self updateStatus];
+    } else {
+        self.homeRecording = NO;
+        self.touchRecording = NO;
+        [self.cancelHUD hideAnimated:YES];
+    }
+}
+
+- (void)startRecordingFrom:(NSString *)source {
+    UIApplicationState appState = [UIApplication sharedApplication].applicationState;
+    if (appState != UIApplicationStateActive) {
+        self.homeRecording = NO;
+        self.touchRecording = NO;
+        return;
+    }
+    if (self.recording || self.pendingStart || self.recorder.recording) return;
+    self.lastBytes = 0;
+    self.lastDuration = 0;
+
+    ADFeedbackManager *fb = [ADFeedbackManager sharedManager];
+    [fb playRecordStartFeedback];
+
+    NSUInteger token = ++self.startToken;
+    if ([fb shouldDelayCaptureForStartSound]) {
+        self.pendingStart = YES;
+        self.utteranceState = ADUtteranceRecording;
+        self.pttButton.recordingActive = YES;
+        [self setPTTVisualState:ADPTTVisualRecording];
+        [self updateStatus];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+                           if (token != self.startToken || !self.pendingStart) return;
+                           [self beginRecorderNowFrom:source];
+                       });
+    } else {
+        [self beginRecorderNowFrom:source];
     }
 }
 
 - (void)stopRecordingFrom:(NSString *)source {
+    [self.cancelHUD hideAnimated:YES];
+    self.pttButton.cancelProgress = 0.0;
+    if (self.pendingStart && !self.recording) {
+        self.startToken++;
+        self.pendingStart = NO;
+        self.homeRecording = NO;
+        self.touchRecording = NO;
+        self.touchCancelArmed = NO;
+        self.pttButton.recordingActive = NO;
+        self.utteranceState = ADUtteranceIdle;
+        [self setPTTVisualState:ADPTTVisualIdle];
+        [self updateStatus];
+        return;
+    }
     [self endRecordingWithReason:source ?: @"Stop"];
 }
 
 - (void)cancelRecording {
-    if (!self.recording) return;
+    self.startToken++;
+    self.pendingStart = NO;
+    self.pttButton.cancelProgress = 0.0;
+    self.pttButton.recordingActive = NO;
+    self.pttButton.audioLevel = 0.0f;
+    [self.cancelHUD playCancelDismissAnimation];
+
+    if (!self.recording) {
+        self.touchRecording = NO;
+        self.touchCancelArmed = NO;
+        self.homeRecording = NO;
+        self.utteranceState = ADUtteranceIdle;
+        [self setPTTVisualState:ADPTTVisualIdle];
+        [self updateStatus];
+        return;
+    }
     if (self.endingRecording) return;
     self.endingRecording = YES;
     BOOL wasOpen = self.audioSessionOpen;
@@ -873,6 +1673,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     if (self.recorder.recording) {
         [self.recorder stop];
     }
+    [self.recorder discard];
     self.recording = NO;
     self.touchRecording = NO;
     self.touchCancelArmed = NO;
@@ -881,45 +1682,48 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.lastDuration = 0;
     self.utteranceState = ADUtteranceIdle;
     [self stopUITimer];
-    [self setPTTActive:NO];
+    [self setPTTVisualState:ADPTTVisualIdle];
     if (wasOpen) {
-        // Spec §4: a second AUDIO_START discards buffered PCM on the PC; an
-        // immediate AUDIO_STOP returns cleanly to idle with zero ASR/injection.
+        // Send AUDIO_START (clears server PCM buffer) immediately followed by
+        // AUDIO_STOP (resets server & desktop floating overlay cleanly to idle).
+        self.ignoreEmptyCancelResultUntil = [NSDate timeIntervalSinceReferenceDate] + 2.5;
         [self.net sendAudioStart];
         [self.net sendAudioStop];
     }
     self.endingRecording = NO;
-    [self appendLog:@"[Touch] 已取消"];
+    [[ADFeedbackManager sharedManager] playCancelConfirmFeedback];
+    [self showShortToast:@"已取消发送"];
+    [self appendEntryKind:@"sys" text:@"已上滑取消" meta:nil];
     [self resetDimTimer];
     [self updateStatus];
 }
 
-/// The single exit from a recording. Called for user release/tap, the 60 s
-/// limit (recorder stops itself and calls back into recorderDidStop), recorder
-/// failure, audio interruptions and route loss. `audioSessionOpen` flips to NO
-/// before sending, so AUDIO_STOP goes out exactly once per AUDIO_START.
 - (void)endRecordingWithReason:(NSString *)reason {
     if (self.endingRecording) return;
     self.endingRecording = YES;
     BOOL wasOpen = self.audioSessionOpen;
+    BOOL wasRecording = self.recording || self.recorder.recording;
     if (self.recorder.recording) {
-        // Synchronous: recorderDidStop re-enters this method, which returns
-        // immediately because of the guard; the outer call finishes the work.
         [self.recorder stop];
     }
     self.recording = NO;
+    self.pendingStart = NO;
     self.touchRecording = NO;
     self.touchCancelArmed = NO;
     self.homeRecording = NO;
+    self.pttButton.recordingActive = NO;
+    self.pttButton.cancelProgress = 0.0;
+    self.pttButton.audioLevel = 0.0f;
+    [self.cancelHUD hideAnimated:YES];
     [self stopUITimer];
-    [self setPTTActive:NO];
+    [self setPTTVisualState:ADPTTVisualIdle];
     if (self.audioSessionOpen) {
         self.audioSessionOpen = NO;
         [self.net sendAudioStop];
         ADTrace("AUDIO_STOP reason=%s", reason ? [reason UTF8String] : "?");
     }
-    if ([[ADLoadPrefs() objectForKey:ADKeySoundOnStart] boolValue]) {
-        AudioServicesPlaySystemSound(1114);
+    if (wasRecording && ![reason isEqualToString:@"Failed"]) {
+        [[ADFeedbackManager sharedManager] playRecordStopFeedback];
     }
     if (self.lastBytes > 0) {
         if ([reason isEqualToString:@"Failed"]) {
@@ -937,11 +1741,18 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self updateStatus];
 }
 
-- (void)setPTTActive:(BOOL)active {
-    self.pttButton.backgroundColor = active
-        ? [UIColor colorWithRed:0.80 green:0.24 blue:0.20 alpha:1.0]
-        : [UIColor colorWithRed:0.16 green:0.47 blue:0.86 alpha:1.0];
-    self.pttTitle.text = active ? @"点击停止录音" : @"按住说话";
+- (void)setPTTVisualState:(ADPTTVisualState)state {
+    self.pttButton.visualState = state;
+    if (state == ADPTTVisualRecording) {
+        self.pttButton.mainText = self.homeRecording ? @"录音中" : @"松开发送";
+        self.pttButton.subText = self.homeRecording ? @"松开 Home 发送" : nil;
+    } else if (state == ADPTTVisualCancelArmed) {
+        self.pttButton.mainText = @"松手取消";
+        self.pttButton.subText = nil;
+    } else {
+        self.pttButton.mainText = @"按住说话";
+        self.pttButton.subText = nil;
+    }
 }
 
 #pragma mark - ADRecorderDelegate
@@ -957,23 +1768,14 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
             (unsigned long)bytes, duration, peak);
     self.lastBytes = bytes;
     self.lastDuration = duration;
-    // Playback has been removed: immediately discard the buffered WAV to keep
-    // memory usage low on iPhone 4s.
     [self.recorder discard];
     self.recording = NO;
-    [self setPTTActive:NO];
-    [self appendLog:[NSString stringWithFormat:@"[Audio] %.1f KB / %.1f s", bytes / 1024.0, duration]];
-    // Covers the 60 s automatic stop as well as explicit stops: the recorder
-    // has already stopped its queue, so this goes straight to AUDIO_STOP.
+    [self setPTTVisualState:ADPTTVisualIdle];
     [self endRecordingWithReason:@"Recorder"];
     [self updateStatus];
 }
 
 - (void)recorderDidStreamPCM:(NSData *)pcm {
-    static int chunkCount = 0;
-    if (++chunkCount % 20 == 1) {
-        ADTrace("pcm chunk #%d len=%lu net=%d", chunkCount, (unsigned long)pcm.length, (int)self.netState);
-    }
     if (self.netState == ADNetStateConnected && self.handshaked && self.audioSessionOpen) {
         [self.net sendPCM:pcm];
     }
@@ -985,33 +1787,29 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)recorderDidUpdateRMS:(float)rms clipped:(BOOL)clipped elapsed:(NSTimeInterval)elapsed {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (clipped) {
-        self.clipFlashUntil = now + 1.0;
-    }
-    CGFloat trackW = self.meterTrack.frame.size.width;
-    // RMS values sit lower than peak; scale 3.6x so far-field speech reads clearly.
-    CGFloat w = trackW * MAX(0.0, MIN(1.0, rms * 3.6));
-    CGRect f = self.meterFill.frame;
-    f.size.width = w;
-    self.meterFill.frame = f;
-    BOOL flashRed = (now < self.clipFlashUntil) || (rms > 0.60);
-    self.meterFill.backgroundColor = flashRed
-        ? [UIColor colorWithRed:0.86 green:0.20 blue:0.18 alpha:1.0]
-        : [UIColor colorWithRed:0.20 green:0.65 blue:0.35 alpha:1.0];
+    if (clipped) self.clipFlashUntil = now + 0.9;
+    float scaled = MAX(0.0f, MIN(1.0f, rms * 3.6f));
+    self.meterView.active = YES;
+    self.meterView.level = scaled;
+    self.meterView.peakWarning = (now < self.clipFlashUntil) || (rms > 0.60f);
+    self.pttButton.audioLevel = scaled;
 }
 
 - (void)recorderDidFail:(ADRecorder *)recorder message:(NSString *)message {
     self.recording = NO;
+    self.pendingStart = NO;
     self.lastErrorText = message;
     self.utteranceState = ADUtteranceFailed;
     [self stopUITimer];
-    [self setPTTActive:NO];
-    [self playFeedbackError];
-    ADTrace("recorderDidFail: %s", message ? [message UTF8String] : "?");
-    [self appendLog:[NSString stringWithFormat:@"[Audio] 失败 %@", message]];
+    [self.cancelHUD hideAnimated:YES];
+    self.pttButton.recordingActive = NO;
+    [self setPTTVisualState:ADPTTVisualIdle];
+    [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+    [self appendEntryKind:@"error"
+                     text:[NSString stringWithFormat:@"录音失败: %@", message ?: @"未知"]
+                     meta:nil];
     self.homeRecording = NO;
     self.touchRecording = NO;
-    // If this happened mid-recording, still close the audio session on the PC.
     [self endRecordingWithReason:@"Failed"];
     [self updateStatus];
 }
@@ -1036,9 +1834,10 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)onAppDidEnterBackground:(NSNotification *)note {
     [self stopBackspaceRepeat];
-    if (self.recording) {
-        ADTrace("didEnterBackground while recording -> stop");
-        [self appendLog:@"[Audio] 退至后台，已停止录音"];
+    if (self.recording || self.pendingStart) {
+        self.startToken++;
+        self.pendingStart = NO;
+        [self appendEntryKind:@"sys" text:@"退至后台，已停止录音" meta:nil];
         [self endRecordingWithReason:@"Background"];
     }
 }
@@ -1053,22 +1852,18 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     NSDictionary *info = [note userInfo];
     NSInteger type = [[info objectForKey:AVAudioSessionInterruptionTypeKey] integerValue];
     if (type == AVAudioSessionInterruptionTypeBegan) {
-        ADTrace("audio interruption began");
-        if (self.recording) {
-            // The OS has already taken the audio session; stop the queue and
-            // close the utterance on the PC with AUDIO_STOP.
+        if (self.recording || self.pendingStart) {
+            self.startToken++;
+            self.pendingStart = NO;
             self.interruptedRecording = YES;
-            [self appendLog:@"[Audio] 被系统中断"];
+            [self appendEntryKind:@"sys" text:@"录音被系统中断" meta:nil];
             [self endRecordingWithReason:@"Interruption"];
         }
     } else if (type == AVAudioSessionInterruptionTypeEnded) {
-        NSInteger options = [[info objectForKey:AVAudioSessionInterruptionOptionKey] integerValue];
         BOOL wasInterrupted = self.interruptedRecording;
         self.interruptedRecording = NO;
-        ADTrace("audio interruption ended options=%ld", (long)options);
         if (wasInterrupted && !self.recording) {
-            // Do not auto-open the mic after a phone call / alarm ends.
-            [self appendLog:@"[Audio] 中断结束，请手动重新开始录音"];
+            [self appendEntryKind:@"sys" text:@"中断结束，请手动重试" meta:nil];
         }
     }
 }
@@ -1083,23 +1878,17 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     NSDictionary *info = [note userInfo];
     NSInteger reason = [[info objectForKey:AVAudioSessionRouteChangeReasonKey] integerValue];
     if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
-        ADTrace("audio route lost");
-        if (self.recording) {
-            [self appendLog:@"[Audio] 设备断开，停止录音"];
+        if (self.recording || self.pendingStart) {
+            [self appendEntryKind:@"sys" text:@"音频设备断开" meta:nil];
             [self endRecordingWithReason:@"RouteChange"];
         }
-    } else if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable) {
-        ADTrace("audio route added");
     } else if ((reason == AVAudioSessionRouteChangeReasonNoSuitableRouteForCategory || reason == 8) &&
                self.recording) {
-        // No usable input route (or, on iOS 7+, a route reconfiguration, which
-        // has no constant in the iOS 6 SDK): end the capture cleanly.
-        ADTrace("audio route reconfigured");
         [self endRecordingWithReason:@"RouteChange"];
     }
 }
 
-#pragma mark - 定时刷新
+#pragma mark - 状态刷新
 
 - (void)startUITimer {
     if (self.uiTimer != nil) return;
@@ -1122,110 +1911,198 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
         [self stopUITimer];
         return;
     }
-    if ([self.recorder checkWatchdog]) {
-        return;
-    }
+    if ([self.recorder checkWatchdog]) return;
     [self updateStatus];
 }
 
-- (void)updateStatus {
-    UIColor *green = [UIColor colorWithRed:0.15 green:0.60 blue:0.30 alpha:1.0];
-    UIColor *red = [UIColor colorWithRed:0.80 green:0.24 blue:0.20 alpha:1.0];
-    UIColor *amber = [UIColor colorWithRed:0.82 green:0.48 blue:0.10 alpha:1.0];
+- (NSString *)compactModeBadge {
+    switch (self.triggerMode) {
+        case ADTriggerModeHold:   return @"Home长按";
+        case ADTriggerModeToggle: return @"Home短按";
+        case ADTriggerModeTouch:  return @"仅触屏";
+    }
+    return @"Home长按";
+}
 
-    if (self.recording) {
-        self.statusLabel.text = [NSString stringWithFormat:@"录音中 %.1fs", self.recorder.duration];
-        self.statusLabel.textColor = red;
-        self.detailLabel.text = [NSString stringWithFormat:@"%lu B · RMS %.2f",
-                                 (unsigned long)self.recorder.byteCount, self.recorder.rmsLevel];
-    } else {
-        CGRect f = self.meterFill.frame;
-        if (f.size.width > 0) {
-            f.size.width = 0;
-            self.meterFill.frame = f;
+- (void)updateStatus {
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    BOOL isLCD = (t.layoutStyle == ADThemeLayoutTapeDeck);
+    UIColor *idleTitleCol = isLCD ? t.lcdTextColor : t.textPrimary;
+    UIColor *mutedMetaCol = isLCD ? t.lcdMutedColor : t.textMuted;
+    UIColor *secMetaCol = isLCD ? t.lcdTextColor : t.textSecondary;
+
+    if (self.recording || self.pendingStart) {
+        self.statusLabel.text = self.pendingStart
+            ? @"录音中…"
+            : [NSString stringWithFormat:@"录音中 %.1fs", self.recorder.duration];
+        self.statusLabel.textColor = t.recordingColor;
+        self.statusDot.dotColor = t.recordingColor;
+        self.statusDot.showGlow = YES;
+        self.metaLabel.text = self.pendingStart
+            ? @"正在打开麦克风…"
+            : [NSString stringWithFormat:@"%.1f KB · RMS %.2f",
+               self.recorder.byteCount / 1024.0, self.recorder.rmsLevel];
+        self.metaLabel.textColor = t.recordingColor;
+        if (isLCD) {
+            self.deckDialCaption.text = self.touchCancelArmed ? @"RELEASE TO CANCEL"
+                : (self.homeRecording ? @"RELEASE HOME TO SEND" : @"RECORDING · SLIDE UP");
+            self.deckDialCaption.textColor = t.recordingColor;
         }
+    } else {
+        self.meterView.active = NO;
+        self.meterView.level = 0.0f;
+        self.meterView.peakWarning = NO;
+        self.statusDot.showGlow = t.isDark || isLCD;
+
+        NSString *defaultMeta = [self compactModeBadge];
+        if (self.recorder.gainDb > 0) {
+            defaultMeta = [NSString stringWithFormat:@"%@ · +%lddB", defaultMeta, (long)self.recorder.gainDb];
+        }
+        if (self.netState == ADNetStateConnected && self.netRttMs >= 0.0) {
+            defaultMeta = [NSString stringWithFormat:@"%@ · %.0fms", defaultMeta, self.netRttMs];
+        }
+
+        if (isLCD) {
+            self.deckSilkLabel.text = @"CH-1 · 16K";
+            self.deckDialCaption.text = @"HOLD TO REC · TP-1";
+            self.deckDialCaption.textColor = t.textSecondary;
+        }
+
         switch (self.utteranceState) {
             case ADUtteranceLocalOnly:
-                self.statusLabel.text = [NSString stringWithFormat:@"离线未发送 %.1fs", self.lastDuration];
-                self.statusLabel.textColor = amber;
-                self.detailLabel.text = [NSString stringWithFormat:@"%.1f KB · 未连接 PC", self.lastBytes / 1024.0];
+                self.statusLabel.text = [NSString stringWithFormat:@"未发送 %.1fs", self.lastDuration];
+                self.statusLabel.textColor = t.warningColor;
+                self.statusDot.dotColor = t.warningColor;
+                self.metaLabel.text = [NSString stringWithFormat:@"%.1f KB · 未连接 PC", self.lastBytes / 1024.0];
+                self.metaLabel.textColor = t.warningColor;
                 break;
             case ADUtteranceWaiting:
-                self.statusLabel.text = [NSString stringWithFormat:@"已发送 %.1fs", self.lastDuration];
-                self.statusLabel.textColor = green;
-                self.detailLabel.text = [NSString stringWithFormat:@"%.1f KB · 等待识别…", self.lastBytes / 1024.0];
+                self.statusLabel.text = @"识别中…";
+                self.statusLabel.textColor = t.warningColor;
+                self.statusDot.dotColor = t.warningColor;
+                self.metaLabel.text = [NSString stringWithFormat:@"已发送 %.1fs · %.1f KB",
+                                       self.lastDuration, self.lastBytes / 1024.0];
+                self.metaLabel.textColor = secMetaCol;
                 break;
             case ADUtteranceOK:
-                self.statusLabel.text = @"识别完成";
-                self.statusLabel.textColor = green;
-                self.detailLabel.text = self.lastResultText.length ? self.lastResultText : @"";
+                self.statusLabel.text = @"已上屏";
+                self.statusLabel.textColor = t.connectedColor;
+                self.statusDot.dotColor = t.connectedColor;
+                self.metaLabel.text = defaultMeta;
+                self.metaLabel.textColor = mutedMetaCol;
                 break;
             case ADUtteranceFailed:
                 self.statusLabel.text = @"识别失败";
-                self.statusLabel.textColor = red;
-                self.detailLabel.text = self.lastErrorText.length ? self.lastErrorText : @"未知错误";
+                self.statusLabel.textColor = t.recordingColor;
+                self.statusDot.dotColor = t.recordingColor;
+                self.metaLabel.text = self.lastErrorText.length ? self.lastErrorText : @"未知错误";
+                self.metaLabel.textColor = t.recordingColor;
                 break;
             case ADUtteranceInterrupted:
-                self.statusLabel.text = @"本句已中断";
-                self.statusLabel.textColor = amber;
-                self.detailLabel.text = self.lastErrorText.length ? self.lastErrorText : @"连接断开";
+                self.statusLabel.text = @"已中断";
+                self.statusLabel.textColor = t.warningColor;
+                self.statusDot.dotColor = t.warningColor;
+                self.metaLabel.text = self.lastErrorText.length ? self.lastErrorText : @"连接断开";
+                self.metaLabel.textColor = t.warningColor;
                 break;
             default:
                 self.statusLabel.text = @"待命";
-                self.statusLabel.textColor = [UIColor darkTextColor];
-                self.detailLabel.text = ADTriggerModeDetail(self.triggerMode);
+                self.statusLabel.textColor = idleTitleCol;
+                self.statusDot.dotColor = (self.netState == ADNetStateConnected)
+                    ? t.connectedColor : t.offlineColor;
+                self.metaLabel.text = defaultMeta;
+                self.metaLabel.textColor = mutedMetaCol;
                 break;
         }
     }
 
-    NSString *link;
+    if (self.toastMessage.length > 0 && [NSDate timeIntervalSinceReferenceDate] < self.toastUntil) {
+        self.metaLabel.text = self.toastMessage;
+        self.metaLabel.textColor = t.warningColor;
+    }
+
     switch (self.netState) {
         case ADNetStateConnected:
-            if (self.netRttMs >= 0.0) {
-                link = [NSString stringWithFormat:@"PC 已连接 · %.0fms", self.netRttMs];
-            } else {
-                link = @"PC 已连接";
-            }
+            self.linkBadgeLabel.text = self.net.host ?: @"已连接";
+            self.linkBadgeLabel.textColor = t.connectedColor;
+            self.linkDot.dotColor = t.connectedColor;
+            self.linkDot.showGlow = t.isDark || isLCD;
+            self.linkBadge.backgroundColor = t.pillOkBg;
+            self.linkBadge.layer.borderColor = t.pillOkBorder.CGColor;
             break;
         case ADNetStateConnecting:
-            link = [self.netDetail isEqualToString:@"handshaking"] ? @"PC 握手中…" : @"PC 连接中…";
+            self.linkBadgeLabel.text = [self.netDetail isEqualToString:@"handshaking"] ? @"握手中…" : @"连接中…";
+            self.linkBadgeLabel.textColor = t.warningColor;
+            self.linkDot.dotColor = t.warningColor;
+            self.linkDot.showGlow = t.isDark || isLCD;
+            self.linkBadge.backgroundColor = t.pillWarnBg;
+            self.linkBadge.layer.borderColor = t.pillWarnBorder.CGColor;
             break;
         case ADNetStateStopped:
-            link = [self.netDetail isEqualToString:@"wifi_off"]
-                ? @"Wi-Fi 未连接"
-                : @"已停止重连（点「重连」）";
+            self.linkBadgeLabel.text = [self.netDetail isEqualToString:@"wifi_off"] ? @"无 Wi-Fi" : @"已暂停";
+            self.linkBadgeLabel.textColor = t.warningColor;
+            self.linkDot.dotColor = t.warningColor;
+            self.linkDot.showGlow = NO;
+            self.linkBadge.backgroundColor = t.pillWarnBg;
+            self.linkBadge.layer.borderColor = t.pillWarnBorder.CGColor;
             break;
         default:
-            link = @"PC 离线（自动重连）";
+            self.linkBadgeLabel.text = @"未连接";
+            self.linkBadgeLabel.textColor = t.recordingColor;
+            self.linkDot.dotColor = t.recordingColor;
+            self.linkDot.showGlow = NO;
+            self.linkBadge.backgroundColor = t.pillOffBg;
+            self.linkBadge.layer.borderColor = t.pillOffBorder.CGColor;
             break;
     }
-    self.linkLabel.text = [NSString stringWithFormat:@"%@ · %@:%ld",
-                           link, self.net.host, (long)self.net.port];
-    self.linkLabel.textColor = (self.netState == ADNetStateConnected) ? green : [UIColor grayColor];
+    [self layoutStatusHeaderForTheme:t];
 
     BOOL ready = (self.netState == ADNetStateConnected && self.handshaked);
-    CGFloat alpha = ready ? 1.0 : 0.55;
-    self.backspaceButton.alpha = alpha;
-    self.enterButton.alpha = alpha;
+    CGFloat a = ready ? 1.0 : 0.68;
+    self.commaButton.alpha = a;
+    self.periodButton.alpha = a;
+    self.backspaceButton.alpha = a;
+    self.enterButton.alpha = a;
 }
 
-#pragma mark - 远程按键
+#pragma mark - 快捷标点与远程按键
 
 - (BOOL)sendRemoteKey:(NSString *)key label:(NSString *)label silentRepeat:(BOOL)silentRepeat {
+    [self resetDimTimer];
     if (self.netState != ADNetStateConnected || !self.handshaked) {
-        if (!silentRepeat) [self appendLog:@"[Key] 未连接 PC"];
+        if (!silentRepeat) {
+            [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:!self.recording];
+            [self showShortToast:@"未连接 PC，无法发送按键"];
+        }
         return NO;
     }
-    if (![self.net sendKeyAction:key]) {
-        if (!silentRepeat) [self appendLog:@"[Key] 未连接 PC"];
+    if (![self.net sendKeyAction:key repeat:1]) {
+        if (!silentRepeat) {
+            [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:!self.recording];
+            [self showShortToast:@"发送失败，请重连"];
+        }
         return NO;
     }
     if (!silentRepeat) {
-        // Subtle native keyboard tap sound when idle so it cannot bleed into mic.
-        if (!self.recording) AudioServicesPlaySystemSound(1104);
-        [self appendLog:[NSString stringWithFormat:@"[Key] %@", label]];
+        ADFeedbackManager *fb = [ADFeedbackManager sharedManager];
+        if ([key isEqualToString:@"comma"]) {
+            [fb playCommaFeedbackAllowSound:!self.recording];
+        } else if ([key isEqualToString:@"period"]) {
+            [fb playPeriodFeedbackAllowSound:!self.recording];
+        } else {
+            [fb playFunctionKeyFeedbackAllowSound:!self.recording];
+        }
+        [self showShortToast:[NSString stringWithFormat:@"已发送 %@", label]];
     }
     return YES;
+}
+
+- (void)onComma:(id)sender {
+    [self sendRemoteKey:@"comma" label:@"逗号，" silentRepeat:NO];
+}
+
+- (void)onPeriod:(id)sender {
+    [self sendRemoteKey:@"period" label:@"句号。" silentRepeat:NO];
 }
 
 - (void)onBackspaceDown:(id)sender {
@@ -1244,9 +2121,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)onBackspaceHoldTimer:(NSTimer *)timer {
     self.backspaceRepeatTimer = nil;
-    if (![self sendRemoteKey:@"backspace" label:@"退格" silentRepeat:YES]) {
-        return;
-    }
+    if (![self sendRemoteKey:@"backspace" label:@"退格" silentRepeat:YES]) return;
     self.backspaceRepeating = YES;
     self.backspaceRepeatTimer =
         [NSTimer scheduledTimerWithTimeInterval:0.12
@@ -1278,64 +2153,104 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self sendRemoteKey:@"enter" label:@"回车" silentRepeat:NO];
 }
 
-#pragma mark - 触屏按住
+#pragma mark - ADPTTButtonTrackingDelegate (精准上滑取消状态机)
 
-- (void)onPTTTouchDown:(id)sender {
+- (void)pttButtonDidBeginTouch:(ADPTTButton *)button {
     [self resetDimTimer];
-    if (self.recording) {
-        // Always let the on-screen button stop an active recording, whether it
-        // was started by Touch, Hold-Home, or Toggle-Home.
-        ADTrace("onPTTTouchDown while recording -> stop");
-        [self appendLog:@"[Touch] 点击停止"];
+    if (self.recording || self.pendingStart) {
+        // Already recording (e.g. Home toggle): stop cleanly on tap.
         [self stopRecordingFrom:@"TouchStop"];
         return;
     }
+    self.homeRecording = NO;
     self.touchRecording = YES;
     self.touchCancelArmed = NO;
+    self.pttButton.cancelProgress = 0.0;
     [self startRecordingFrom:@"Touch"];
+
+    if (self.touchRecording && (self.recording || self.pendingStart)) {
+        self.cancelHUD.frame = self.view.bounds;
+        [self.cancelHUD showHintAboveFrame:self.pttButton.frame];
+    }
 }
 
-- (void)onPTTDragExit:(id)sender {
-    if (!self.touchRecording || !self.recording) return;
-    self.touchCancelArmed = YES;
-    self.pttButton.backgroundColor = [UIColor colorWithRed:0.82 green:0.48 blue:0.10 alpha:1.0];
-    self.pttTitle.text = @"松手取消";
+- (void)pttButton:(ADPTTButton *)button didSlideWithVerticalDistance:(CGFloat)dy {
+    if (!self.touchRecording || (!self.recording && !self.pendingStart)) return;
+
+    BOOL nextArmed = self.touchCancelArmed;
+    if (!self.touchCancelArmed && dy >= ADCancelEnterDy) {
+        nextArmed = YES;
+    } else if (self.touchCancelArmed && dy <= ADCancelExitDy) {
+        nextArmed = NO;
+    }
+
+    CGFloat progress = (dy - ADCancelPullStartDy) / (ADCancelEnterDy - ADCancelPullStartDy);
+    if (progress < 0.0) progress = 0.0;
+    if (progress > 1.0) progress = 1.0;
+    self.pttButton.cancelProgress = nextArmed ? 1.0 : progress;
+
+    if (nextArmed != self.touchCancelArmed) {
+        self.touchCancelArmed = nextArmed;
+        if (nextArmed) {
+            // Edge-triggered crisp snap + short blip ONLY when crossing the 58pt line.
+            [[ADFeedbackManager sharedManager] playCancelThresholdFeedbackAllowSound:YES];
+            [self setPTTVisualState:ADPTTVisualCancelArmed];
+        } else {
+            [self setPTTVisualState:ADPTTVisualRecording];
+        }
+        [self updateStatus];
+    }
+
+    [self.cancelHUD updateWithVerticalDistance:dy armed:self.touchCancelArmed];
 }
 
-- (void)onPTTDragEnter:(id)sender {
-    if (!self.touchRecording || !self.recording) return;
-    self.touchCancelArmed = NO;
-    [self setPTTActive:YES];
-}
-
-- (void)onPTTTouchUpInside:(id)sender {
+- (void)pttButtonDidEndTouch:(ADPTTButton *)button withVerticalDistance:(CGFloat)dy {
     if (!self.touchRecording) return;
-    self.touchRecording = NO;
-    self.touchCancelArmed = NO;
-    [self stopRecordingFrom:@"Touch"];
+    if (self.touchCancelArmed || dy >= ADCancelEnterDy) {
+        [self cancelRecording];
+    } else {
+        self.touchRecording = NO;
+        self.touchCancelArmed = NO;
+        [self stopRecordingFrom:@"Touch"];
+    }
 }
 
-- (void)onPTTTouchUpOutside:(id)sender {
+- (void)pttButtonDidCancelTouch:(ADPTTButton *)button {
     if (!self.touchRecording) return;
     if (self.touchCancelArmed) {
         [self cancelRecording];
     } else {
         self.touchRecording = NO;
-        [self stopRecordingFrom:@"Touch"];
+        self.touchCancelArmed = NO;
+        [self stopRecordingFrom:@"TouchCancel"];
     }
 }
 
-#pragma mark - 日志
+#pragma mark - 记录管理
 
-- (void)appendLog:(NSString *)line {
-    NSDateFormatter *f = [[NSDateFormatter alloc] init];
-    [f setDateFormat:@"HH:mm:ss"];
-    NSString *stamped = [NSString stringWithFormat:@"%@ %@", [f stringFromDate:[NSDate date]], line];
-    [self.logLines addObject:stamped];
-    while ([self.logLines count] > AD_MAX_LOG) [self.logLines removeObjectAtIndex:0];
-    NSArray *reversed = [[self.logLines reverseObjectEnumerator] allObjects];
-    self.logView.text = [reversed componentsJoinedByString:@"\n"];
-    [self.logView setContentOffset:CGPointZero animated:NO];
+- (void)appendEntryKind:(NSString *)kind text:(NSString *)text meta:(NSString *)meta {
+    if (text.length == 0) return;
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        formatter = [[NSDateFormatter alloc] init];
+        [formatter setDateFormat:@"HH:mm:ss"];
+    });
+    NSString *stamp = [formatter stringFromDate:[NSDate date]] ?: @"";
+    NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                                  kind ?: @"sys", @"kind",
+                                  text, @"text",
+                                  stamp, @"time", nil];
+    if (meta.length > 0) [entry setObject:meta forKey:@"meta"];
+
+    [self.historyEntries addObject:entry];
+    while (self.historyEntries.count > AD_MAX_HISTORY) {
+        [self.historyEntries removeObjectAtIndex:0];
+    }
+    [self refreshCollapsedRows];
+    if (self.logExpanded) {
+        [self.historyTable reloadData];
+    }
 }
 
 @end

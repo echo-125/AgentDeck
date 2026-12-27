@@ -23,6 +23,9 @@
 /// Starts a recording directly, for headless checks (`agentdeck://rec`).
 /// Debug builds only.
 - (void)forceStartRecording;
+/// Displays the recording + slide-up cancel threshold-crossed HUD for
+/// headless visual verification (`agentdeck://cancelhud`). Debug builds only.
+- (void)debugPreviewCancelArmed;
 #endif
 
 /// Pushes the settings screen. Also reachable through `agentdeck://settings`.

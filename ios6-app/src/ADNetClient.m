@@ -431,11 +431,19 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
 }
 
 - (BOOL)sendKeyAction:(NSString *)key {
+    return [self sendKeyAction:key repeat:1];
+}
+
+- (BOOL)sendKeyAction:(NSString *)key repeat:(NSUInteger)repeat {
     if (![key isKindOfClass:[NSString class]]) return NO;
-    if (![key isEqualToString:@"backspace"] && ![key isEqualToString:@"enter"]) {
+    if (![key isEqualToString:@"backspace"] &&
+        ![key isEqualToString:@"enter"] &&
+        ![key isEqualToString:@"comma"] &&
+        ![key isEqualToString:@"period"]) {
         return NO;
     }
-    NSDictionary *body = @{ @"key": key };
+    NSUInteger clamped = (repeat < 1) ? 1 : (repeat > 10 ? 10 : repeat);
+    NSDictionary *body = @{ @"key": key, @"repeat": @(clamped) };
     NSData *json = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
     if (json == nil) return NO;
     return [self _enqueueFrameType:kFrameKeyAction payload:json];

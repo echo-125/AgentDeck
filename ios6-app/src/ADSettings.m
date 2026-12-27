@@ -67,7 +67,7 @@ NSDictionary *ADDefaultPrefs(void) {
         ADKeyTriggerMode: @(ADTriggerModeHold),
         ADKeyScreenAlwaysOn: @NO,
         ADKeyHapticOnStart: @YES,
-        ADKeySoundOnStart: @NO,
+        ADKeySoundOnStart: @YES,
         ADKeyTweakEnabled: @YES,
         ADKeyKeepLastRecording: @YES,
         ADKeyMicGainDb: @0,
