@@ -190,24 +190,27 @@ ADSettingsSnapshot ADReadSettingsSnapshot(void) {
     return snap;
 }
 
-NSString *ADSanitizeHost(NSString *host) {
-    if (![host isKindOfClass:[NSString class]]) return ADDefaultHost;
+BOOL ADIsValidIPv4Host(NSString *host) {
+    if (![host isKindOfClass:[NSString class]]) return NO;
     NSString *trimmed = [host stringByTrimmingCharactersInSet:
                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    // An IPv4 literal is all this client ever needs. Anything else (a hostname,
-    // a stray path, an empty string) falls back to the default rather than
-    // letting `getaddrinfo` block on a DNS lookup for garbage.
     NSArray *parts = [trimmed componentsSeparatedByString:@"."];
-    if (parts.count != 4) return ADDefaultHost;
+    if (parts.count != 4) return NO;
     for (NSString *p in parts) {
-        if (p.length == 0 || p.length > 3) return ADDefaultHost;
+        if (p.length == 0 || p.length > 3) return NO;
         for (NSUInteger i = 0; i < p.length; i++) {
             unichar c = [p characterAtIndex:i];
-            if (c < '0' || c > '9') return ADDefaultHost;
+            if (c < '0' || c > '9') return NO;
         }
-        if ([p integerValue] > 255) return ADDefaultHost;
+        if ([p integerValue] > 255) return NO;
     }
-    return trimmed;
+    return YES;
+}
+
+NSString *ADSanitizeHost(NSString *host) {
+    if (!ADIsValidIPv4Host(host)) return ADDefaultHost;
+    return [host stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 NSInteger ADSanitizePort(NSInteger port) {

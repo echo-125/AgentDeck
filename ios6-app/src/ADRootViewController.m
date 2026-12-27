@@ -1486,6 +1486,17 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self appendEntryKind:@"sys" text:@"手动重连" meta:nil];
 }
 
+- (NSDictionary *)connectionStatusSnapshot {
+    return @{
+        @"state": @(self.netState),
+        @"detail": self.netDetail ?: @"",
+        @"host": self.net.host ?: ADSanitizeHost([ADLoadPrefs() objectForKey:ADKeyPCHost]),
+        @"port": @(self.net.port > 0 ? self.net.port : ADSanitizePort([[ADLoadPrefs() objectForKey:ADKeyPCPort] integerValue])),
+        @"rttMs": @(self.netRttMs),
+        @"handshaked": @(self.handshaked),
+    };
+}
+
 - (void)netClient:(ADNetClient *)client didChangeState:(ADNetState)state detail:(NSString *)detail {
     self.netState = state;
     self.netDetail = detail;

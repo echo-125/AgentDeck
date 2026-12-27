@@ -35,5 +35,8 @@
 /// Applies any pending endpoint change and forces an immediate reconnect
 /// (even when host/port did not change).
 - (void)requestReconnect;
+/// Returns a lightweight live snapshot of the TCP session for the settings
+/// status banner.
+- (NSDictionary *)connectionStatusSnapshot;
 
 @end

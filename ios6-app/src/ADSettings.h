@@ -92,6 +92,7 @@ ADSettingsSnapshot ADReadSettingsSnapshot(void);
 /// plist must never be able to point the socket at garbage or pick a mode that
 /// does not exist.
 NSString *ADSanitizeHost(NSString *host);
+BOOL ADIsValidIPv4Host(NSString *host);
 NSInteger ADSanitizePort(NSInteger port);
 NSString *ADSanitizeDeviceName(NSString *name);
 ADTriggerMode ADSanitizeTriggerMode(NSInteger mode);

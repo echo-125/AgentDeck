@@ -108,6 +108,29 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
         [nav popToRootViewControllerAnimated:NO];
         return YES;
     }
+    if ([host isEqualToString:@"settings_mid"] || [host isEqualToString:@"settings_bot"]) {
+        UIViewController *top = nav.topViewController;
+        if (![top isKindOfClass:[ADSettingsViewController class]]) {
+            ADRootViewController *root = [nav.viewControllers objectAtIndex:0];
+            [nav popToRootViewControllerAnimated:NO];
+            [root onSettings:nil];
+            top = nav.topViewController;
+        }
+        SEL sel = [host isEqualToString:@"settings_bot"] ? NSSelectorFromString(@"debugScrollToBottom")
+                                                         : NSSelectorFromString(@"debugScrollToMiddle");
+        if ([top respondsToSelector:sel]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                               if ([top respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                                   [top performSelector:sel];
+#pragma clang diagnostic pop
+                               }
+                           });
+        }
+        return YES;
+    }
 #endif
     [nav popToRootViewControllerAnimated:NO];
     return YES;
