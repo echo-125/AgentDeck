@@ -39,8 +39,9 @@ desktop-ime/src/
 ├── config.rs          TOML 读写（原子临时文件替换 + 并发写串行锁 + NaN/越界清洗）
 ├── ui/
 │   ├── layout.rs      全部控件 ID、DPI 无关 Rect、历史列宽与参数网格自适应列数计算
-│   ├── main_window.rs 主窗口 WndProc、三选项卡布局、异步探针/完成队列、托盘联动、定时器（700 ms）
-│   └── overlay.rs     鼠标所在显示器底部的置顶穿透式状态胶囊悬浮窗
+│   ├── main_window.rs 主窗口 WndProc、三选项卡布局、去噪状态行、异步探针/完成队列、托盘联动、定时器（700 ms）
+│   ├── mini_window.rs 常驻置顶不抢焦点的胶囊/悬浮球迷你窗（32-bit ARGB DIB + UpdateLayeredWindow，含麦克风标与贴边吸附）
+│   └── overlay.rs     鼠标所在显示器底部的置顶穿透式状态胶囊悬浮窗（启用迷你窗时默认自动抑制）
 └── win/
     ├── mod.rs         UTF-16 转换与 PostMessageW 封装
     ├── inject.rs      前台安全守卫、全格式剪贴板备份/序列号校验还原、Ctrl+V/Ctrl+Shift+V/Unicode 直输、远程按键
@@ -65,7 +66,7 @@ desktop-ime/src/
   - `0x04 RESULT`：JSON `{ok, text, ms, err}`。
   - `0x05 PING` / `0x06 PONG`：心跳保活与 RTT 估算。
   - `0x07 HELLO` / `0x08 HELLO_ACK`：v2 握手与身份注册，整帧上限 `4 KiB`。
-  - `0x09 KEY_ACTION`：协议扩展，支持远程 `backspace` / `enter`（payload ≤ `256 B`，`repeat` 钳制 `1..=10`），受自动上屏开关与前台安全守卫约束。
+  - `0x09 KEY_ACTION`：协议扩展，支持远程 `backspace` / `enter` / `comma`（`，`）/ `period`（`。`）（payload ≤ `256 B`，`repeat` 钳制 `1..=10`），标点直输走 `KEYEVENTF_UNICODE` 零剪贴板通道，均受自动上屏开关与前台安全守卫约束。
 - **向后兼容**：未发 `HELLO` 或首帧直接发 `AUDIO_PCM` 的 v1 客户端自动进入兼容模式。
 - **UDP 局域网发现**：同端口监听 `AGENTDECK_DISCOVER_V1`，回复 `{"proto": 2, "server": "AgentDeck IME", "port": <tcp_port>}`。
 - **会话与安全边界**：
@@ -238,7 +239,9 @@ flowchart LR
 | `trash_punc_thresh` | `8` | 短句去句末标点阈值（`0` 关闭） |
 | `rules_file` | `"rules.txt"` | 热加载外部修正规则文件路径 |
 | `save_last_wav` | `true` | 覆盖写 `last.wav` 便于排查音频 |
-| `overlay_enabled` | `true` | 启用置顶穿透状态悬浮窗 |
+| `overlay_enabled` | `true` | 启用置顶穿透状态悬浮窗（迷你窗启用时自动抑制） |
+| `mini_window_enabled` / `mini_window_mode` / `mini_window_opacity` | `true` / `"pill"` / `235` | 常驻置顶迷你窗开关、形态（`"pill"` / `"ball"`）与透明度 |
+| `mini_window_x` / `mini_window_y` | `None` | 迷你窗位置记忆（首次停靠主屏工作区右下角） |
 | `asr.silence_rms` / `min_voice_seconds` / `normalize` / `max_gain` | `0.0045` / `0.40` / `true` / `8.0` | VAD 门限与远场归一化参数 |
 | `asr.language` / `temperature` / `best_of` / `beam_size` / `no_fallback` / `threads` | `"zh"` / `0.0` / `2` / `-1` / `true` / `6` | 解码与线程参数 |
 
@@ -256,4 +259,4 @@ cargo build --offline --release
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
-测试覆盖：`protocol_e2e.rs`（31 个真实 TCP/UDP 端到端测试）、`inject_e2e.rs`（5 个剪贴板/焦点/全屏/Shell/Shift 集成测试）、205 个库单元测试（另 2 个需真实模型的集成测试默认 ignored）。
+测试覆盖：`protocol_e2e.rs`（31 个真实 TCP/UDP 端到端测试）、`inject_e2e.rs`（5 个剪贴板/焦点/全屏/Shell/Shift 集成测试）、213 个库单元测试（另 2 个需真实模型的集成测试默认 ignored）。

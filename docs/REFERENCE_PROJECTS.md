@@ -156,7 +156,7 @@
 
 ---
 
-## 四、AgentDeck 直接落地路线图（对接 `docs/CODE_REVIEW_ISSUES.md`）
+## 四、AgentDeck 直接落地路线图（归档记录，详见 `docs/CHANGELOG.md`）
 
 ### P0（立刻止血、大幅抬高可用度）
 1. **协议与连接稳健性**：参照 `CoMic/windows/src/control.rs` + `QuicMic/src/server/state.rs` —— 为 `net.rs` 增加写锁与单一 writer 通道、整消息静音计时（替代单次 `read_timeout`）、连接代数 + RAII `ConnectionGuard`、音频缓冲上限、`MAX_CONFUSION` 防扫描、设备名控制字符清洗。
