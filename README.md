@@ -1,6 +1,6 @@
 # AgentDeck
 
-AgentDeck 是局域网语音输入工具：iPhone 4s / iOS 6 负责录音并通过 TCP 发送 PCM，Windows 桌面端支持本地 **`whisper-server`（Whisper GGML）** 与 **`llama-server`（Qwen3-ASR GGUF + mmproj）** 双后端识别，再把文本安全投递到当前光标位置，并支持从手机端直输退格、回车与中文逗号/句号。
+AgentDeck 是局域网多设备语音输入与遥控工具：任意局域网设备（iPhone 4s / iOS 6、Android、Web/PWA、ESP32、桌面脚本等）可通过 **TCP `v2.1` 二进制协议（7801）**、**WebSocket（`ws://<pc>:7802/ws`）** 或 **HTTP REST API（`http://<pc>:7802/api/v1/*`）** 接入 Windows 桌面端；PC 端统一负责本地 **`whisper-server`（Whisper GGML）** / **`llama-server`（Qwen3-ASR GGUF + mmproj）** 双后端识别、文本后处理、安全注入、智能图片剪贴板/自动粘贴与状态同步。
 
 ## 界面预览
 
@@ -10,8 +10,11 @@ AgentDeck 是局域网语音输入工具：iPhone 4s / iOS 6 负责录音并通�
 
 ## 核心特性
 
-- **Windows 桌面端（`desktop-ime/`，Rust + 原生 Win32）**：零重型框架、低内存、Per-Monitor-V2 DPI 自适应；双本地 ASR 后端、确定性术语/拼音修正、5 重前台安全守卫与全格式剪贴板保护、常驻置顶不抢焦点的胶囊/悬浮球迷你窗（悬浮球带极简麦克风标）。详情见 [docs/DESKTOP_CLIENT_OVERVIEW.md](docs/DESKTOP_CLIENT_OVERVIEW.md)。
-- **iOS 6 客户端（`ios6-app/`，Objective-C / armv7）**：兼容 iOS 6.1.3（320×480pt / 320×568pt），提供 **4 套异构布局皮肤**（经典拟物 / 工业随身听 / 赛博战术台 / 极光光球）、矢量居中标点微键、2 行可展开最近识别浮层、跟手上滑取消动效 HUD、精准短脉冲震动与合成 PCM 音效、以及含实时状态横幅与诊断工具的完整设置页。
+- **Windows 桌面端与多设备接入底座（`desktop-ime/`，Rust + 原生 Win32，零重型框架）**：
+  - **开放多协议服务**：UDP 自动发现（`7801`）、TCP `v2.1`（`7801`，支持 `0x01..0x0E` 与 `IMA-ADPCM` 4:1 压缩）、HTTP/1.1 + RFC 6455 WebSocket 网关（`7802`，含可选 `auth_token` 鉴权与 CORS），全采样率/双声道自动重采样至 `16 kHz / 16-bit / mono`。
+  - **4 选项卡界面与悬浮窗**：监控与记录 / 模型管理 / 参数微调 / **系统设置**（含按用户 `HKCU` 开机自启 `--minimized`、网关与鉴权、收图行为）；常驻置顶不抢焦点胶囊/悬浮球迷你窗。
+  - **智能传图与安全守卫**：零依赖 `gdiplus.dll` 解码 JPEG/PNG/BMP 写 `CF_DIB` 剪贴板，结合 `GetGUIThreadInfo` + COM `IUIAutomation` 检测输入区自动 `Ctrl+V`（无光标则保留剪贴板并提示）；统一复用进程级互斥锁、5 重前台安全守卫与全格式剪贴板保护。详情见 [docs/DESKTOP_CLIENT_OVERVIEW.md](docs/DESKTOP_CLIENT_OVERVIEW.md)。
+- **iOS 6 客户端（`ios6-app/`，Objective-C / armv7）**：兼容 iOS 6.1.3（320×480pt / 320×568pt），提供 **5 套异构布局皮肤**（经典拟物 / 经典增强 / 工业随身听 / 赛博战术台 / 极光光球），「经典增强」内置 3×2 方向/功能键、撤销与拍照/选图传电脑；全皮肤支持矢量居中标点微键、2 行可展开最近识别浮层、跟手上滑取消动效 HUD、精准短脉冲震动与合成 PCM 音效，以及完整设置页。
 - **SpringBoard Home 键插件（`ios6-tweak/`）**：支持长按说话、短按开关与仅触屏三种模式，内置锁屏/通话守卫与 `/var/mobile/agentdeck_tweak.off` 紧急关闭开关。
 
 ## 目录结构
@@ -22,8 +25,10 @@ AgentDeck 是局域网语音输入工具：iPhone 4s / iOS 6 负责录音并通�
 | `ios6-app/` | iOS 6 App，`com.he2000.agentdeck` |
 | `ios6-tweak/` | SpringBoard Home 键 Tweak，`com.he2000.agentdeck.tweak` |
 | `proto/voice-device-v2.md` | 帧格式、状态转换、容量与超时约定 |
-| `docs/CHANGELOG.md` | v1.0–v1.3 合并变更记录 |
-| `docs/DESKTOP_CLIENT_OVERVIEW.md` | 桌面端架构、界面与工作流总览 |
+| `docs/PROTOCOL.md` | 开放接入协议规范（UDP / TCP `v2.1` / HTTP REST / WebSocket / `IMA-ADPCM`） |
+| `docs/AGENT_CLIENT_INTEGRATION.md` | 面向外部 AI Agent 的自包含客户端接入指南与参考代码 |
+| `docs/CHANGELOG.md` | v1.0–v1.4.0 合并变更记录 |
+| `docs/DESKTOP_CLIENT_OVERVIEW.md` | 桌面端架构、界面、配置与工作流总览 |
 | `docs/MODEL_RECOMMENDATIONS.md` | 本地 ASR 模型对比与双后端指南 |
 | `docs/FROZEN_AGENT_INTEGRATION.md` | 已冻结的未来 Agent 联动设计 |
 | `legacy/` | 已归档、不参与构建的 VoiceMic PoC（切勿与 v1 Tweak 叠加安装） |
@@ -73,7 +78,8 @@ DEVICE_IP=192.168.1.101 DEVICE_PROFILE=ios6-legacy \
 
 ## 当前约束
 
-- 协议在 v2 基础上向后兼容扩展了 `0x09 KEY_ACTION`（`backspace` / `enter` / `comma` / `period`，`repeat` `1..=10`，payload ≤ `256 B`），受自动上屏开关与前台安全守卫约束。
-- 服务端限制并发连接数、ASR 并发、单句时长与 PCM 总量；iOS 6 App 默认连续失败 10 次后暂停自动重连。
+- TCP 协议向后兼容 `v1`（无握手）与 `v2`（`0x01..0x09`），`v2.1` 扩展了 `0x0A..0x0E`（`AUDIO_CANCEL` / `TEXT_ACTION` / `SERVER_STATE` / `CONTROL` / `IMAGE_ACTION`）并将 `0x09 KEY_ACTION` 扩展至 13 类安全按键（`repeat` `1..=10`）；服务端不会向未声明 `"state_sync"` 的旧客户端推送 `0x0C`。
+- 默认端口：UDP 发现与 TCP 二进制 `7801`，HTTP REST / WebSocket 网关 `7802`；`auth_token` 为空时开放局域网，非空时受保护入口统一校验。
+- 服务端限制并发连接数（32）、ASR 并发（2）、单句时长/音量（`60 s` / `16 MiB` PCM）与图片大小（`12 MiB`）；iOS 6 App 默认连续失败 10 次后暂停自动重连。
 - 调试深链与自动截图仅在 Debug 构建存在；正式包只保留普通打开与 `settings` 入口。
 - 真机音频、麦克风、剪贴板、SpringBoard 按键与视觉验收步骤见 [MANUAL-TEST.md](MANUAL-TEST.md)。

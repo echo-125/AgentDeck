@@ -72,10 +72,10 @@ AGENTDECK_DISCOVER_V1
 +--------+------------------+-------------------+
 ```
 
-- 单帧 payload 上限：**`4 MiB`**（`0x00400000`）。
+- 常规单帧 payload 上限：**`4 MiB`**（`0x00400000`）；`0x0E IMAGE_ACTION` 专属上限：**`12 MiB`**（`12_582_912` 字节，由 `max_payload_for(kind)` 区分）。
 - `HELLO` 整帧（含 5 字节头）上限：**`4 KiB`**。
 - 超时预算：首帧 `3 s`、单帧总时长 `15 s`、空闲 `120 s`（总墙钟预算，慢速逐字节发送无法续期）。
-- 并发上限：最多 `32` 条连接（TCP + WS + HTTP 共享），`2` 路并发 ASR 工作线程，单句音频上限 `60 s` 或解码后 `16 MiB`。
+- 并发上限：最多 `32` 条连接（TCP + WS + HTTP 共享），`2` 路并发 ASR 工作线程，`64` 个排队任务，单句音频上限 `60 s` 或解码后 `16 MiB`。
 - 未知帧类型会被安全忽略，不破坏连接。
 
 ### 3.2 帧类型表
@@ -85,16 +85,16 @@ AGENTDECK_DISCOVER_V1
 | `0x01` | `AUDIO_START` | C → S | — | JSON `{rate, ch, codec, adpcm_frame_header}`，见 §4 |
 | `0x02` | `AUDIO_PCM` | C → S | `4 MiB` | 原始音频分片（`pcm_s16le` 或 `ima_adpcm`） |
 | `0x03` | `AUDIO_STOP` | C → S | `0` | 提交本句识别，等待 `0x04 RESULT` |
-| `0x04` | `RESULT` | S → C | — | JSON `{ok, text, ms, err}` |
+| `0x04` | `RESULT` | S → C | — | JSON `{ok, text, ms, err}`（`IMAGE_ACTION` 另含 `action:"image"`, `pasted`, `clipboard`, `width`, `height`） |
 | `0x05` | `PING` | 双向 | — | 任意 payload |
 | `0x06` | `PONG` | 双向 | — | 原样回显 `PING` payload |
 | `0x07` | `HELLO` | C → S | 整帧 `4 KiB` | JSON 设备信息、能力协商与可选鉴权 |
 | `0x08` | `HELLO_ACK` | S → C | — | JSON 握手确认、能力列表与当前状态摘要 |
-| `0x09` | `KEY_ACTION` | C → S | `256 B` | JSON `{key, repeat}`，受前台守卫与 `auto_inject` 约束 |
-| `0x0A` | `AUDIO_CANCEL` | C → S | `256 B` | **v2.1 新增**：取消当前录音，清空缓冲并复位状态（不回错误 `RESULT`） |
-| `0x0B` | `TEXT_ACTION` | C → S | `8 KiB` | **v2.1 新增**：JSON `{text, enter}`，绕过 ASR 直接安全注入文本，回 `0x04 RESULT` |
+| `0x09` | `KEY_ACTION` | C → S | `256 B` | JSON `{key, repeat}`，受前台守卫与 `auto_inject` 约束（**不回 `RESULT`**，非法帧静默忽略） |
+| `0x0A` | `AUDIO_CANCEL` | C → S | `256 B` | **v2.1 新增**：取消当前录音，清空缓冲并复位状态（**不回 `RESULT`**） |
+| `0x0B` | `TEXT_ACTION` | C → S | `8 KiB` | **v2.1 新增**：JSON `{text, enter}`，绕过 ASR 直接安全注入文本，回 `0x04 RESULT`（`{ok, text, ms:0, err}`） |
 | `0x0C` | `SERVER_STATE` | S → C | — | **v2.1 新增**：仅推给声明 `"state_sync"` 能力的客户端 |
-| `0x0D` | `CONTROL` | C → S | `512 B` | **v2.1 新增**：远程切换 `auto_inject` / `auto_enter` 或查询状态，回 `0x0C SERVER_STATE` |
+| `0x0D` | `CONTROL` | C → S | `512 B` | **v2.1 新增**：远程切换 `auto_inject` / `auto_enter` 或查询状态，成功回 `0x0C SERVER_STATE`，失败回 `0x04 RESULT` 错误 |
 | `0x0E` | `IMAGE_ACTION` | C → S | **`12 MiB`** | **v2.2 扩展**：`[meta_len: 2B BE][meta_json][image_bytes]`，解码写入 `CF_DIB` 剪贴板并按策略智能粘贴，回 `0x04 RESULT` |
 
 ### 3.3 `HELLO` 与 `HELLO_ACK`
@@ -130,7 +130,8 @@ AGENTDECK_DISCOVER_V1
   "server_version": "1.0.0",
   "capabilities": [
     "audio_pcm", "audio_ima_adpcm", "audio_cancel",
-    "key_action", "text_action", "control", "state_sync", "ws", "http"
+    "key_action", "text_action", "image_action",
+    "control", "state_sync", "ws", "http"
   ],
   "ws_port": 7802,
   "auth_required": false,
@@ -144,6 +145,8 @@ AGENTDECK_DISCOVER_V1
   }
 }
 ```
+
+字段长度裁剪：`device_id` / `device_name` / `platform` / `trigger_mode` / `app_version` 上限 `128 B`；`device_type` / `client_version` 上限 `64 B`；`token` 上限 `256 B`；`capabilities` 最多保留 `32` 项（每项 ≤ `64 B`）。
 
 当 `capabilities` 包含 `"state_sync"` 时，服务端会在 `HELLO_ACK` 之后立刻推送首包 `0x0C SERVER_STATE`，并在引擎/阶段/开关/活跃设备变化时去重广播。
 
@@ -196,7 +199,9 @@ Payload 二进制布局：
 
 - `meta_len == 0` 时可直接跟裸图片字节。
 - `meta_json` 示例：`{"mime":"image/jpeg","filename":"photo.jpg"}`（上限 `4 KiB`）。
-- 服务端通过系统 `gdiplus.dll` 解码为 24-bit BGR bottom-up `CF_DIB` 写入系统剪贴板（**不还原旧剪贴板**），再按 `image_paste_mode`（`auto` / `clipboard_only` / `always_paste`）与 5 重前台安全守卫决定是否自动 `Ctrl+V`。
+- 服务端通过系统 `gdiplus.dll` 解码（防炸弹限制：单边 ≤ `16384`、总像素 ≤ `64_000_000`）为 24-bit BGR bottom-up `CF_DIB` 写入系统剪贴板（**不还原旧剪贴板**），再按 `image_paste_mode`（`auto` / `clipboard_only` / `always_paste`）、`auto_inject` 开关与 5 重前台安全守卫决定是否自动 `Ctrl+V`。
+  - 当 `image_paste_mode == "clipboard_only"` 或 `auto_inject == false` 时仅存入剪贴板（`pasted: false, clipboard: true`）。
+  - `"auto"` 模式下先通过 `GetGUIThreadInfo` 检查光标，再通过 COM `IUIAutomation` 检查焦点控件是否为可编辑输入元素（`Edit` / `Document` / `ComboBox` 或可写 `ValuePattern` / `TextPattern`，不可用时安全降级）。
 - 完成后回传 `0x04 RESULT` JSON：
   ```json
   {"ok":true,"action":"image","pasted":false,"clipboard":true,"width":1080,"height":1920,"text":"图片已存入剪贴板","ms":24,"err":""}
@@ -251,8 +256,8 @@ Payload 二进制布局：
 | `POST /api/v1/text` | 是 | JSON `{"text":"...","enter":false}` | `{ok, summary, err}` |
 | `POST /api/v1/key` | 是 | JSON `{"key":"enter","repeat":1}` | `{ok, summary, err}` |
 | `POST /api/v1/control` | 是 | JSON `{"op":"set_auto_inject","value":true}` | `{ok, state, err}` |
-| `POST /api/v1/audio` | 是 | `Content-Type: audio/wav`（16-bit PCM WAV）；或原始流 + `?rate=16000&ch=1&codec=pcm_s16le`（可选 `adpcm_frame_header=true`、`device_name=...`），上限 `16 MiB` | `{ok, text, raw, ms, injected, summary, err}` |
-| `POST /api/v1/image` | 是 | `Content-Type: image/jpeg` / `image/png` / `image/bmp`（可选 `?filename=...&device_name=...`），上限 `12 MiB` | `{ok, pasted, clipboard, width, height, target_app, summary, err}` |
+| `POST /api/v1/audio` | 是 | `Content-Type: audio/wav` / `audio/x-wav` / `audio/wave`（16-bit PCM WAV）；或原始流 + `?rate=16000&ch=1&codec=pcm_s16le`（可选 `adpcm_frame_header=true`、`device_name=...`/`origin=...`），请求体上限 `16 MiB`（`ima_adpcm` 解码估算 `body.len()*4` ≤ `16 MiB + 4`） | `{ok, text, raw, ms, injected, summary, err}` |
+| `POST /api/v1/image` | 是 | `Content-Type` 为空或 `image/jpeg` / `image/jpg` / `image/png` / `image/bmp` / `image/x-ms-bmp`（可选 `?filename=...&device_name=...`/`origin=...`），上限 `12 MiB` | `200`: `{ok, pasted, clipboard, width, height, target_app, summary, err}`（解码/MIME/空图失败回 `400`） |
 
 ### 常见 HTTP 状态码
 
@@ -279,12 +284,12 @@ Payload 二进制布局：
 | `type` | 示例 |
 | --- | --- |
 | `hello` | `{"type":"hello","device_id":"web-1","device_name":"Browser","device_type":"web","capabilities":["state_sync"],"token":""}` |
-| `audio_start` | `{"type":"audio_start","rate":16000,"ch":1,"codec":"pcm_s16le"}` |
+| `audio_start` | `{"type":"audio_start","rate":16000,"ch":1,"codec":"pcm_s16le","adpcm_frame_header":false}` |
 | `audio_stop` | `{"type":"audio_stop"}` |
-| `audio_cancel` | `{"type":"audio_cancel"}` |
-| `key_action` | `{"type":"key_action","key":"backspace","repeat":2}` |
-| `text_action` | `{"type":"text_action","text":"直接上屏","enter":true}` |
-| `control` | `{"type":"control","op":"set_auto_enter","value":true}` |
+| `audio_cancel` | `{"type":"audio_cancel"}`（payload ≤ `256 B`，不回 `result`） |
+| `key_action` | `{"type":"key_action","key":"backspace","repeat":2}`（payload ≤ `256 B`，成功无回包，失败回 `error`） |
+| `text_action` | `{"type":"text_action","text":"直接上屏","enter":true}`（payload ≤ `8 KiB`，回 `result`） |
+| `control` | `{"type":"control","op":"set_auto_enter","value":true}`（payload ≤ `512 B`，回扁平 `server_state`） |
 | `ping` | `{"type":"ping","payload":"t1"}` |
 
 ### 服务端 → 客户端
@@ -326,6 +331,8 @@ curl -X POST http://192.168.1.100:7802/api/v1/audio \
   -H "Content-Type: audio/wav" \
   --data-binary @desktop-ime/tests/fixtures/zh-test.wav
 ```
+
+> 注：`POST /api/v1/key` 与 `/api/v1/text` 仅在 `auto_inject = true` 且通过前台守卫时返回 `ok: true`；`POST /api/v1/image` 为单帧上传，WebSocket 当前不承载图片帧（传图请用 HTTP `POST /api/v1/image` 或 TCP `0x0E IMAGE_ACTION`）。
 
 ### 最小 Python 客户端示例（~30 行，零第三方依赖，TCP `v2.1`）
 

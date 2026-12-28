@@ -4,6 +4,28 @@
 
 ---
 
+## v1.4.0（2026-12-29）— 多设备 HTTP/WS 网关、系统设置与开机自启、智能传图与 iOS 6 经典增强
+
+### Windows 桌面端（`desktop-ime/`）与安装器
+- **多设备通用接入底座（`voice-device-v2.1`）**：
+  - `HELLO` / `HELLO_ACK` 增加 `device_type`、`client_version`、`capabilities`、`token`、`proto_minor: 1`、`ws_port`、`auth_required` 与初始状态摘要；`DeviceSession` 记录 `device_type` / `capabilities` / `transport`。
+  - 新增 4 类协议帧：`0x0A AUDIO_CANCEL`（≤ `256 B`，复位缓冲不误报 `RESULT`）、`0x0B TEXT_ACTION`（≤ `8 KiB`，绕过 ASR 安全直输）、`0x0C SERVER_STATE`（仅推给声明 `"state_sync"` 的客户端）、`0x0D CONTROL`（≤ `512 B`，远程切换 `auto_inject` / `auto_enter` 或 `get_state` 并持久化）。
+  - `0x09 KEY_ACTION` 白名单新增 `undo`（`Ctrl+Z`）、`space`、`tab`、`esc`、`delete`、`up`、`down`、`left`、`right`（维持 `repeat` `1..=10` 与失败逆序释放修饰键）。
+- **异构硬件音频适配（`audio.rs`）**：补全 `8000..=48000 Hz` / `1..=2 ch` 到 `16 kHz / 16-bit / mono` 的下混与抗混叠重采样（`to_mono_16k`）；零依赖纯 Rust 实现 4-bit `IMA-ADPCM` 编解码（支持连续流与 4B 分帧头模式）。
+- **零依赖 HTTP/1.1 + WebSocket 通用接入网关（新增 `src/gateway.rs`）**：纯 `std::net` + 内置 SHA-1/Base64，默认监听 `7802`（`gateway_enabled` / `gateway_port`）并支持可选 `auth_token` 与局域网 CORS；提供 `GET /api/v1/health`、`GET /api/v1/status`、`POST /api/v1/text`、`POST /api/v1/key`、`POST /api/v1/control`、`POST /api/v1/audio`、`POST /api/v1/image` 及 `GET /ws`。UDP 发现同步返回 `gateway_port`、`auth_required` 与 `capabilities`。
+- **新增第 4 个 Tab「系统设置」与按用户开机自启（新增 `src/win/autostart.rs`）**：通过 `advapi32.dll` 读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgentDeckIME`（`"<exe>" --minimized`，默认关闭，无需管理员权限），支持 `--minimized` 静默到托盘启动；安装器 `scripts/installer/AgentDeckSetup.cs` 在 `--uninstall` 时自动清理残留注册表项。
+- **智能图片接收与光标粘贴（新增 `src/win/image.rs`）**：新增 TCP `0x0E IMAGE_ACTION`（专属上限 `12 MiB`）与 HTTP `POST /api/v1/image`，动态加载 `gdiplus.dll` 解码 JPEG/PNG/BMP 为 24-bit BGR bottom-up `CF_DIB` 写入剪贴板（不还原旧剪贴板）；结合 5 重安全守卫与 `GetGUIThreadInfo` + COM `IUIAutomation` 智能检测输入区自动 `Ctrl+V`，无光标时保留剪贴板并在迷你窗提示 `3.5s`（隐藏时改用托盘 `NIF_INFO` 气泡）。
+- **主窗口 UI 修复**：采样 `uxtheme.dll` `TABP_BODY` 底色消除纯白矩形底块；修正两处 `ListView` 多余横向滚动条；完善「模型管理」4 行状态摘要与「参数微调」单行复选框/标签/底部留白；修复 Tab 4 `BS_GROUPBOX` 切换残影（`groupbox_wndproc` + `RedrawWindow`）并将 `BASE_H_TAB` 微调为 `554` 保证底部按钮留白。
+- **验证与打包**：零新增 Cargo 依赖，`cargo clippy --offline --all-targets -- -D warnings` 零警告；`gateway_e2e`（7/7）、`inject_e2e`（5/5）、`protocol_e2e`（31/31）、库单元测试（230/230，另 2 个交互剪贴板测试 ignored）验证通过；产出 `AgentDeck.exe`（`1,170,944 B`）与 `AgentDeck-Setup.exe`（`1,214,976 B`）。
+
+### iOS 6 客户端（`ios6-app/`）
+- 在原有四套异构皮肤（经典拟物 / 工业随身听 / 赛博战术台 / 极光光球）、上滑取消 HUD 与震动/合成音效基础上，新增第 5 套皮肤 **「经典增强」（`classic_plus`）**，提供 3×2 方向/功能键、`undo` 撤销键、拍照/选图传电脑（`0x0E IMAGE_ACTION`）与紧凑 PTT 按钮。
+
+### 文档
+- 更新 `docs/PROTOCOL.md`、`docs/DESKTOP_CLIENT_OVERVIEW.md`、`README.md` 与 `docs/CHANGELOG.md`；新增面向外部 AI Agent 的自包含接入指南 `docs/AGENT_CLIENT_INTEGRATION.md`。
+
+---
+
 ## v1.3（2026-12-28）— 异构多皮肤、上滑取消 HUD、迷你悬浮窗与标点直输
 
 ### iOS 6 客户端（`ios6-app/`）
