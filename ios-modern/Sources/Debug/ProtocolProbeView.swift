@@ -208,12 +208,13 @@ struct ProtocolProbeView: View {
         store.client.resetSentChunkCounter()
         store.client.sendAudioStart(rate: 16000, channels: 1)
 
+        let client = store.client
         DispatchQueue.global(qos: .userInitiated).async {
             for chunk in chunks {
-                store.client.sendAudioChunk(chunk)
+                client.sendAudioChunk(chunk)
                 Thread.sleep(forTimeInterval: 0.04)
             }
-            store.client.sendAudioStop()
+            client.sendAudioStop()
             DispatchQueue.main.async {
                 isRunning = false
                 responseLog += "\n\n已发完 \(chunks.count) 分片并发送 audio_stop，等待 PC 端返回 result。"

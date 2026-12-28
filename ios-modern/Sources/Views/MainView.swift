@@ -10,44 +10,46 @@ struct MainView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 12) {
-                if store.settings.debugModeEnabled && store.settings.showTelemetryStrip {
-                    TelemetryStripView()
+                // Top Zone: telemetry + clean 2-row status header
+                VStack(spacing: 8) {
+                    if store.settings.debugModeEnabled && store.settings.showTelemetryStrip {
+                        TelemetryStripView()
+                    }
+                    StatusHeaderView()
                 }
 
-                StatusHeaderView()
-
+                // Reading Zone: expands naturally to fill upper screen above the thumb zone
                 HistoryCardView()
+                    .frame(minHeight: 120)
 
-                Picker("模式", selection: $selectedTab) {
-                    Text("编辑台").tag(0)
-                    Text("短语板").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: selectedTab) { _ in
-                    HapticsManager.shared.select()
-                }
+                // Thumb Control Zone: anchored ergonomically near the bottom
+                VStack(spacing: 12) {
+                    Picker("模式", selection: $selectedTab) {
+                        Text("编辑台").tag(0)
+                        Text("短语板").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: selectedTab) { _ in
+                        HapticsManager.shared.select()
+                    }
 
-                ScrollView(showsIndicators: false) {
                     if selectedTab == 0 {
                         EditingDeskView()
-                            .padding(.top, 2)
                     } else {
                         PhraseDeckView()
-                            .padding(.top, 2)
                     }
+
+                    HoldToTalkBar()
+                        .padding(.top, 2)
                 }
-
-                Spacer(minLength: 4)
-
-                HoldToTalkBar()
             }
             .padding(.horizontal, 14)
             .padding(.top, 8)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
 
             if let toast = store.toast {
                 toastBanner(toast)
-                    .padding(.top, 64)
+                    .padding(.top, 92)
                     .padding(.horizontal, 24)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(10)
@@ -64,10 +66,10 @@ struct MainView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
-                    .background(.ultraThinMaterial)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
                     .clipShape(Capsule())
-                    .shadow(color: Color.black.opacity(0.12), radius: 10, y: 4)
-                    .padding(.bottom, 110)
+                    .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
+                    .padding(.bottom, 118)
                 }
                 .zIndex(9)
             }
@@ -171,7 +173,7 @@ struct MainView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
         .clipShape(Capsule())
         .overlay(
             Capsule()

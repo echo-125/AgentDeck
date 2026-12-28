@@ -6,15 +6,15 @@ struct PhraseDeckView: View {
     @State private var isCreating = false
 
     private let columns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 9),
+        GridItem(.flexible(), spacing: 9),
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("点击直发电脑 · 长按编辑")
-                    .font(.caption)
+                Text("点击直发 · 长按编辑")
+                    .font(.system(size: 11))
                     .foregroundColor(.secondary)
                 Spacer()
                 Button {
@@ -32,11 +32,15 @@ struct PhraseDeckView: View {
                 .buttonStyle(.plain)
             }
 
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(store.phrases) { phrase in
-                    phraseCard(phrase)
+            ScrollView(showsIndicators: false) {
+                LazyVGrid(columns: columns, spacing: 9) {
+                    ForEach(store.phrases) { phrase in
+                        phraseCard(phrase)
+                    }
                 }
+                .padding(.vertical, 1)
             }
+            .frame(height: 168)
         }
         .sheet(item: $editingPhrase) { phrase in
             PhraseEditorSheet(phrase: phrase, isNew: isCreating) { saved in
@@ -51,10 +55,10 @@ struct PhraseDeckView: View {
         Button {
             store.sendPhrase(phrase)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Image(systemName: phrase.symbolName)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(phrase.kind == .key ? .orange : .accentColor)
                     Spacer()
                     if phrase.kind == .text && phrase.sendEnter {
@@ -71,8 +75,7 @@ struct PhraseDeckView: View {
                 Text(phrase.title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .lineLimit(1)
 
                 if phrase.kind == .text && phrase.content != phrase.title {
                     Text(phrase.content)
@@ -81,14 +84,15 @@ struct PhraseDeckView: View {
                         .lineLimit(1)
                 }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+            .padding(11)
+            .frame(maxWidth: .infinity, minHeight: 68, alignment: .topLeading)
             .background(Color(UIColor.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
             )
+            .shadow(color: Color.black.opacity(0.035), radius: 3, y: 1)
         }
         .buttonStyle(.plain)
         .contextMenu {

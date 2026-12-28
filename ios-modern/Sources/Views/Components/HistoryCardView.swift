@@ -3,12 +3,23 @@ import SwiftUI
 struct HistoryCardView: View {
     @EnvironmentObject private var store: AppStore
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("最近记录")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    Text("最近记录")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
                 Spacer()
                 if !store.history.isEmpty {
                     Button {
@@ -16,7 +27,7 @@ struct HistoryCardView: View {
                         store.showHistorySheet = true
                     } label: {
                         HStack(spacing: 3) {
-                            Text("展开 (\(store.history.count))")
+                            Text("全部 (\(store.history.count))")
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 10, weight: .semibold))
                         }
@@ -26,57 +37,103 @@ struct HistoryCardView: View {
                     .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            Divider()
+                .padding(.horizontal, 14)
+                .opacity(0.6)
 
             if store.history.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform")
-                        .font(.caption)
-                        .foregroundColor(.secondary.opacity(0.6))
-                    Text("按住底部说话，或点击下方功能发送内容")
-                        .font(.caption)
+                VStack(spacing: 8) {
+                    Spacer(minLength: 8)
+                    Image(systemName: "waveform.circle")
+                        .font(.system(size: 32, weight: .light))
+                        .foregroundColor(.secondary.opacity(0.35))
+                    Text("按住底部按钮开始说话")
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundColor(.secondary)
+                    Text("识别结果会实时显示在这里，轻点即可复制")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary.opacity(0.75))
+                    Spacer(minLength: 8)
                 }
-                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 16)
             } else {
-                ForEach(store.history.prefix(2)) { item in
-                    Button {
-                        store.copyToClipboard(item.displayText, label: "已复制")
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: item.symbolName)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(item.ok ? .accentColor : .orange)
-                                .frame(width: 16)
-                            Text(item.displayText)
-                                .font(.system(size: 13))
-                                .foregroundColor(.primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if item.kind == .image {
-                                Text(item.pasted ? "已贴" : "剪贴板")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundColor(.secondary)
-                            } else if item.ms > 0 {
-                                Text("\(item.ms)ms")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(.secondary)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        ForEach(Array(store.history.prefix(6).enumerated()), id: \.element.id) { index, item in
+                            Button {
+                                store.copyToClipboard(item.displayText, label: "已复制")
+                            } label: {
+                                HStack(alignment: .center, spacing: 10) {
+                                    Image(systemName: item.symbolName)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(item.ok ? (index == 0 ? .accentColor : .secondary) : .orange)
+                                        .frame(width: 24, height: 24)
+                                        .background(
+                                            (item.ok ? (index == 0 ? Color.accentColor : Color.secondary) : Color.orange)
+                                                .opacity(0.1)
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.displayText)
+                                            .font(.system(size: index == 0 ? 15 : 14, weight: index == 0 ? .medium : .regular))
+                                            .foregroundColor(index == 0 ? .primary : .primary.opacity(0.82))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+
+                                        HStack(spacing: 8) {
+                                            Text(Self.timeFormatter.string(from: item.timestamp))
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(.secondary)
+                                            if item.kind == .image {
+                                                Text(item.pasted ? "已贴到输入区" : "已存剪贴板")
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .foregroundColor(.secondary)
+                                            } else if item.ms > 0 {
+                                                Text("\(item.ms) ms")
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary.opacity(0.45))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if index < min(store.history.count, 6) - 1 {
+                                Divider()
+                                    .padding(.leading, 48)
+                                    .padding(.trailing, 14)
+                                    .opacity(0.5)
                             }
                         }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 4)
                 }
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
         )
+        .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
     }
 }
 

@@ -5,7 +5,6 @@ struct HoldToTalkBar: View {
 
     @State private var didLockDuringGesture = false
     @State private var hasTriggeredStart = false
-    @State private var dragTranslation: CGSize = .zero
 
     private let cancelThresholdY: CGFloat = -64
     private let lockThresholdX: CGFloat = 78
@@ -27,14 +26,13 @@ struct HoldToTalkBar: View {
             if phase == .idle {
                 didLockDuringGesture = false
                 hasTriggeredStart = false
-                dragTranslation = .zero
             }
         }
     }
 
     private var floatingGestureHint: some View {
         let isCancel = (store.recordingPhase == .cancelArmed)
-        return HStack(spacing: 14) {
+        return HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Image(systemName: isCancel ? "trash.fill" : "arrow.up")
                     .font(.system(size: 13, weight: .bold))
@@ -46,7 +44,7 @@ struct HoldToTalkBar: View {
             .padding(.vertical, 8)
             .background(isCancel ? Color.red : Color(UIColor.secondarySystemGroupedBackground))
             .clipShape(Capsule())
-            .shadow(color: isCancel ? Color.red.opacity(0.35) : Color.clear, radius: 8, y: 3)
+            .shadow(color: isCancel ? Color.red.opacity(0.35) : Color.black.opacity(0.06), radius: 8, y: 3)
 
             if !isCancel {
                 HStack(spacing: 6) {
@@ -60,6 +58,7 @@ struct HoldToTalkBar: View {
                 .padding(.vertical, 8)
                 .background(Color(UIColor.secondarySystemGroupedBackground))
                 .clipShape(Capsule())
+                .shadow(color: Color.black.opacity(0.06), radius: 6, y: 2)
             }
         }
     }
@@ -68,13 +67,21 @@ struct HoldToTalkBar: View {
         let isActive = (store.recordingPhase == .holding || store.recordingPhase == .cancelArmed)
         let isCancel = (store.recordingPhase == .cancelArmed)
         let isProcessing = (store.recordingPhase == .processing)
+        let isConnected = store.connectionStatus.isConnected
 
         return ZStack {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(backgroundColor(isActive: isActive, isCancel: isCancel, isProcessing: isProcessing))
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(buttonFill(isActive: isActive, isCancel: isCancel, isProcessing: isProcessing, isConnected: isConnected))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(Color.primary.opacity(isActive ? 0.0 : 0.08), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(isConnected && !isProcessing ? Color.clear : Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+                .shadow(
+                    color: isCancel
+                        ? Color.red.opacity(0.32)
+                        : (isConnected && !isProcessing ? Color.accentColor.opacity(0.28) : Color.black.opacity(0.04)),
+                    radius: isActive ? 14 : 9,
+                    y: isActive ? 5 : 3
                 )
 
             if isActive {
@@ -85,13 +92,13 @@ struct HoldToTalkBar: View {
                         .frame(width: 48, alignment: .leading)
 
                     waveformCanvas(tint: .white)
-                        .frame(height: 30)
+                        .frame(height: 32)
 
                     Image(systemName: isCancel ? "xmark.circle.fill" : "waveform")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundColor(.white)
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 20)
             } else if isProcessing {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -99,25 +106,37 @@ struct HoldToTalkBar: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.primary)
                 }
+            } else if isConnected {
+                VStack(spacing: 4) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                        Text("按住说话")
+                            .font(.system(size: 19, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    Text("上滑取消 · 右滑锁定长录")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.76))
+                }
             } else {
-                HStack(spacing: 10) {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(store.connectionStatus.isConnected ? .accentColor : .secondary)
-                    Text(store.connectionStatus.isConnected ? "按住说话" : "连接电脑后可语音输入")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(store.connectionStatus.isConnected ? .primary : .secondary)
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.slash")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Text("连接电脑后可语音输入")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(.secondary)
                 }
             }
         }
-        .frame(height: 70)
+        .frame(height: 82)
         .scaleEffect(isActive ? 1.015 : 1.0)
         .animation(.easeOut(duration: 0.14), value: store.recordingPhase)
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    dragTranslation = value.translation
                     if !hasTriggeredStart && !didLockDuringGesture && store.recordingPhase == .idle {
                         hasTriggeredStart = true
                         store.beginHoldingRecording()
@@ -137,7 +156,6 @@ struct HoldToTalkBar: View {
                 .onEnded { _ in
                     defer {
                         hasTriggeredStart = false
-                        dragTranslation = .zero
                     }
                     if didLockDuringGesture {
                         didLockDuringGesture = false
@@ -169,8 +187,9 @@ struct HoldToTalkBar: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
+            .background(Color(UIColor.secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
 
             HStack(spacing: 12) {
                 Button {
@@ -183,9 +202,9 @@ struct HoldToTalkBar: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.red)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 54)
+                    .frame(height: 58)
                     .background(Color.red.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
@@ -199,9 +218,9 @@ struct HoldToTalkBar: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 54)
+                    .frame(height: 58)
                     .background(Color.accentColor)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
@@ -229,10 +248,16 @@ struct HoldToTalkBar: View {
         }
     }
 
-    private func backgroundColor(isActive: Bool, isCancel: Bool, isProcessing: Bool) -> Color {
+    private func buttonFill(
+        isActive: Bool,
+        isCancel: Bool,
+        isProcessing: Bool,
+        isConnected: Bool
+    ) -> Color {
         if isCancel { return .red }
         if isActive { return .accentColor }
         if isProcessing { return Color(UIColor.secondarySystemGroupedBackground) }
+        if isConnected { return .accentColor }
         return Color(UIColor.secondarySystemGroupedBackground)
     }
 
