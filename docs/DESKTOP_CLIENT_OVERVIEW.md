@@ -161,21 +161,32 @@ desktop-ime/src/
      - 两个多行编辑框：`initial_prompt` 热词提示框、术语修正规则框（每行一条）
      - 右下角：`应用参数`（立即写入 `config.toml`；启动期参数需「重启服务」后生效）
 
-### 4.2 置顶悬浮窗（`src/ui/overlay.rs`）
+### 4.2 常驻置顶迷你悬浮窗（`src/ui/mini_window.rs`）
+
+- **渲染与形态**：32-bit 预乘 ARGB DIB + `UpdateLayeredWindow`，零 WebView / GDI+ / GPU 开销。支持两种形态（96 DPI 基准，随显示器 DPI 缩放）：
+  - **胶囊（`pill`）**：`148×34`，显示状态指示与短文案。
+  - **悬浮球（`ball`）**：`44×44`，内置极简矢量麦克风图标与高对比状态外环。
+- **不抢焦点规则**：样式为 `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` 并响应 `WM_MOUSEACTIVATE -> MA_NOACTIVATE`。拖动与右键菜单均不调用 `SetForegroundWindow`；菜单弹出期间通过 `75 ms` 定时器检测 `#32768` 菜单外部点击并调用 `EndMenu()` 自动收起。
+- **拖动与吸附**：在当前显示器工作区内夹紧；距左右边缘 `14 px`（按 DPI 缩放）以内时自动吸附并留 `8 px` 边距，松手后通过 `MSG_MINI_POS` 持久化 `mini_window_x` / `mini_window_y`（首次默认停靠主屏工作区右下角，距边 `24 px`）。
+- **状态视图与反馈**：支持 `Stopped` / `Disconnected` / `Idle` / `Recording { level }` / `Processing` / `Delivered { preview }`（`1500 ms` 闪显）/ `Error { message }`（`2000 ms` 闪显）；悬停 Tooltip 展示完整状态摘要。
+- **交互与右键菜单**：左键双击切换主窗口显隐（`MINI_TOGGLE_MAIN`）。右键菜单依次为：`打开主窗口`、`切换为悬浮球` / `切换为胶囊`、`自动上屏`（勾选）、`上屏回车`（勾选）、`隐藏迷你窗`、`退出`。
+
+### 4.3 穿透式状态胶囊（`src/ui/overlay.rs`）
 
 - 尺寸 `220×38`（随 DPI 缩放），透明度 `232`，定位在**鼠标当前所在显示器**的工作区底部居中（距底 `72 px`）。
 - 样式：`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（不抢焦点、鼠标可穿透、不占任务栏）。
+- 仅在 `overlay_enabled = true && mini_window_enabled = false` 时启用，避免与常驻迷你悬浮窗重叠。
 - 4 种视图：
   - `Hidden`：空闲或禁用时 `SW_HIDE`。
   - `Recording { level }`：深色圆角胶囊 + `"录音中"` + 绿色动态音量条（平方根映射）。
   - `Processing`：`"识别中…"` 暖色提示。
   - `Error(msg)`：红底截断提示（最多 18 字符加省略号），持续 `1500 ms` 后由主窗口 `700 ms` 定时器自动隐藏。
 
-### 4.3 系统托盘（`src/win/tray.rs`）
+### 4.4 系统托盘（`src/win/tray.rs`）
 
-- 点击主窗口关闭按钮（`WM_CLOSE`）只是隐藏到托盘；只有托盘菜单点「退出」才会彻底停止网络服务与 ASR 子进程并退出。
+- 点击主窗口关闭按钮（`WM_CLOSE`）只是隐藏到托盘；只有托盘菜单（或迷你窗菜单）点「退出」才会彻底停止网络服务与 ASR 子进程并退出。
 - 左键单击/双击：恢复并置前主窗口；鼠标悬停忽略。
-- 右键菜单：`打开主窗口` / `自动上屏`（勾选切换）/ `启动 ASR 服务` 或 `停止 ASR 服务` / `退出`。
+- 右键菜单：`打开主窗口` / `自动上屏`（勾选切换）/ `显示迷你悬浮窗`（勾选切换）/ `启动 ASR 服务` 或 `停止 ASR 服务` / `退出`。
 
 ---
 

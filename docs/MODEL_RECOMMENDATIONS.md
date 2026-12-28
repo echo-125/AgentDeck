@@ -6,9 +6,9 @@
 
 ---
 
-## 1. 可直接用于当前 AgentDeck 的模型（`whisper.cpp` GGML）
+## 1. 默认后端可用模型（`whisper.cpp` GGML）
 
-`AgentDeck` 目前后端使用 `whisper-server.exe`，**仅直接支持 `ggml-*.bin` 格式的 Whisper 模型**。
+`AgentDeck` 默认后端使用 `whisper-server.exe`（支持 `ggml-*.bin`），同时已支持可选 `llama-server.exe` 后端（支持 `Qwen3-ASR` `.gguf` + 自动配对 `mmproj*.gguf`，详见第 3 节）。
 
 | 优先级 / 场景 | 模型文件名 | 约大小 | 特点与建议 |
 | :--- | :--- | :---: | :--- |
@@ -84,17 +84,17 @@ curl.exe -L -C - -o "E:\LlamaModels\models\ggml-large-v3-q5_0.bin" `
 | 中文方言 / 口音 | 一般 | 较强 | **非常强（22 种方言）** |
 | 抗幻觉 / 噪声鲁棒性 | 中等（偶发重复/空静音幻觉） | 较强 | **很强** |
 | 8 GB 显存友好度 | **极佳（~0.6–1.6 GB）** | **极佳（~1–3 GB）** | 量化版舒适，BF16 偏紧 |
-| 现成 `AgentDeck` 兼容性 | **开箱即用（`whisper-server`）** | 需接 `llama-server` / `sherpa-onnx` | 需接 `llama-server` / `sherpa-onnx` |
+| 现成 `AgentDeck` 兼容性 | **开箱即用（`whisper-server`）** | **已接入（`llama-server`，0.6B-Q8_0 已实测）** | **已接入（`llama-server`，需量化 + `mmproj`）** |
 
-### 本地 Windows CUDA 运行方式（与 AgentDeck 后续对接思路）
-- **路线 A（最契合 AgentDeck）：`llama.cpp`（`llama-server` CUDA）**
+### 本地 Windows CUDA 运行方式（后端路线说明）
+- **路线 A（已采用）：`llama.cpp`（`llama-server` CUDA）**
   - 使用 `qwen3-asr-*.gguf` + 对应 `mmproj-qwen3-asr.gguf`，参数 `-ngl 99` 全卸载到 GPU。
-  - 提供 OpenAI 兼容接口 `POST /v1/audio/transcriptions`，`AgentDeck` 只需在 `asr.rs` / `engine.rs` 增加一个 `llama-server` 后端选项即可无缝共存（不增加任何 Rust 依赖）。
+  - 提供 OpenAI 兼容接口 `POST /v1/audio/transcriptions`，已接入 `asr.rs` / `engine.rs` 并与 `whisper-server` 共存，可在「模型管理」随时切换（零新增 Rust 依赖）。
 - **路线 B：`sherpa-onnx`（ONNX Runtime CUDA）**
   - 支持 INT8/FP32 ONNX 图，适合嵌入式/独立库集成。
 - **路线 C：`qwen3-asr-rs`（Rust + Candle CUDA）**
   - 纯 Rust 调用，但会显著增大二进制体积并引入较多编译依赖，不如外部进程 `llama-server` 符合 AgentDeck 极简低内存定位。
 
 ### 建议策略
-1. **当下立即可用**：先下载 `ggml-large-v3-turbo-q8_0.bin` 或 `ggml-large-v3-q5_0.bin`，在现有 `whisper-server` 上直接对比效果。
-2. **进阶升级方向**：如果你经常说**中文方言、长句或重度中英编程混说**，且想摆脱 Whisper 偶发幻觉，后续可以给 AgentDeck 加一个 **`llama-server`（Qwen3-ASR）可选后端**，用 **`Qwen3-ASR-1.7B` 量化版** 或 **`Qwen3-ASR-0.6B`** 跑在你的 RTX 3070 上。
+1. **日常极速短句**：默认使用 `whisper-server` + `ggml-large-v3-turbo-q5_0.bin`，也可下载 `ggml-large-v3-turbo-q8_0.bin` 或 `ggml-large-v3-q5_0.bin` 直接对比效果。
+2. **方言 / 长句 / 抗幻觉场景**：在「模型管理」切换至 `llama-server` 后端，搭配 **`Qwen3-ASR-0.6B-Q8_0.gguf`** 或 **`Qwen3-ASR-1.7B` 量化版**（+ 同目录 `mmproj*.gguf`）使用。

@@ -3,7 +3,7 @@
 iPhone 4s / iOS 6.1.3 / armv7 的原生语音采集端，配合同仓库的 `desktop-ime` 使用。
 录音走局域网 TCP 送到 PC，PC 识别后直接打进当前光标位置。
 
-- `ios6-app/` — 正式 App（`com.he2000.agentdeck`）
+- `ios6-app/` — 正式 App（`com.he2000.agentdeck`），支持 4 套异构布局皮肤（经典拟物 / 工业随身听 / 赛博战术台 / 极光光球）、CoreGraphics 矢量居中微键（`⌫` / `↵` / `，` / `。` / `↻`）、2 行可展开最近识别浮层（30 条，点按复制）、跟手上滑取消动效 HUD、精准短脉冲震动与合成 PCM 音效，以及含实时连接横幅与诊断工具的 6 分组设置页。
 - `ios6-tweak/` — SpringBoard Home 键桥接（`com.he2000.agentdeck.tweak`）
 - `ios6-tweak/cli/` — `ad_notify`，真机自检用的 Darwin 通知工具（测试工具，不随包发布）
 
@@ -84,11 +84,11 @@ App 日志应依次出现 `recorderDidStart` → `pcm chunk #N` → `recorderDid
 
 Debug 构建的深链：`agentdeck://`（主界面）、`settings`、`capture`（截图到
 `/var/mobile/agentdeck_screenshot.png`）、`rec`（直接开始录音）、`mode0|1|2`、
-`nohaptic`。Release 包只保留普通打开与 `settings`，不会自动截图。
+`nohaptic`、`cancelhud`、`theme_<id>`、`settings_mid`、`settings_bot`。Release 包只保留普通打开与 `settings`，不会自动截图。
 
 ## 已知限制
 
-- **麦克风灵敏度**：iPhone 4s 内置麦在安静房间里峰值只有 0.15 左右，whisper 会判成“静音或过短”。正常说话（靠近手机）没问题；环境太静时属预期行为。
-- **PC 重启后重连**：Tweak 侧无状态；App 侧靠 8 秒 PING + 22 秒无数据判定断链，然后按 1s/3s 退避无限重连。重连先发 HELLO，旧连接上未发送的 PCM 不会带入新会话。
+- **麦克风灵敏度**：iPhone 4s 内置麦在安静房间里峰值只有 0.15 左右，whisper 会判成“静音或过短”。正常说话（靠近手机）没问题；环境太静时属预期行为。可在设置页调整软件增益（`0..+15 dB`）或切换 `AVAudioSession` 模式。
+- **PC 重启后重连**：Tweak 侧无状态；App 侧靠 8 秒 PING + 22 秒无数据判定断链（握手超时 5 秒），按 1s/3s 退避自动重连；默认连续失败 10 次后进入 `ADNetStateStopped` 休眠，点击连接状态胶囊或设置页「重连」恢复（`maxAutoRetries = 0` 时为无限重试）。重连先发 HELLO，旧连接上未发送的 PCM 不会带入新会话。
 - **录音收尾**：手动松开、录满 60 秒、音频中断和路由丢失都走同一个收尾入口，每次已发送的 `AUDIO_START` 只对应一次 `AUDIO_STOP`。
 - **iOS 6 的 `NSUserDefaults` 没有 `initWithSuiteName:`**（那是 iOS 7 的 API）。App 和 Tweak 直接读写同一个 plist 文件。

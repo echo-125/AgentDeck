@@ -1,7 +1,7 @@
 # AgentDeck v1 — 正式版桌面语音输入法
 
-Rust + 原生 Win32 GUI（`windows-rs`）+ 系统托盘。单可执行文件，不依赖 Web 后台。
-ASR 模型跑在独立的 `whisper-server.exe` 进程里，所以本体的常驻内存保持在个位数 MB。
+Rust + 原生 Win32 GUI（`windows-rs`）+ 常驻不抢焦点迷你悬浮窗 + 系统托盘。单可执行文件，不依赖 Web 后台。
+ASR 模型跑在独立的 `whisper-server.exe`（默认）或 `llama-server.exe`（可选，Qwen3-ASR GGUF + `mmproj*.gguf`）进程里，所以本体的常驻内存保持在个位数 MB。完整架构与配置说明见 [docs/DESKTOP_CLIENT_OVERVIEW.md](../docs/DESKTOP_CLIENT_OVERVIEW.md)。
 
 ## 快速开始
 
@@ -27,8 +27,7 @@ cargo build --release
    状态栏会显示 `已上屏 → notepad.exe (Ctrl+V)，剪贴板已还原`。
 4. **验证剪贴板无痕**：上屏前先复制一段文字，上屏后按 `Ctrl+V`，应粘回原来那段。
 5. **切换上屏模式**：点右上角 `自动上屏: 开` 变 `关`，此后只转写不投递。
-6. **托盘**：点窗口右上角 `×` 只是隐藏到托盘；右键托盘图标可打开主窗口 / 切换自动上屏 /
-   启停 ASR 服务 / 退出。
+6. **托盘与迷你悬浮窗**：点窗口右上角 `×` 只是隐藏到托盘；右键托盘图标可打开主窗口 / 切换自动上屏 / 显示迷你悬浮窗 / 启停 ASR 服务 / 退出。常驻置顶迷你窗（胶囊 `148×34` / 悬浮球 `44×44`）不抢焦点，支持拖动吸附、双击显隐主窗口与右键快捷切换。
 7. **手机接入**：在「监控与记录」页看到 `监听 192.168.1.100:7801`，把该地址和端口填进
    iOS App。手机一连接，设备列表会出现 `iPhone 4s [ios6] ... v2`。
 
@@ -40,8 +39,9 @@ pwsh -File scripts/send-wav.ps1 -Wav desktop-ime/tests/fixtures/zh-test.wav
 
 ## 协议
 
-`proto/voice-device-v2.md`。v2 在 v1 的 5 字节帧上只加了可选的 `HELLO` / `HELLO_ACK`
-（`0x07` / `0x08`），**v1 客户端不握手也能照常推流**。
+`proto/voice-device-v2.md`。v2 在 v1 的 5 字节帧上增加了可选的 `HELLO` / `HELLO_ACK`
+（`0x07` / `0x08`）以及远程按键扩展 `KEY_ACTION`（`0x09`：`backspace` / `enter` / `comma` / `period`，
+标点走 `KEYEVENTF_UNICODE` 零剪贴板直输）。**v1 客户端不握手也能照常推流**。
 
 ## 实测数据（本机 RTX 3070 Laptop）
 
@@ -84,12 +84,14 @@ pwsh -File scripts/send-wav.ps1 -Wav desktop-ime/tests/fixtures/zh-test.wav
 | `src/protocol.rs` | v2 帧编解码 |
 | `src/net.rs` | TCP 接入、设备会话表、适配器枚举 |
 | `src/audio.rs` | WAV 封装 + 能量门限 / 裁剪 / 归一化 |
-| `src/asr.rs` | `AsrEngine` trait + whisper HTTP 后端 |
-| `src/engine.rs` | 模型发现、启停、导入、显存查询 |
+| `src/asr.rs` | `AsrEngine` trait + `whisper-server` / `llama-server` 双后端 |
+| `src/correct.rs` | 术语替换、`rules.txt` 热加载、`pinyin.txt` 模糊拼音修正、短句去尾标点 |
+| `src/engine.rs` | 模型发现、`mmproj` 自动配对、启停、导入、显存查询 |
 | `src/pipeline.rs` | 预处理 → ASR → 术语修正 → 上屏 |
-| `src/win/inject.rs` | 剪贴板无痕上屏 |
+| `src/win/inject.rs` | 5 重安全守卫、全格式剪贴板保护、Unicode 直输与远程按键 |
 | `src/win/job.rs` | 子进程生命周期绑定 |
-| `src/ui/` | Win32 窗口、布局、三个 Tab |
+| `src/win/log.rs` / `mem.rs` | 1 MiB 滚动日志与 30 s 工作集裁剪 |
+| `src/ui/` | 主窗口（三 Tab）、迷你悬浮窗（`mini_window.rs`）、穿透胶囊（`overlay.rs`） |
 | `tests/` | 注入 e2e、协议 e2e、真实模型链路 |
 
 ## 测试
