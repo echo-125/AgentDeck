@@ -47,8 +47,14 @@ pub struct DeviceSession {
     pub connection_id: ConnectionId,
     pub device_id: String,
     pub device_name: String,
+    /// Coarse device category reported in `HELLO.device_type` (e.g. `ios`/`android`/`web`/`mcu`/`bridge`).
+    pub device_type: String,
     pub platform: String,
     pub trigger_mode: String,
+    /// Capabilities advertised by the client during `HELLO`.
+    pub capabilities: Vec<String>,
+    /// Wire transport: `"tcp"`, `"ws"`, or `"http"`.
+    pub transport: String,
     pub remote: String,
     pub connected_at: Instant,
     pub last_seen: Instant,
@@ -62,6 +68,10 @@ pub struct DeviceSession {
 }
 
 impl DeviceSession {
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
+
     pub fn platform_label(&self) -> &str {
         if self.platform.is_empty() {
             "unknown"
@@ -99,6 +109,20 @@ pub struct LevelState {
     /// Short human label for the monitor tab, e.g. "录音中 / 推理中 / 空闲".
     pub phase: String,
 }
+
+/// Snapshot broadcast via `SERVER_STATE` (`0x0C`), WebSocket `server_state`,
+/// `HELLO_ACK`, `CONTROL`, and `GET /api/v1/status`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ServerStateSnapshot {
+    pub engine_ready: bool,
+    pub model: String,
+    pub phase: String,
+    pub auto_inject: bool,
+    pub auto_enter: bool,
+    pub active_devices: usize,
+}
+
+type StateBroadcaster = Arc<dyn Fn() + Send + Sync>;
 
 /// Runtime knobs the tray and the toolbar both toggle.
 #[derive(Debug)]
@@ -174,6 +198,9 @@ pub struct AppState {
     /// Coalesces `Notify::Level` so bursty PCM packets cannot flood the UI
     /// message queue and delay `AUDIO_STOP` / overlay teardown.
     level_notify_pending: AtomicBool,
+    /// Optional hook installed by `AudioServer` to broadcast `SERVER_STATE`
+    /// changes to `state_sync`-capable TCP/WS clients.
+    state_broadcaster: Mutex<Option<StateBroadcaster>>,
     /// Set once the window exists so workers can post to it.
     pub hwnd: AtomicU64,
     pub started_at: Instant,
@@ -196,9 +223,48 @@ impl AppState {
             config_error: Mutex::new(config_error),
             pending_asr: AtomicUsize::new(0),
             level_notify_pending: AtomicBool::new(false),
+            state_broadcaster: Mutex::new(None),
             hwnd: AtomicU64::new(0),
             started_at: Instant::now(),
         })
+    }
+
+    pub fn set_state_broadcaster(&self, cb: Option<StateBroadcaster>) {
+        *self
+            .state_broadcaster
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    /// Invokes the registered `SERVER_STATE` broadcaster without holding any
+    /// internal lock so subscribers can freely snapshot state.
+    pub fn notify_state_changed(&self) {
+        let cb = self
+            .state_broadcaster
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub fn server_state_snapshot(&self) -> ServerStateSnapshot {
+        let eng = self.engine.status();
+        let dev = self.device_snapshot();
+        let phase = self.level().phase;
+        ServerStateSnapshot {
+            engine_ready: eng.running,
+            model: eng.model,
+            phase: if phase.is_empty() {
+                "空闲".to_string()
+            } else {
+                phase
+            },
+            auto_inject: self.toggles.auto_inject(),
+            auto_enter: self.toggles.auto_enter(),
+            active_devices: dev.active,
+        }
     }
 
     pub fn config(&self) -> Config {
@@ -375,10 +441,18 @@ impl AppState {
     }
 
     pub fn set_level(&self, rms: f32, phase: &str) {
-        let mut lv = self.level.lock().unwrap_or_else(|e| e.into_inner());
-        lv.rms = rms;
-        if !phase.is_empty() {
-            lv.phase = phase.to_string();
+        let phase_changed = {
+            let mut lv = self.level.lock().unwrap_or_else(|e| e.into_inner());
+            lv.rms = rms;
+            if !phase.is_empty() && lv.phase != phase {
+                lv.phase = phase.to_string();
+                true
+            } else {
+                false
+            }
+        };
+        if phase_changed {
+            self.notify_state_changed();
         }
     }
 
@@ -410,15 +484,26 @@ impl AppState {
         if recording > 0 {
             return;
         }
-        let mut lv = self.level.lock().unwrap_or_else(|e| e.into_inner());
-        if pending_asr > 0 {
-            if lv.phase == "录音中" {
+        let changed = {
+            let mut lv = self.level.lock().unwrap_or_else(|e| e.into_inner());
+            if pending_asr > 0 {
+                if lv.phase == "录音中" {
+                    lv.rms = 0.0;
+                    lv.phase = "推理中".to_string();
+                    true
+                } else {
+                    false
+                }
+            } else if lv.phase == "录音中" || lv.phase == "推理中" {
                 lv.rms = 0.0;
-                lv.phase = "推理中".to_string();
+                lv.phase = "空闲".to_string();
+                true
+            } else {
+                false
             }
-        } else if lv.phase == "录音中" || lv.phase == "推理中" {
-            lv.rms = 0.0;
-            lv.phase = "空闲".to_string();
+        };
+        if changed {
+            self.notify_state_changed();
         }
     }
 
@@ -507,6 +592,9 @@ impl AppState {
     /// High-frequency `Notify::Level` updates are coalesced so at most one is
     /// pending in the UI queue at a time.
     pub fn notify(&self, tag: Notify) {
+        if tag == Notify::Status || tag == Notify::Devices {
+            self.notify_state_changed();
+        }
         let raw = self.hwnd.load(Ordering::Acquire);
         if raw == 0 {
             return;
@@ -543,8 +631,11 @@ mod tests {
             connection_id: ConnectionId(1),
             device_id: id.into(),
             device_name: format!("dev-{id}"),
+            device_type: "ios".into(),
             platform: "ios6".into(),
             trigger_mode: "hold".into(),
+            capabilities: Vec::new(),
+            transport: "tcp".into(),
             remote: "192.168.1.101".into(),
             connected_at: now,
             last_seen: now,

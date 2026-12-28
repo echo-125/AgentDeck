@@ -33,9 +33,12 @@ fn make_asr_engine(status: &EngineStatus) -> Box<dyn AsrEngine> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub record_id: u64,
+    pub raw: String,
     pub text: String,
     pub elapsed_ms: i64,
     pub skipped: bool,
+    pub injected: bool,
+    pub summary: String,
     pub reason: String,
 }
 
@@ -56,9 +59,18 @@ impl Pipeline {
     pub fn run(&self, pcm: &[u8], rate: u32, channels: u16, source: &str, origin: &str) -> Outcome {
         let cfg = self.state.config();
         let gate = cfg.asr.gate();
-        let pre = audio::preprocess(pcm, rate, channels, 16, gate);
+        // Normalize any heterogeneous hardware stream (8..48 kHz, 1..2 ch) into
+        // 16 kHz mono 16-bit LE before VAD and ASR.
+        let normalized_owned;
+        let (norm_pcm, norm_rate, norm_ch) = if rate != audio::TARGET_SAMPLE_RATE || channels != 1 {
+            normalized_owned = audio::to_mono_16k(pcm, rate, channels);
+            (normalized_owned.as_slice(), audio::TARGET_SAMPLE_RATE, 1u16)
+        } else {
+            (pcm, rate, channels)
+        };
+        let pre = audio::preprocess(norm_pcm, norm_rate, norm_ch, 16, gate);
         let audio_ms = if pre.skipped {
-            audio::pcm_duration_ms(pcm.len(), rate, channels, 16)
+            audio::pcm_duration_ms(norm_pcm.len(), norm_rate, norm_ch, 16)
         } else {
             pre.stats.trimmed_ms
         };
@@ -69,9 +81,12 @@ impl Pipeline {
             self.state.notify(Notify::Status);
             return Outcome {
                 record_id: 0,
+                raw: String::new(),
                 text: String::new(),
                 elapsed_ms: 0,
                 skipped: true,
+                injected: false,
+                summary: pre.reason.to_string(),
                 reason: pre.reason.to_string(),
             };
         }
@@ -79,7 +94,7 @@ impl Pipeline {
         self.state.set_level_if_not_recording(pre.stats.rms, "推理中");
         self.state.notify(Notify::Status);
 
-        let wav_bytes = audio::pcm_to_wav(&pre.pcm, rate, channels, 16);
+        let wav_bytes = audio::pcm_to_wav(&pre.pcm, norm_rate, norm_ch, 16);
         if cfg.save_last_wav {
             let last_wav = crate::config::Config::base_dir().join("last.wav");
             if let Err(e) = std::fs::write(&last_wav, &wav_bytes) {
@@ -136,19 +151,23 @@ impl Pipeline {
             err: err.clone(),
             elapsed_ms,
             audio_ms,
-            rate,
-            channels,
+            rate: norm_rate,
+            channels: norm_ch,
             pcm: pre.pcm.clone(),
         });
 
+        let mut injected = false;
+        let summary;
         if !err.is_empty() {
             crate::win::log::warn(&format!("识别失败: {err}"));
             self.state.set_level_if_not_recording(0.0, "出错");
+            summary = short_asr_error(&err);
             self.state
-                .record_inject_event(false, true, short_asr_error(&err), err.clone(), "");
+                .record_inject_event(false, true, summary.clone(), err.clone(), "");
         } else if text.trim().is_empty() {
             self.state.set_idle_if_quiet();
-            self.state.set_last_inject("识别结果为空");
+            summary = "识别结果为空".to_string();
+            self.state.set_last_inject(summary.clone());
         } else if self.state.toggles.auto_inject() {
             let policy = crate::win::inject::InjectPolicy {
                 auto_enter: self.state.toggles.auto_enter(),
@@ -172,11 +191,14 @@ impl Pipeline {
             } else {
                 String::new()
             };
+            injected = report.delivered;
+            summary = full.clone();
             self.state
                 .record_inject_event(report.delivered, !report.delivered, short, full, preview);
             self.state.set_idle_if_quiet();
         } else {
             let full = format!("仅调试转写（未上屏）: {text}");
+            summary = full.clone();
             self.state.set_last_inject(full);
             self.state.set_idle_if_quiet();
         }
@@ -190,9 +212,12 @@ impl Pipeline {
 
         Outcome {
             record_id: id,
+            raw,
             text,
             elapsed_ms,
             skipped: false,
+            injected,
+            summary,
             reason: err,
         }
     }

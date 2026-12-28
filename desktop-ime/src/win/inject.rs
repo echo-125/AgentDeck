@@ -47,7 +47,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_V,
+    KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_V, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyImage, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
@@ -1007,12 +1008,18 @@ pub fn press_enter() -> bool {
     press_sequence(&[(VK_RETURN, false), (VK_RETURN, true)])
 }
 
-/// Sends a single remote key action (`backspace`, `enter`, `comma`, `period`)
-/// to the foreground window while enforcing the exact same
-/// own/shell/fullscreen/UIPI safety guards as text injection. Punctuation
-/// (`comma`/`period`) goes straight through `KEYEVENTF_UNICODE` without
-/// touching the clipboard. Returns a human-readable summary on success or a
-/// block/failure reason on error.
+const CTRL_Z_EVENTS: [(VIRTUAL_KEY, bool); 4] = [
+    (VK_CONTROL, false),
+    (VK_Z, false),
+    (VK_Z, true),
+    (VK_CONTROL, true),
+];
+
+/// Sends a single remote key action from the `KEY_ACTION` whitelist to the
+/// foreground window while enforcing the exact same own/shell/fullscreen/UIPI
+/// safety guards as text injection. Punctuation (`comma`/`period`) goes
+/// straight through `KEYEVENTF_UNICODE` without touching the clipboard.
+/// Modifier chords (`undo`) release held modifiers in reverse order on error.
 pub fn send_key_action(key: crate::protocol::KeyAction, repeat: u32) -> Result<String, String> {
     let count = repeat.clamp(1, crate::protocol::MAX_KEY_ACTION_REPEAT);
     let _tx = clipboard_mutex();
@@ -1059,10 +1066,36 @@ pub fn send_key_action(key: crate::protocol::KeyAction, repeat: u32) -> Result<S
         };
     }
 
+    if key == crate::protocol::KeyAction::Undo {
+        for i in 0..count {
+            if i > 0 && !target.still_foreground() {
+                return Err("前台窗口已变化，已中断远程按键".into());
+            }
+            if !press_sequence(&CTRL_Z_EVENTS) {
+                return Err(format!("远程按键 {} 注入失败（SendInput 被拒绝）", key.label()));
+            }
+        }
+        return if count == 1 {
+            Ok(format!("已发送按键 {} → {}", key.label(), app))
+        } else {
+            Ok(format!("已发送按键 {}×{} → {}", key.label(), count, app))
+        };
+    }
+
     let vk = match key {
         crate::protocol::KeyAction::Backspace => VK_BACK,
         crate::protocol::KeyAction::Enter => VK_RETURN,
-        crate::protocol::KeyAction::Comma | crate::protocol::KeyAction::Period => unreachable!(),
+        crate::protocol::KeyAction::Space => VK_SPACE,
+        crate::protocol::KeyAction::Tab => VK_TAB,
+        crate::protocol::KeyAction::Esc => VK_ESCAPE,
+        crate::protocol::KeyAction::Delete => VK_DELETE,
+        crate::protocol::KeyAction::Up => VK_UP,
+        crate::protocol::KeyAction::Down => VK_DOWN,
+        crate::protocol::KeyAction::Left => VK_LEFT,
+        crate::protocol::KeyAction::Right => VK_RIGHT,
+        crate::protocol::KeyAction::Comma
+        | crate::protocol::KeyAction::Period
+        | crate::protocol::KeyAction::Undo => unreachable!(),
     };
     for i in 0..count {
         if i > 0 && !target.still_foreground() {

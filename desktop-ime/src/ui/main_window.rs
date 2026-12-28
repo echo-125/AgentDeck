@@ -2548,12 +2548,14 @@ fn on_command(ui: &mut Ui, ctrl: i32, code: u32) {
             let next = !ui.state.toggles.auto_inject();
             ui.state.toggles.set_auto_inject(next);
             let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            ui.state.notify_state_changed();
             refresh_status(ui);
         }
         id::BTN_TOGGLE_ENTER if clicked => {
             let next = !ui.state.toggles.auto_enter();
             ui.state.toggles.set_auto_enter(next);
             let _ = ui.state.mutate_config(|c| c.auto_enter = next);
+            ui.state.notify_state_changed();
             refresh_status(ui);
         }
         id::MON_BTN_MIC if clicked => toggle_mic(ui),
@@ -3004,6 +3006,7 @@ fn on_tray_menu(ui: &mut Ui) {
             let next = !ui.state.toggles.auto_inject();
             ui.state.toggles.set_auto_inject(next);
             let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            ui.state.notify_state_changed();
             refresh_status(ui);
         }
         id::TRAY_TOGGLE_MINI => {
@@ -3041,12 +3044,14 @@ fn on_mini_command(ui: &mut Ui, cmd: i32) {
             let next = !ui.state.toggles.auto_inject();
             ui.state.toggles.set_auto_inject(next);
             let _ = ui.state.mutate_config(|c| c.auto_inject = next);
+            ui.state.notify_state_changed();
             refresh_status(ui);
         }
         id::MINI_TOGGLE_ENTER => {
             let next = !ui.state.toggles.auto_enter();
             ui.state.toggles.set_auto_enter(next);
             let _ = ui.state.mutate_config(|c| c.auto_enter = next);
+            ui.state.notify_state_changed();
             refresh_status(ui);
         }
         id::MINI_HIDE => {
@@ -3132,8 +3137,11 @@ mod tests {
             connection_id: ConnectionId(1),
             device_id: id.into(),
             device_name: name.into(),
+            device_type: "ios".into(),
             platform: "ios6".into(),
             trigger_mode: "hold".into(),
+            capabilities: Vec::new(),
+            transport: "tcp".into(),
             remote: "192.168.1.101".into(),
             connected_at: now,
             last_seen: now,

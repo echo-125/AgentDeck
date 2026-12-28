@@ -20,9 +20,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::audio;
 use crate::protocol::{
-    self, AudioStart, Frame, KeyActionRequest, FRAME_AUDIO_PCM, FRAME_AUDIO_START,
-    FRAME_AUDIO_STOP, FRAME_HELLO, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG, FRAME_RESULT,
+    self, AudioCodec, AudioStart, ControlOp, Frame, KeyAction, KeyActionRequest,
+    TextActionRequest, FRAME_AUDIO_CANCEL, FRAME_AUDIO_PCM, FRAME_AUDIO_START, FRAME_AUDIO_STOP,
+    FRAME_CONTROL, FRAME_HELLO, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG, FRAME_RESULT,
+    FRAME_SERVER_STATE, FRAME_TEXT_ACTION, MAX_AUDIO_CANCEL_BYTES, PROTO_MAJOR, PROTO_MINOR,
+    SERVER_CAPABILITIES, SERVER_NAME, SERVER_VERSION,
 };
 use crate::state::{AppState, ConnectionId, DeviceSession, Notify};
 
@@ -52,7 +56,7 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const WRITE_QUEUE_FRAMES: usize = 64;
 pub const WRITE_QUEUE_BYTES: usize = protocol::MAX_PAYLOAD + 64 * 1024;
 /// Minimum spacing between meter/overlay notifications during PCM streaming.
-const LEVEL_NOTIFY_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const LEVEL_NOTIFY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Tunable server limits. The defaults are the production values; tests use
 /// shorter deadlines where a 120 s wait would be impractical.
@@ -69,6 +73,9 @@ pub struct ServerLimits {
     pub max_hello_frame_bytes: usize,
     pub write_queue_frames: usize,
     pub write_queue_bytes: usize,
+    /// Optional HTTP/WS gateway port. `None` disables the gateway listener
+    /// (default for unit/TCP tests so parallel runs never collide on 7802).
+    pub gateway_port: Option<u16>,
 }
 
 impl Default for ServerLimits {
@@ -85,6 +92,7 @@ impl Default for ServerLimits {
             max_hello_frame_bytes: MAX_HELLO_FRAME_BYTES,
             write_queue_frames: WRITE_QUEUE_FRAMES,
             write_queue_bytes: WRITE_QUEUE_BYTES,
+            gateway_port: None,
         }
     }
 }
@@ -107,25 +115,33 @@ impl ServerLimits {
 }
 
 /// The subset of `HELLO` that survives into the device table. The rest of the
-/// frame (`sample_rate`, `channels`, `proto`, `app_version`) is parsed for
-/// diagnostics but the per-utterance `AUDIO_START` remains authoritative.
+/// frame (`sample_rate`, `channels`, `proto`, `app_version`, `client_version`)
+/// is parsed for diagnostics; per-utterance `AUDIO_START` remains authoritative.
 #[derive(Debug, Default)]
-struct Hello {
-    device_id: String,
-    device_name: String,
-    platform: String,
-    trigger_mode: String,
-    sample_rate: u32,
-    channels: u16,
-    proto: u32,
-    app_version: String,
+pub(crate) struct Hello {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: String,
+    pub platform: String,
+    pub trigger_mode: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub proto: u32,
+    pub app_version: String,
+    pub client_version: String,
+    pub capabilities: Vec<String>,
+    pub token: String,
 }
 
 impl Hello {
+    pub(crate) fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
+
     /// One line of `HELLO` diagnostics for the device list. Empty when the
     /// client never handshook.
     fn summary(&self) -> String {
-        if self.proto == 0 && self.app_version.is_empty() {
+        if self.proto == 0 && self.app_version.is_empty() && self.client_version.is_empty() {
             return String::new();
         }
         let mut parts = Vec::new();
@@ -135,15 +151,20 @@ impl Hello {
         if self.sample_rate > 0 {
             parts.push(format!("{}Hz/{}ch", self.sample_rate, self.channels.max(1)));
         }
-        if !self.app_version.is_empty() {
-            parts.push(format!("v{}", self.app_version));
+        let ver = if !self.client_version.is_empty() {
+            &self.client_version
+        } else {
+            &self.app_version
+        };
+        if !ver.is_empty() {
+            parts.push(format!("v{ver}"));
         }
         parts.join(" ")
     }
 }
 
 /// Trims and truncates to `max_bytes` bytes on a UTF-8 character boundary.
-fn clip(s: &str, max_bytes: usize) -> String {
+pub(crate) fn clip(s: &str, max_bytes: usize) -> String {
     let trimmed = s.trim();
     if trimmed.len() <= max_bytes {
         return trimmed.to_string();
@@ -155,13 +176,23 @@ fn clip(s: &str, max_bytes: usize) -> String {
     trimmed[..end].to_string()
 }
 
-fn parse_hello(payload: &[u8]) -> Hello {
+pub(crate) fn check_auth_token(expected: &str, provided: &str) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return true;
+    }
+    protocol::constant_time_eq(exp, provided.trim())
+}
+
+pub(crate) fn parse_hello(payload: &[u8]) -> Hello {
     #[derive(serde::Deserialize, Default)]
     struct Raw {
         #[serde(default)]
         device_id: String,
         #[serde(default)]
         device_name: String,
+        #[serde(default)]
+        device_type: String,
         #[serde(default)]
         platform: String,
         #[serde(default)]
@@ -174,6 +205,12 @@ fn parse_hello(payload: &[u8]) -> Hello {
         proto: u32,
         #[serde(default)]
         app_version: String,
+        #[serde(default)]
+        client_version: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        token: String,
     }
     if payload.is_empty() {
         return Hello::default();
@@ -181,40 +218,76 @@ fn parse_hello(payload: &[u8]) -> Hello {
     let Ok(raw) = serde_json::from_slice::<Raw>(payload) else {
         return Hello::default();
     };
+    let capabilities: Vec<String> = raw
+        .capabilities
+        .into_iter()
+        .take(32)
+        .map(|c| clip(&c, 64))
+        .filter(|c| !c.is_empty())
+        .collect();
     Hello {
         device_id: clip(&raw.device_id, 128),
         device_name: clip(&raw.device_name, 128),
+        device_type: clip(&raw.device_type, 64),
         platform: clip(&raw.platform, 128),
         trigger_mode: clip(&raw.trigger_mode, 128),
         sample_rate: raw.sample_rate,
         channels: raw.channels,
         proto: raw.proto,
         app_version: clip(&raw.app_version, 128),
+        client_version: clip(&raw.client_version, 64),
+        capabilities,
+        token: clip(&raw.token, 256),
     }
 }
 
-/// Builds the `HELLO_ACK` body. Always `ok: true`: an unrecognised device is
-/// still a usable device, and refusing one only makes the user debug blindly.
-fn hello_ack(session: &str) -> Vec<u8> {
+pub(crate) fn server_state_value(state: &AppState) -> serde_json::Value {
+    let snap = state.server_state_snapshot();
+    serde_json::json!({
+        "engine_ready": snap.engine_ready,
+        "model": snap.model,
+        "phase": snap.phase,
+        "auto_inject": snap.auto_inject,
+        "auto_enter": snap.auto_enter,
+        "active_devices": snap.active_devices,
+    })
+}
+
+pub(crate) fn hello_ack_value(shared: &ServerShared, session: &str) -> serde_json::Value {
+    let cfg = shared.state.config();
     serde_json::json!({
         "ok": true,
         "session": session,
-        "proto": 2,
-        "server": "AgentDeck IME",
+        "proto": PROTO_MAJOR,
+        "proto_minor": PROTO_MINOR,
+        "server": SERVER_NAME,
+        "server_version": SERVER_VERSION,
+        "capabilities": SERVER_CAPABILITIES,
+        "ws_port": shared.gateway_port(),
+        "auth_required": cfg.auth_required(),
+        "state": server_state_value(&shared.state),
     })
-    .to_string()
-    .into_bytes()
 }
 
-fn hello_ack_error(err: &str) -> Vec<u8> {
+/// Builds the `HELLO_ACK` body for TCP clients.
+fn hello_ack(shared: &ServerShared, session: &str) -> Vec<u8> {
+    hello_ack_value(shared, session).to_string().into_bytes()
+}
+
+pub(crate) fn hello_ack_error(err: &str, auth_required: bool) -> serde_json::Value {
     serde_json::json!({
         "ok": false,
         "err": err,
-        "proto": 2,
-        "server": "AgentDeck IME",
+        "proto": PROTO_MAJOR,
+        "proto_minor": PROTO_MINOR,
+        "server": SERVER_NAME,
+        "server_version": SERVER_VERSION,
+        "auth_required": auth_required,
     })
-    .to_string()
-    .into_bytes()
+}
+
+fn hello_ack_error_bytes(err: &str, auth_required: bool) -> Vec<u8> {
+    hello_ack_error(err, auth_required).to_string().into_bytes()
 }
 
 fn hello_too_large(payload_len: usize, limits: &ServerLimits) -> bool {
@@ -226,8 +299,10 @@ pub const DISCOVERY_MAGIC: &[u8] = b"AGENTDECK_DISCOVER_V1";
 
 pub struct AudioServer {
     port: u16,
+    gateway_port: Option<u16>,
     shared: Option<Arc<ServerShared>>,
     accept: Mutex<Option<JoinHandle<()>>>,
+    gateway: Mutex<Option<crate::gateway::GatewayHandle>>,
     discovery: Mutex<Option<JoinHandle<()>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stop_lock: Mutex<()>,
@@ -249,15 +324,24 @@ impl AudioServer {
         }
     }
 
-    /// Binds the listener and spawns the accept/ASR threads, returning a
-    /// diagnosable error (also written to `AppState::last_inject`) on failure.
+    /// Binds the listener (plus the HTTP/WS gateway when enabled in `config`)
+    /// and spawns the accept/ASR threads, returning a diagnosable error on failure.
     pub fn try_start(state: Arc<AppState>, port: u16) -> Result<AudioServer, String> {
-        Self::try_start_with(state, port, ServerLimits::default())
+        let cfg = state.config();
+        let limits = ServerLimits {
+            gateway_port: if cfg.gateway_enabled {
+                Some(cfg.gateway_port)
+            } else {
+                None
+            },
+            ..ServerLimits::default()
+        };
+        Self::try_start_with(state, port, limits)
     }
 
     /// Like [`AudioServer::try_start`] with explicit limits. Passing port `0`
     /// asks the OS for an ephemeral port; read it back with
-    /// [`AudioServer::port`].
+    /// [`AudioServer::port`] / [`AudioServer::gateway_port`].
     pub fn try_start_with(
         state: Arc<AppState>,
         port: u16,
@@ -274,17 +358,29 @@ impl AudioServer {
         };
         let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
         let limits = limits.sanitized();
+        let gateway_req = limits.gateway_port;
         let shared = Arc::new(ServerShared {
-            state,
+            state: state.clone(),
             jobs: JobQueue::new(limits.asr_queue_jobs),
             limits,
             running: AtomicBool::new(true),
             next_conn: AtomicU64::new(1),
             connections: Mutex::new(HashMap::new()),
             conn_threads: Mutex::new(HashMap::new()),
+            subscribers: Mutex::new(HashMap::new()),
+            last_broadcast_state: Mutex::new(String::new()),
+            gateway_port: Mutex::new(None),
             asr_active: AtomicUsize::new(0),
             asr_peak: AtomicUsize::new(0),
         });
+
+        // Use a weak pointer so AppState does not create an Arc cycle.
+        let weak_shared = Arc::downgrade(&shared);
+        state.set_state_broadcaster(Some(Arc::new(move || {
+            if let Some(s) = weak_shared.upgrade() {
+                s.broadcast_state();
+            }
+        })));
 
         let mut workers = Vec::new();
         for index in 0..shared.limits.asr_workers {
@@ -295,6 +391,7 @@ impl AudioServer {
             {
                 Ok(handle) => workers.push(handle),
                 Err(e) => {
+                    shared.state.set_state_broadcaster(None);
                     shared.running.store(false, Ordering::Release);
                     shared.jobs.shutdown();
                     for handle in workers {
@@ -315,6 +412,7 @@ impl AudioServer {
         {
             Ok(handle) => handle,
             Err(e) => {
+                shared.state.set_state_broadcaster(None);
                 shared.running.store(false, Ordering::Release);
                 shared.jobs.shutdown();
                 for handle in workers {
@@ -327,6 +425,24 @@ impl AudioServer {
             }
         };
 
+        let gateway_handle = if let Some(gw_port) = gateway_req {
+            match crate::gateway::GatewayHandle::start(shared.clone(), gw_port) {
+                Ok(gw) => {
+                    crate::win::log::info(&format!("HTTP/WS 网关已监听 0.0.0.0:{}", gw.port));
+                    Some(gw)
+                }
+                Err(e) => {
+                    crate::win::log::warn(&format!("{e}（TCP 监听仍继续运行）"));
+                    shared.state.set_last_inject(e);
+                    shared.state.notify(Notify::Status);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let actual_gw_port = gateway_handle.as_ref().map(|g| g.port);
+
         let discovery_handle = match UdpSocket::bind(("0.0.0.0", actual_port)) {
             Ok(sock) => {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
@@ -334,7 +450,7 @@ impl AudioServer {
                 let tcp_port = actual_port;
                 thread::Builder::new()
                     .name("agentdeck-discovery".into())
-                    .spawn(move || discovery_loop(running, sock, tcp_port))
+                    .spawn(move || discovery_loop(running, sock, tcp_port, actual_gw_port))
                     .ok()
             }
             Err(e) => {
@@ -345,8 +461,10 @@ impl AudioServer {
 
         Ok(AudioServer {
             port: actual_port,
+            gateway_port: actual_gw_port,
             shared: Some(shared),
             accept: Mutex::new(Some(accept_handle)),
+            gateway: Mutex::new(gateway_handle),
             discovery: Mutex::new(discovery_handle),
             workers: Mutex::new(workers),
             stop_lock: Mutex::new(()),
@@ -358,8 +476,10 @@ impl AudioServer {
     fn failed(port: u16, message: String) -> AudioServer {
         AudioServer {
             port,
+            gateway_port: None,
             shared: None,
             accept: Mutex::new(None),
+            gateway: Mutex::new(None),
             discovery: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             stop_lock: Mutex::new(()),
@@ -369,14 +489,15 @@ impl AudioServer {
     }
 
     /// Stops accepting, kicks every live connection, and joins the accept
-    /// thread, all connection/writer threads and all ASR workers. Idempotent
-    /// and safe to call from `Drop` or several threads at once.
+    /// thread, gateway listener, all connection/writer threads and all ASR
+    /// workers. Idempotent and safe to call from `Drop` or several threads at once.
     pub fn stop(&self) {
         let _guard = self.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
         if let Some(shared) = &self.shared {
+            shared.state.set_state_broadcaster(None);
             shared.running.store(false, Ordering::Release);
             {
                 let connections = shared.connections.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,8 +506,11 @@ impl AudioServer {
                     let _ = entry.stream.shutdown(Shutdown::Both);
                 }
             }
-            // Unblock `accept` with a throwaway loopback connection.
+            // Unblock `accept` on both TCP and gateway listeners.
             let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(gw) = self.gateway.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                gw.stop();
+            }
             if let Some(handle) = self.accept.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = handle.join();
             }
@@ -456,6 +580,11 @@ impl AudioServer {
         self.port
     }
 
+    /// The HTTP/WS gateway port actually bound, if enabled and started.
+    pub fn gateway_port(&self) -> Option<u16> {
+        self.gateway_port
+    }
+
     /// True between a successful start and `stop`.
     pub fn is_running(&self) -> bool {
         self.shared
@@ -506,40 +635,114 @@ impl Drop for AudioServer {
     }
 }
 
-struct ConnEntry {
+pub(crate) struct ConnEntry {
     /// Shared with the reader/writer threads; `shutdown` from here wakes both.
-    stream: Arc<TcpStream>,
+    pub(crate) stream: Arc<TcpStream>,
     /// Polled by the reader while blocked so kick/stop is prompt even when
     /// `shutdown` does not wake a blocked Winsock `recv`.
-    cancel: Arc<AtomicBool>,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
-struct ServerShared {
-    state: Arc<AppState>,
-    limits: ServerLimits,
-    running: AtomicBool,
-    next_conn: AtomicU64,
-    connections: Mutex<HashMap<ConnectionId, ConnEntry>>,
-    conn_threads: Mutex<HashMap<ConnectionId, JoinHandle<()>>>,
-    jobs: JobQueue,
+#[derive(Clone)]
+pub(crate) enum Subscriber {
+    Tcp(Outbound),
+    Ws(crate::gateway::WsOutbound),
+}
+
+pub(crate) struct ServerShared {
+    pub(crate) state: Arc<AppState>,
+    pub(crate) limits: ServerLimits,
+    pub(crate) running: AtomicBool,
+    pub(crate) next_conn: AtomicU64,
+    pub(crate) connections: Mutex<HashMap<ConnectionId, ConnEntry>>,
+    pub(crate) conn_threads: Mutex<HashMap<ConnectionId, JoinHandle<()>>>,
+    pub(crate) subscribers: Mutex<HashMap<ConnectionId, Subscriber>>,
+    last_broadcast_state: Mutex<String>,
+    gateway_port: Mutex<Option<u16>>,
+    pub(crate) jobs: JobQueue,
     asr_active: AtomicUsize,
     asr_peak: AtomicUsize,
 }
 
-fn discovery_loop(shared: Arc<ServerShared>, sock: UdpSocket, tcp_port: u16) {
-    let reply = serde_json::json!({
-        "proto": 2,
-        "server": "AgentDeck IME",
-        "port": tcp_port,
-    })
-    .to_string();
-    let reply_bytes = reply.as_bytes();
+impl ServerShared {
+    pub(crate) fn set_gateway_port(&self, port: Option<u16>) {
+        *self.gateway_port.lock().unwrap_or_else(|e| e.into_inner()) = port;
+    }
+
+    pub(crate) fn gateway_port(&self) -> Option<u16> {
+        *self.gateway_port.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Broadcasts `SERVER_STATE` to every TCP/WS client that explicitly
+    /// declared the `"state_sync"` capability. Deduplicates identical JSON so
+    /// repeated `Notify::Status` repaints never spam clients.
+    pub(crate) fn broadcast_state(&self) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let payload = server_state_value(&self.state);
+        let serialized = payload.to_string();
+        {
+            let mut last = self
+                .last_broadcast_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *last == serialized {
+                return;
+            }
+            *last = serialized.clone();
+        }
+
+        let subs: Vec<Subscriber> = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        if subs.is_empty() {
+            return;
+        }
+        let mut ws_msg = payload;
+        ws_msg["type"] = serde_json::json!("server_state");
+        for sub in subs {
+            match sub {
+                Subscriber::Tcp(out) => {
+                    let _ = out.send(FRAME_SERVER_STATE, serialized.as_bytes());
+                }
+                Subscriber::Ws(out) => {
+                    let _ = out.send_json(&ws_msg);
+                }
+            }
+        }
+    }
+}
+
+fn discovery_loop(
+    shared: Arc<ServerShared>,
+    sock: UdpSocket,
+    tcp_port: u16,
+    gateway_port: Option<u16>,
+) {
     let mut buf = [0u8; 256];
     while shared.running.load(Ordering::Acquire) {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
                 if n == DISCOVERY_MAGIC.len() && &buf[..n] == DISCOVERY_MAGIC {
-                    let _ = sock.send_to(reply_bytes, src);
+                    let cfg = shared.state.config();
+                    let mut reply = serde_json::json!({
+                        "proto": PROTO_MAJOR,
+                        "proto_minor": PROTO_MINOR,
+                        "server": SERVER_NAME,
+                        "server_version": SERVER_VERSION,
+                        "port": tcp_port,
+                        "auth_required": cfg.auth_required(),
+                        "capabilities": SERVER_CAPABILITIES,
+                    });
+                    if let Some(gw) = gateway_port {
+                        reply["gateway_port"] = serde_json::json!(gw);
+                    }
+                    let _ = sock.send_to(reply.to_string().as_bytes(), src);
                 }
             }
             Err(e)
@@ -656,13 +859,13 @@ fn peer_ip(stream: &TcpStream) -> String {
 /// Auto-generated identity for a v1 client (or a HELLO without `device_id`).
 /// Derived from the connection id, so several clients behind the same NAT/IP
 /// never collide.
-fn anon_id(ip: &str, conn: ConnectionId) -> String {
+pub(crate) fn anon_id(ip: &str, conn: ConnectionId) -> String {
     format!("anon-{ip}-{}", conn.0)
 }
 
 /// A bounded, single-writer outbound frame queue for one connection.
 #[derive(Clone)]
-struct Outbound {
+pub(crate) struct Outbound {
     tx: SyncSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
@@ -759,7 +962,19 @@ fn finish_connection(outbound: &Outbound, stream: &Arc<TcpStream>, writer: JoinH
     let _ = writer.join();
 }
 
-fn kick_connection(shared: &ServerShared, conn: ConnectionId) {
+/// Closes the outbound queue, waits for the writer thread to flush already
+/// queued frames (such as a final `HELLO_ACK {ok:false}`), then shuts down.
+fn flush_and_finish_connection(
+    outbound: &Outbound,
+    stream: &Arc<TcpStream>,
+    writer: JoinHandle<()>,
+) {
+    outbound.close();
+    let _ = writer.join();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+pub(crate) fn kick_connection(shared: &ServerShared, conn: ConnectionId) {
     let entry = {
         let connections = shared.connections.lock().unwrap_or_else(|e| e.into_inner());
         connections
@@ -784,14 +999,14 @@ fn result_error(outbound: &Outbound, err: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PcmLimit {
+pub(crate) enum PcmLimit {
     Bytes,
     Duration,
 }
 
 /// Checks the per-utterance PCM budget before appending. `total_bytes` is the
 /// length including the frame about to be appended.
-fn pcm_limit_violation(
+pub(crate) fn pcm_limit_violation(
     total_bytes: usize,
     audio: AudioStart,
     limits: &ServerLimits,
@@ -810,7 +1025,7 @@ fn pcm_limit_violation(
     None
 }
 
-fn pcm_limit_message(limit: PcmLimit, limits: &ServerLimits) -> String {
+pub(crate) fn pcm_limit_message(limit: PcmLimit, limits: &ServerLimits) -> String {
     match limit {
         PcmLimit::Bytes => format!("音频数据超过上限（{} 字节）", limits.max_pcm_bytes),
         PcmLimit::Duration => {
@@ -824,14 +1039,137 @@ fn pcm_limit_message(limit: PcmLimit, limits: &ServerLimits) -> String {
     }
 }
 
+/// Shared execution path for remote key actions (TCP, WS, HTTP).
+pub(crate) fn execute_key_action(state: &AppState, key: KeyAction, repeat: u32) -> Result<String, String> {
+    if !state.toggles.auto_inject() {
+        let msg = format!("跳过远程按键 {}（自动上屏已关闭）", key.label());
+        crate::win::log::info(&msg);
+        state.set_last_inject(msg.clone());
+        state.notify(Notify::Status);
+        return Err(msg);
+    }
+    match crate::win::inject::send_key_action(key, repeat) {
+        Ok(msg) => {
+            crate::win::log::info(&msg);
+            if let Some(ch) = key.unicode_text() {
+                let preview = ch.repeat(repeat as usize);
+                state.record_inject_event(true, false, msg.clone(), msg.clone(), preview);
+            } else {
+                state.set_last_inject(msg.clone());
+            }
+            state.notify(Notify::Status);
+            Ok(msg)
+        }
+        Err(err) => {
+            let full = format!("远程按键未执行: {err}");
+            crate::win::log::warn(&full);
+            state.record_inject_event(false, true, short_key_error(&err), full.clone(), "");
+            state.notify(Notify::Status);
+            Err(err)
+        }
+    }
+}
+
+/// Shared execution path for direct text injection (`0x0B TEXT_ACTION`, WS
+/// `text_action`, HTTP `POST /api/v1/text`). Bypasses ASR while still
+/// enforcing `auto_inject`, the mutex, and all 5 foreground safety guards.
+pub(crate) fn execute_text_action(
+    state: &AppState,
+    text: &str,
+    enter: bool,
+    source: &str,
+    origin: &str,
+) -> (bool, String, String) {
+    let cfg = state.config();
+    let (ok, summary, err) = if state.toggles.auto_inject() {
+        let policy = crate::win::inject::InjectPolicy {
+            auto_enter: enter || state.toggles.auto_enter(),
+            restore_delay_ms: cfg.restore_delay_ms,
+            paste_delay_ms: cfg.paste_delay_ms,
+            ctrl_shift_v_apps: &cfg.ctrl_shift_v_apps,
+            direct_apps: &cfg.direct_apps,
+            paste_apps: &cfg.paste_apps,
+            enter_apps: &cfg.enter_apps,
+        };
+        let report = crate::win::inject::deliver_with_policy(
+            windows::Win32::Foundation::HWND::default(),
+            text,
+            &policy,
+        );
+        let full = report.summary();
+        let short = report.short_summary();
+        crate::win::log::info(&full);
+        let preview = if report.delivered {
+            text.trim().to_string()
+        } else {
+            String::new()
+        };
+        state.record_inject_event(report.delivered, !report.delivered, short, full.clone(), preview);
+        let err = if report.delivered {
+            String::new()
+        } else {
+            report.note
+        };
+        (report.delivered, full, err)
+    } else {
+        let msg = format!("跳过直输文本（自动上屏已关闭）: {text}");
+        crate::win::log::info(&msg);
+        state.set_last_inject(msg.clone());
+        (false, msg.clone(), "自动上屏已关闭".to_string())
+    };
+
+    state.store.add(crate::store::Record {
+        id: 0,
+        at: std::time::SystemTime::now(),
+        source: source.to_string(),
+        origin: origin.to_string(),
+        model: "direct".to_string(),
+        raw: text.to_string(),
+        text: text.to_string(),
+        err: err.clone(),
+        elapsed_ms: 0,
+        audio_ms: 0,
+        rate: audio::TARGET_SAMPLE_RATE,
+        channels: 1,
+        pcm: Vec::new(),
+    });
+    state.notify(Notify::History);
+    state.notify(Notify::Status);
+    (ok, summary, err)
+}
+
+/// Shared execution path for `0x0D CONTROL`, WS `control`, and HTTP
+/// `POST /api/v1/control`. Persists toggle changes to `config.toml`, notifies
+/// the GUI/tray/mini-window, and broadcasts `SERVER_STATE`.
+pub(crate) fn execute_control(state: &AppState, op: ControlOp) -> Result<serde_json::Value, String> {
+    match op {
+        ControlOp::SetAutoInject(on) => {
+            state.toggles.set_auto_inject(on);
+            state.mutate_config(|c| c.auto_inject = on)?;
+            state.notify(Notify::Status);
+            state.notify_state_changed();
+        }
+        ControlOp::SetAutoEnter(on) => {
+            state.toggles.set_auto_enter(on);
+            state.mutate_config(|c| c.auto_enter = on)?;
+            state.notify(Notify::Status);
+            state.notify_state_changed();
+        }
+        ControlOp::GetState => {}
+    }
+    Ok(server_state_value(state))
+}
+
 /// Registers (or updates) the device slot for `conn`, returning the previous
 /// connection that owned the slot when it was a different connection.
-fn register(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_session(
     state: &AppState,
     conn: ConnectionId,
     id: &str,
     hello: &Hello,
     ip: &str,
+    transport: &str,
     handshaked: bool,
     recording: bool,
 ) -> Option<ConnectionId> {
@@ -853,6 +1191,7 @@ fn register(
         } else {
             hello.device_name.clone()
         },
+        device_type: hello.device_type.clone(),
         platform: if hello.platform.is_empty() {
             "unknown".into()
         } else {
@@ -863,6 +1202,8 @@ fn register(
         } else {
             hello.trigger_mode.clone()
         },
+        capabilities: hello.capabilities.clone(),
+        transport: transport.to_string(),
         remote: ip.to_string(),
         connected_at: existing.as_ref().map(|d| d.connected_at).unwrap_or(now),
         last_seen: now,
@@ -874,6 +1215,19 @@ fn register(
     let previous_owner = state.replace_device(session);
     state.notify(Notify::Devices);
     previous_owner
+}
+
+#[cfg(test)]
+fn register(
+    state: &AppState,
+    conn: ConnectionId,
+    id: &str,
+    hello: &Hello,
+    ip: &str,
+    handshaked: bool,
+    recording: bool,
+) -> Option<ConnectionId> {
+    register_session(state, conn, id, hello, ip, "tcp", handshaked, recording)
 }
 
 fn serve_connection(
@@ -942,36 +1296,104 @@ fn serve_connection(
     let mut hello = Hello::default();
     let mut session_id: String;
     let mut pending: Option<Frame> = None;
+    let authenticated = !shared.state.config().auth_required();
 
     if first.kind == FRAME_HELLO {
         if hello_too_large(first.payload.len(), limits) {
+            if !authenticated {
+                let _ = outbound.send(
+                    FRAME_HELLO_ACK,
+                    &hello_ack_error_bytes("unauthorized", true),
+                );
+                flush_and_finish_connection(&outbound, &stream, writer);
+                return;
+            }
             // HELLO too large: reject the handshake but stay connected in v1
             // compatibility mode (spec: ok=false means "degrade", not "drop").
             let _ = outbound.send(
                 FRAME_HELLO_ACK,
-                &hello_ack_error("HELLO frame exceeds the 4 KiB limit"),
+                &hello_ack_error_bytes("HELLO frame exceeds the 4 KiB limit", false),
             );
             session_id = anon_id(&ip, conn);
-            register(&shared.state, conn, &session_id, &hello, &ip, false, false);
+            register_session(
+                &shared.state,
+                conn,
+                &session_id,
+                &hello,
+                &ip,
+                "tcp",
+                false,
+                false,
+            );
         } else {
             hello = parse_hello(&first.payload);
+            let cfg = shared.state.config();
+            if cfg.auth_required() && !check_auth_token(&cfg.auth_token, &hello.token) {
+                let _ = outbound.send(
+                    FRAME_HELLO_ACK,
+                    &hello_ack_error_bytes("unauthorized", true),
+                );
+                flush_and_finish_connection(&outbound, &stream, writer);
+                return;
+            }
             session_id = if hello.device_id.is_empty() {
                 anon_id(&ip, conn)
             } else {
                 hello.device_id.clone()
             };
-            if let Some(old) = register(&shared.state, conn, &session_id, &hello, &ip, true, false)
-            {
+            let wants_sync = hello.has_capability("state_sync");
+            if let Some(old) = register_session(
+                &shared.state,
+                conn,
+                &session_id,
+                &hello,
+                &ip,
+                "tcp",
+                true,
+                false,
+            ) {
                 kick_connection(&shared, old);
             }
-            if !outbound.send(FRAME_HELLO_ACK, &hello_ack(&session_id)) {
+            if wants_sync {
+                shared
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(conn, Subscriber::Tcp(outbound.clone()));
+            }
+            if !outbound.send(FRAME_HELLO_ACK, &hello_ack(&shared, &session_id)) {
+                shared
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&conn);
                 finish_connection(&outbound, &stream, writer);
                 return;
             }
+            if wants_sync {
+                let st_bytes = server_state_value(&shared.state).to_string();
+                let _ = outbound.send(FRAME_SERVER_STATE, st_bytes.as_bytes());
+            }
         }
+    } else if !authenticated {
+        let _ = outbound.send(
+            FRAME_HELLO_ACK,
+            &hello_ack_error_bytes("unauthorized", true),
+        );
+        flush_and_finish_connection(&outbound, &stream, writer);
+        return;
     } else {
         session_id = anon_id(&ip, conn);
-        register(&shared.state, conn, &session_id, &hello, &ip, false, false);
+        register_session(
+            &shared.state,
+            conn,
+            &session_id,
+            &hello,
+            &ip,
+            "tcp",
+            false,
+            false,
+        );
         pending = Some(first);
     }
 
@@ -979,12 +1401,14 @@ fn serve_connection(
     let in_flight = Arc::new(AtomicBool::new(false));
     let mut pcm: Vec<u8> = Vec::new();
     let mut audio = AudioStart::default();
+    let mut adpcm = audio::ImaAdpcmDecoder::default();
     let mut recording = false;
     let mut pcm_overflow: Option<String> = None;
     let mut stray_pcm_reported = false;
     let mut compat_first_pcm = matches!(pending.as_ref().map(|f| f.kind), Some(FRAME_AUDIO_PCM));
     let mut last_level_update: Option<Instant> = None;
 
+    let mut flush_before_close = false;
     loop {
         let frame = match pending.take() {
             Some(frame) => frame,
@@ -1019,40 +1443,75 @@ fn serve_connection(
                 // device metadata and session id; any recording in progress
                 // keeps its buffer, audio parameters and `recording` flag.
                 if hello_too_large(frame.payload.len(), limits) {
+                    let cfg = shared.state.config();
                     keep_going = outbound.send(
                         FRAME_HELLO_ACK,
-                        &hello_ack_error("HELLO frame exceeds the 4 KiB limit"),
+                        &hello_ack_error_bytes(
+                            "HELLO frame exceeds the 4 KiB limit",
+                            cfg.auth_required(),
+                        ),
                     );
                 } else {
                     let late = parse_hello(&frame.payload);
-                    let new_id = if late.device_id.is_empty() {
-                        session_id.clone()
+                    let cfg = shared.state.config();
+                    if cfg.auth_required() && !check_auth_token(&cfg.auth_token, &late.token) {
+                        let _ = outbound.send(
+                            FRAME_HELLO_ACK,
+                            &hello_ack_error_bytes("unauthorized", true),
+                        );
+                        flush_before_close = true;
+                        keep_going = false;
                     } else {
-                        late.device_id.clone()
-                    };
-                    if new_id != session_id {
-                        shared.state.remove_device_if_owned(conn, &session_id);
-                        session_id = new_id;
+                        let new_id = if late.device_id.is_empty() {
+                            session_id.clone()
+                        } else {
+                            late.device_id.clone()
+                        };
+                        if new_id != session_id {
+                            shared.state.remove_device_if_owned(conn, &session_id);
+                            session_id = new_id;
+                        }
+                        hello = late;
+                        let wants_sync = hello.has_capability("state_sync");
+                        if let Some(old) = register_session(
+                            &shared.state,
+                            conn,
+                            &session_id,
+                            &hello,
+                            &ip,
+                            "tcp",
+                            true,
+                            recording,
+                        ) {
+                            kick_connection(&shared, old);
+                        }
+                        if wants_sync {
+                            shared
+                                .subscribers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(conn, Subscriber::Tcp(outbound.clone()));
+                        } else {
+                            shared
+                                .subscribers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&conn);
+                        }
+                        keep_going =
+                            outbound.send(FRAME_HELLO_ACK, &hello_ack(&shared, &session_id));
+                        if keep_going && wants_sync {
+                            let st_bytes = server_state_value(&shared.state).to_string();
+                            keep_going = outbound.send(FRAME_SERVER_STATE, st_bytes.as_bytes());
+                        }
                     }
-                    hello = late;
-                    if let Some(old) = register(
-                        &shared.state,
-                        conn,
-                        &session_id,
-                        &hello,
-                        &ip,
-                        true,
-                        recording,
-                    ) {
-                        kick_connection(&shared, old);
-                    }
-                    keep_going = outbound.send(FRAME_HELLO_ACK, &hello_ack(&session_id));
                 }
             }
             FRAME_AUDIO_START => {
                 // Spec §4: a repeated AUDIO_START drops the unsubmitted buffer
                 // and restarts counting without sending an extra error RESULT.
                 audio = AudioStart::from_json(&frame.payload);
+                adpcm = audio::ImaAdpcmDecoder::default();
                 pcm.clear();
                 recording = true;
                 pcm_overflow = None;
@@ -1066,12 +1525,33 @@ fn serve_connection(
                     shared.state.notify(Notify::Devices);
                 }
             }
+            FRAME_AUDIO_CANCEL => {
+                if frame.payload.len() > MAX_AUDIO_CANCEL_BYTES {
+                    crate::win::log::warn(&format!(
+                        "忽略超大 AUDIO_CANCEL 帧（{} 字节）",
+                        frame.payload.len()
+                    ));
+                } else {
+                    pcm.clear();
+                    recording = false;
+                    pcm_overflow = None;
+                    stray_pcm_reported = false;
+                    compat_first_pcm = false;
+                    last_level_update = None;
+                    audio = AudioStart::default();
+                    adpcm = audio::ImaAdpcmDecoder::default();
+                    shared.state.clear_recording(conn, &session_id);
+                    shared.state.reconcile_phase();
+                    shared.state.notify(Notify::Devices);
+                }
+            }
             FRAME_AUDIO_PCM => {
                 if !recording && compat_first_pcm {
                     // Spec §2: a v1 client whose very first frame is AUDIO_PCM
                     // enters compatibility mode and records with defaults.
                     compat_first_pcm = false;
                     audio = AudioStart::default();
+                    adpcm = audio::ImaAdpcmDecoder::default();
                     pcm.clear();
                     recording = true;
                     pcm_overflow = None;
@@ -1098,18 +1578,45 @@ fn serve_connection(
                     // Already exceeded the per-utterance limit; discard the
                     // remaining PCM frames and report once on AUDIO_STOP.
                 } else if !frame.payload.is_empty() {
-                    let total = pcm.len().saturating_add(frame.payload.len());
-                    if let Some(limit) = pcm_limit_violation(total, audio, limits) {
+                    let decoded_chunk;
+                    let to_append: &[u8] = if audio.codec == AudioCodec::ImaAdpcm {
+                        let mut tmp = Vec::new();
+                        let res = if audio.adpcm_frame_header {
+                            adpcm.decode_framed_packet(&frame.payload, &mut tmp)
+                        } else {
+                            adpcm.decode_stream_into(&frame.payload, &mut tmp);
+                            Ok(())
+                        };
+                        if let Err(err) = res {
+                            pcm.clear();
+                            pcm_overflow = Some(err.to_string());
+                            continue;
+                        }
+                        decoded_chunk = tmp;
+                        &decoded_chunk
+                    } else {
+                        &frame.payload
+                    };
+                    let decoded_audio = AudioStart {
+                        rate: audio.rate,
+                        channels: audio.channels,
+                        codec: AudioCodec::PcmS16Le,
+                        adpcm_frame_header: false,
+                    };
+                    let total = pcm.len().saturating_add(to_append.len());
+                    if let Some(limit) = pcm_limit_violation(total, decoded_audio, limits) {
                         pcm.clear();
                         pcm_overflow = Some(pcm_limit_message(limit, limits));
                     } else {
-                        pcm.extend_from_slice(&frame.payload);
+                        pcm.extend_from_slice(to_append);
                         let now = Instant::now();
                         if last_level_update
                             .map_or(true, |t| now.duration_since(t) >= LEVEL_NOTIFY_INTERVAL)
                         {
                             last_level_update = Some(now);
-                            shared.state.set_level(level_of(&pcm, audio), "录音中");
+                            shared
+                                .state
+                                .set_level(level_of(&pcm, decoded_audio), "录音中");
                             shared.state.notify(Notify::Level);
                         }
                     }
@@ -1129,6 +1636,7 @@ fn serve_connection(
                     let data = std::mem::take(&mut pcm);
                     let utterance_audio = audio;
                     audio = AudioStart::default();
+                    adpcm = audio::ImaAdpcmDecoder::default();
 
                     if let Some(err) = overflow {
                         // Spec §4: overflow invalidates the utterance and is
@@ -1162,12 +1670,13 @@ fn serve_connection(
                         let pending_guard = AsrPendingGuard::new(shared.state.clone());
                         let job = AsrJob {
                             state: shared.state.clone(),
-                            outbound: outbound.clone(),
+                            sink: JobSink::Tcp(outbound.clone()),
                             in_flight: in_flight.clone(),
                             pending_guard,
                             pcm: data,
                             rate: utterance_audio.rate,
                             channels: utterance_audio.channels,
+                            source: "net".into(),
                             origin,
                         };
                         match shared.jobs.try_push(job) {
@@ -1192,44 +1701,7 @@ fn serve_connection(
             }
             FRAME_KEY_ACTION => {
                 if let Some(req) = KeyActionRequest::from_json(&frame.payload) {
-                    if shared.state.toggles.auto_inject() {
-                        match crate::win::inject::send_key_action(req.key, req.repeat) {
-                            Ok(msg) => {
-                                crate::win::log::info(&msg);
-                                if let Some(ch) = req.key.unicode_text() {
-                                    let preview = ch.repeat(req.repeat as usize);
-                                    shared.state.record_inject_event(
-                                        true,
-                                        false,
-                                        msg.clone(),
-                                        msg,
-                                        preview,
-                                    );
-                                } else {
-                                    shared.state.set_last_inject(msg);
-                                }
-                            }
-                            Err(err) => {
-                                let full = format!("远程按键未执行: {err}");
-                                crate::win::log::warn(&full);
-                                shared.state.record_inject_event(
-                                    false,
-                                    true,
-                                    short_key_error(&err),
-                                    full,
-                                    "",
-                                );
-                            }
-                        }
-                    } else {
-                        let msg = format!(
-                            "跳过远程按键 {}（自动上屏已关闭）",
-                            req.key.label()
-                        );
-                        crate::win::log::info(&msg);
-                        shared.state.set_last_inject(msg);
-                    }
-                    shared.state.notify(Notify::Status);
+                    let _ = execute_key_action(&shared.state, req.key, req.repeat);
                 } else {
                     crate::win::log::warn(&format!(
                         "忽略非法 KEY_ACTION 帧（{} 字节）",
@@ -1237,8 +1709,51 @@ fn serve_connection(
                     ));
                 }
             }
-            // RESULT / PONG are server-to-device; unknown frame types are
-            // ignored on purpose so a future client can add one safely.
+            FRAME_TEXT_ACTION => {
+                let origin = if hello.device_name.is_empty() {
+                    ip.clone()
+                } else {
+                    hello.device_name.clone()
+                };
+                match TextActionRequest::from_json(&frame.payload) {
+                    Ok(req) => {
+                        let (ok, _summary, err) = execute_text_action(
+                            &shared.state,
+                            &req.text,
+                            req.enter,
+                            "net",
+                            &origin,
+                        );
+                        let body = serde_json::json!({
+                            "ok": ok,
+                            "text": req.text,
+                            "ms": 0,
+                            "err": err,
+                        })
+                        .to_string();
+                        keep_going = outbound.send(FRAME_RESULT, body.as_bytes());
+                    }
+                    Err(err) => {
+                        keep_going = result_error(&outbound, err);
+                    }
+                }
+            }
+            FRAME_CONTROL => match ControlOp::parse_json(&frame.payload) {
+                Ok(op) => match execute_control(&shared.state, op) {
+                    Ok(state_val) => {
+                        keep_going = outbound
+                            .send(FRAME_SERVER_STATE, state_val.to_string().as_bytes());
+                    }
+                    Err(err) => {
+                        keep_going = result_error(&outbound, &err);
+                    }
+                },
+                Err(err) => {
+                    keep_going = result_error(&outbound, err);
+                }
+            },
+            // RESULT / PONG / SERVER_STATE are server-to-device; unknown frame
+            // types are ignored on purpose so a future client can add one safely.
             _ => {}
         }
         if !keep_going {
@@ -1248,22 +1763,31 @@ fn serve_connection(
 
     // Ownership-checked cleanup: a kicked old connection never removes the
     // slot that a newer connection with the same device_id now owns.
+    shared
+        .subscribers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&conn);
     shared.state.remove_device_if_owned(conn, &session_id);
     shared.state.reconcile_phase();
     shared.state.notify(Notify::Devices);
-    finish_connection(&outbound, &stream, writer);
+    if flush_before_close {
+        flush_and_finish_connection(&outbound, &stream, writer);
+    } else {
+        finish_connection(&outbound, &stream, writer);
+    }
 }
 
 // --- bounded ASR queue and worker pool --------------------------------------
 
 /// Tracks a queued/running ASR job in `AppState` and reconciles the UI phase
 /// when the job finishes, panics, or is dropped on queue-full/shutdown.
-struct AsrPendingGuard {
+pub(crate) struct AsrPendingGuard {
     state: Arc<AppState>,
 }
 
 impl AsrPendingGuard {
-    fn new(state: Arc<AppState>) -> Self {
+    pub(crate) fn new(state: Arc<AppState>) -> Self {
         state.begin_asr();
         AsrPendingGuard { state }
     }
@@ -1277,15 +1801,32 @@ impl Drop for AsrPendingGuard {
     }
 }
 
-struct AsrJob {
-    state: Arc<AppState>,
-    outbound: Outbound,
-    in_flight: Arc<AtomicBool>,
-    pending_guard: AsrPendingGuard,
-    pcm: Vec<u8>,
-    rate: u32,
-    channels: u16,
-    origin: String,
+pub(crate) struct AsrResult {
+    pub ok: bool,
+    pub text: String,
+    pub raw: String,
+    pub ms: i64,
+    pub injected: bool,
+    pub summary: String,
+    pub err: String,
+}
+
+pub(crate) enum JobSink {
+    Tcp(Outbound),
+    Ws(crate::gateway::WsOutbound),
+    Oneshot(SyncSender<AsrResult>),
+}
+
+pub(crate) struct AsrJob {
+    pub state: Arc<AppState>,
+    pub sink: JobSink,
+    pub in_flight: Arc<AtomicBool>,
+    pub pending_guard: AsrPendingGuard,
+    pub pcm: Vec<u8>,
+    pub rate: u32,
+    pub channels: u16,
+    pub source: String,
+    pub origin: String,
 }
 
 struct JobQueueInner {
@@ -1293,7 +1834,7 @@ struct JobQueueInner {
     closed: bool,
 }
 
-struct JobQueue {
+pub(crate) struct JobQueue {
     inner: Mutex<JobQueueInner>,
     not_empty: Condvar,
     capacity: usize,
@@ -1311,7 +1852,7 @@ impl JobQueue {
         }
     }
 
-    fn try_push(&self, job: AsrJob) -> Result<(), ()> {
+    pub(crate) fn try_push(&self, job: AsrJob) -> Result<(), ()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.closed || inner.jobs.len() >= self.capacity {
             return Err(());
@@ -1358,41 +1899,44 @@ fn asr_worker(shared: Arc<ServerShared>) {
         // or leave the connection's in-flight flag stuck forever.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let pipeline = crate::pipeline::Pipeline::new(job.state.clone());
-            pipeline.run(&job.pcm, job.rate, job.channels, "net", &job.origin)
+            pipeline.run(&job.pcm, job.rate, job.channels, &job.source, &job.origin)
         }));
 
-        let body = match outcome {
+        let res = match outcome {
             Ok(out) => {
-                let skipped = out.skipped;
-                let elapsed_ms = out.elapsed_ms;
-                let text = out.text;
+                let empty_text = out.text.trim().is_empty();
                 let mut err = out.reason;
-                let empty_text = text.trim().is_empty();
-                if err.is_empty() && (skipped || empty_text) {
-                    err = if skipped {
+                if err.is_empty() && (out.skipped || empty_text) {
+                    err = if out.skipped {
                         "未识别到有效语音".to_string()
                     } else {
                         "识别结果为空".to_string()
                     };
                 }
-                let ok = !skipped && err.is_empty() && !empty_text;
-                serde_json::json!({
-                    "ok": ok,
-                    "text": text,
-                    "ms": elapsed_ms,
-                    "err": err,
-                })
+                let ok = !out.skipped && err.is_empty() && !empty_text;
+                AsrResult {
+                    ok,
+                    text: out.text,
+                    raw: out.raw,
+                    ms: out.elapsed_ms,
+                    injected: out.injected,
+                    summary: out.summary,
+                    err,
+                }
             }
             Err(_) => {
                 job.state
                     .record_inject_event(false, true, "识别异常", "识别过程异常", "");
                 job.state.set_level_if_not_recording(0.0, "出错");
-                serde_json::json!({
-                    "ok": false,
-                    "text": "",
-                    "ms": 0,
-                    "err": "识别过程异常",
-                })
+                AsrResult {
+                    ok: false,
+                    text: String::new(),
+                    raw: String::new(),
+                    ms: 0,
+                    injected: false,
+                    summary: "识别过程异常".into(),
+                    err: "识别过程异常".into(),
+                }
             }
         };
         // Release the pending ASR slot and reconcile the UI phase before
@@ -1401,14 +1945,40 @@ fn asr_worker(shared: Arc<ServerShared>) {
         // Clear in_flight BEFORE enqueueing RESULT so a client that starts the
         // next utterance immediately on receipt never hits a spurious busy error.
         job.in_flight.store(false, Ordering::Release);
-        job.outbound.send(FRAME_RESULT, body.to_string().as_bytes());
+        match job.sink {
+            JobSink::Tcp(out) => {
+                let body = serde_json::json!({
+                    "ok": res.ok,
+                    "text": res.text,
+                    "ms": res.ms,
+                    "err": res.err,
+                });
+                out.send(FRAME_RESULT, body.to_string().as_bytes());
+            }
+            JobSink::Ws(out) => {
+                let body = serde_json::json!({
+                    "type": "result",
+                    "ok": res.ok,
+                    "text": res.text,
+                    "raw": res.raw,
+                    "ms": res.ms,
+                    "injected": res.injected,
+                    "summary": res.summary,
+                    "err": res.err,
+                });
+                out.send_json(&body);
+            }
+            JobSink::Oneshot(tx) => {
+                let _ = tx.try_send(res);
+            }
+        }
         shared.asr_active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Peak-ish level for the meter: cheap, no FFT, good enough to show "the phone
 /// is hearing something".
-fn level_of(pcm: &[u8], audio: AudioStart) -> f32 {
+pub(crate) fn level_of(pcm: &[u8], audio: AudioStart) -> f32 {
     let window = (audio.rate as usize / 10).max(1) * audio.channels as usize * 2;
     let tail = if pcm.len() > window {
         &pcm[pcm.len() - window..]
@@ -1449,9 +2019,14 @@ pub fn device_lines(state: &AppState) -> Vec<String> {
         .iter()
         .map(|d| {
             format!(
-                "{} [{}] {}  {}{}  {}",
+                "{} [{}{}] {}  {}{}  {}",
                 d.display(),
                 d.platform_label(),
+                if d.transport.is_empty() || d.transport == "tcp" {
+                    String::new()
+                } else {
+                    format!("/{}", d.transport)
+                },
                 d.remote,
                 if d.handshaked { "v2" } else { "v1兼容" },
                 if d.detail.is_empty() {
@@ -1670,10 +2245,27 @@ mod tests {
 
     #[test]
     fn ack_is_always_ok_so_an_unknown_device_still_works() {
-        let ack = String::from_utf8(hello_ack("dev")).unwrap();
+        let st = state();
+        let shared = ServerShared {
+            state: st,
+            limits: ServerLimits::default(),
+            running: AtomicBool::new(true),
+            next_conn: AtomicU64::new(1),
+            connections: Mutex::new(HashMap::new()),
+            conn_threads: Mutex::new(HashMap::new()),
+            subscribers: Mutex::new(HashMap::new()),
+            last_broadcast_state: Mutex::new(String::new()),
+            gateway_port: Mutex::new(Some(7802)),
+            jobs: JobQueue::new(4),
+            asr_active: AtomicUsize::new(0),
+            asr_peak: AtomicUsize::new(0),
+        };
+        let ack = String::from_utf8(hello_ack(&shared, "dev")).unwrap();
         assert!(ack.contains("\"ok\":true"));
         assert!(ack.contains("\"session\":\"dev\""));
-        let err = String::from_utf8(hello_ack_error("too big")).unwrap();
+        assert!(ack.contains("\"proto_minor\":1"));
+        assert!(ack.contains("\"ws_port\":7802"));
+        let err = String::from_utf8(hello_ack_error_bytes("too big", false)).unwrap();
         assert!(err.contains("\"ok\":false"));
         assert!(err.contains("\"err\":\"too big\""));
     }
@@ -1767,6 +2359,8 @@ mod tests {
         let wide = AudioStart {
             rate: 48_000,
             channels: 2,
+            codec: AudioCodec::PcmS16Le,
+            adpcm_frame_header: false,
         };
         let long_only = ServerLimits {
             max_pcm_duration: Duration::from_secs(3600),

@@ -9,6 +9,7 @@ pub mod audio;
 pub mod config;
 pub mod correct;
 pub mod engine;
+pub mod gateway;
 pub mod net;
 pub mod pipeline;
 pub mod protocol;

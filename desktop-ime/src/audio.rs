@@ -144,6 +144,285 @@ pub fn pcm_duration_ms(pcm_len: usize, rate: u32, channels: u16, bits: u16) -> i
     (frames * 1000 / rate as u64) as i64
 }
 
+// -------------------------------------------------- resampling & IMA-ADPCM
+
+/// Target format fed into VAD and ASR backends.
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+/// Converts 16-bit little-endian PCM from `rate` (`8000..=48000 Hz`) and
+/// `channels` (`1` or `2`) into `16 kHz / 16-bit / mono` little-endian PCM.
+///
+/// * Stereo is averaged down to mono.
+/// * Upsampling uses linear interpolation.
+/// * Downsampling uses a triangular (tent) low-pass kernel of half-width
+///   `rate / 16000` to suppress aliasing above 8 kHz with zero dependencies.
+pub fn to_mono_16k(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
+    if pcm.len() < 2 || rate == 0 || channels == 0 {
+        return Vec::new();
+    }
+    if channels == 1 && rate == TARGET_SAMPLE_RATE {
+        let even = pcm.len() & !1;
+        return pcm[..even].to_vec();
+    }
+
+    let ch = channels.max(1) as usize;
+    let total_samples = pcm.len() / 2;
+    let in_frames = total_samples / ch;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+
+    let mut mono = Vec::with_capacity(in_frames);
+    for f in 0..in_frames {
+        let base = f * ch * 2;
+        if ch == 1 {
+            mono.push(i16::from_le_bytes([pcm[base], pcm[base + 1]]));
+        } else {
+            let mut sum = 0i32;
+            for c in 0..ch {
+                let off = base + c * 2;
+                sum += i16::from_le_bytes([pcm[off], pcm[off + 1]]) as i32;
+            }
+            mono.push((sum / ch as i32).clamp(-32768, 32767) as i16);
+        }
+    }
+
+    if rate == TARGET_SAMPLE_RATE {
+        return samples_to_pcm(&mono);
+    }
+
+    let out_frames = ((in_frames as u64) * (TARGET_SAMPLE_RATE as u64) / (rate as u64)) as usize;
+    if out_frames == 0 {
+        return Vec::new();
+    }
+
+    let ratio = rate as f64 / TARGET_SAMPLE_RATE as f64;
+    let mut out = Vec::with_capacity(out_frames);
+    if ratio <= 1.0 {
+        // Upsampling: linear interpolation.
+        let last = (mono.len() - 1) as f64;
+        for i in 0..out_frames {
+            let pos = (i as f64 * ratio).min(last);
+            let idx = pos.floor() as usize;
+            let frac = pos - idx as f64;
+            let s0 = mono[idx] as f64;
+            let s1 = mono[(idx + 1).min(mono.len() - 1)] as f64;
+            let v = (s0 + (s1 - s0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+            out.push(v);
+        }
+    } else {
+        // Downsampling: triangular anti-aliasing filter spanning [-ratio, +ratio].
+        let half = ratio;
+        let len_i = mono.len() as isize;
+        for i in 0..out_frames {
+            let center = i as f64 * ratio;
+            let lo = (center - half).ceil().max(0.0) as isize;
+            let hi = (center + half).floor().min((len_i - 1) as f64) as isize;
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for j in lo..=hi {
+                let d = (j as f64 - center).abs();
+                let w = (1.0 - d / half).max(0.0);
+                if w > 0.0 {
+                    acc += mono[j as usize] as f64 * w;
+                    wsum += w;
+                }
+            }
+            let sample = if wsum > 0.0 { acc / wsum } else { 0.0 };
+            out.push(sample.round().clamp(-32768.0, 32767.0) as i16);
+        }
+    }
+
+    samples_to_pcm(&out)
+}
+
+/// Optional self-contained header size for framed IMA-ADPCM packets:
+/// `[predictor: i16 LE][step_index: u8][reserved: u8]`.
+pub const IMA_ADPCM_HEADER_BYTES: usize = 4;
+
+const IMA_INDEX_TABLE: [i32; 16] = [
+    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+    449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+    9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+];
+
+/// Standard 4-bit Intel/DVI/IMA-ADPCM streaming decoder (low nibble first).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImaAdpcmDecoder {
+    predictor: i32,
+    step_index: i32,
+}
+
+impl ImaAdpcmDecoder {
+    pub fn new(predictor: i16, step_index: u8) -> Self {
+        ImaAdpcmDecoder {
+            predictor: predictor as i32,
+            step_index: (step_index as i32).clamp(0, 88),
+        }
+    }
+
+    pub fn state(&self) -> (i16, u8) {
+        (
+            self.predictor.clamp(-32768, 32767) as i16,
+            self.step_index.clamp(0, 88) as u8,
+        )
+    }
+
+    pub fn decode_nibble(&mut self, nibble: u8) -> i16 {
+        let step = IMA_STEP_TABLE[self.step_index as usize];
+        let mut diff = step >> 3;
+        if nibble & 4 != 0 {
+            diff += step;
+        }
+        if nibble & 2 != 0 {
+            diff += step >> 1;
+        }
+        if nibble & 1 != 0 {
+            diff += step >> 2;
+        }
+        if nibble & 8 != 0 {
+            self.predictor -= diff;
+        } else {
+            self.predictor += diff;
+        }
+        self.predictor = self.predictor.clamp(-32768, 32767);
+        self.step_index = (self.step_index + IMA_INDEX_TABLE[(nibble & 0x0F) as usize]).clamp(0, 88);
+        self.predictor as i16
+    }
+
+    /// Decodes packed 4-bit IMA-ADPCM bytes into 16-bit LE mono PCM, updating
+    /// internal predictor and step index for continuous streaming.
+    pub fn decode_stream_into(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        out.reserve(data.len() * 4);
+        for &byte in data {
+            let s0 = self.decode_nibble(byte & 0x0F);
+            out.extend_from_slice(&s0.to_le_bytes());
+            let s1 = self.decode_nibble((byte >> 4) & 0x0F);
+            out.extend_from_slice(&s1.to_le_bytes());
+        }
+    }
+
+    /// Decodes a framed packet starting with a 4-byte
+    /// `[predictor: i16 LE][step_index: u8][reserved: u8]` header.
+    /// Emits the initial `predictor` sample followed by the unpacked nibbles.
+    pub fn decode_framed_packet(&mut self, packet: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if packet.len() < IMA_ADPCM_HEADER_BYTES {
+            return Err("IMA-ADPCM 分帧头不足 4 字节");
+        }
+        let predictor = i16::from_le_bytes([packet[0], packet[1]]);
+        let step_index = packet[2];
+        if step_index > 88 {
+            return Err("IMA-ADPCM step_index 越界");
+        }
+        *self = ImaAdpcmDecoder::new(predictor, step_index);
+        let has_pad = (packet[3] & 1) != 0;
+        let body = &packet[IMA_ADPCM_HEADER_BYTES..];
+        let start_len = out.len();
+        out.reserve(2 + body.len() * 4);
+        out.extend_from_slice(&predictor.to_le_bytes());
+        self.decode_stream_into(body, out);
+        if has_pad && !body.is_empty() && out.len() >= start_len + 2 {
+            out.truncate(out.len() - 2);
+        }
+        Ok(())
+    }
+}
+
+/// Standard 4-bit IMA-ADPCM encoder (used by tests and diagnostics).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImaAdpcmEncoder {
+    predictor: i32,
+    step_index: i32,
+}
+
+impl ImaAdpcmEncoder {
+    pub fn new(predictor: i16, step_index: u8) -> Self {
+        ImaAdpcmEncoder {
+            predictor: predictor as i32,
+            step_index: (step_index as i32).clamp(0, 88),
+        }
+    }
+
+    pub fn encode_sample(&mut self, sample: i16) -> u8 {
+        let step = IMA_STEP_TABLE[self.step_index as usize];
+        let mut diff = sample as i32 - self.predictor;
+        let mut code = 0u8;
+        if diff < 0 {
+            code = 8;
+            diff = -diff;
+        }
+        let mut delta = step >> 3;
+        if diff >= step {
+            code |= 4;
+            diff -= step;
+            delta += step;
+        }
+        if diff >= (step >> 1) {
+            code |= 2;
+            diff -= step >> 1;
+            delta += step >> 1;
+        }
+        if diff >= (step >> 2) {
+            code |= 1;
+            delta += step >> 2;
+        }
+        if code & 8 != 0 {
+            self.predictor -= delta;
+        } else {
+            self.predictor += delta;
+        }
+        self.predictor = self.predictor.clamp(-32768, 32767);
+        self.step_index = (self.step_index + IMA_INDEX_TABLE[(code & 0x0F) as usize]).clamp(0, 88);
+        code & 0x0F
+    }
+
+    /// Encodes 16-bit LE mono PCM into continuous packed IMA-ADPCM bytes.
+    pub fn encode_stream(&mut self, pcm: &[u8]) -> Vec<u8> {
+        let sample_count = pcm.len() / 2;
+        let mut out = Vec::with_capacity(sample_count.div_ceil(2));
+        let mut i = 0;
+        while i < sample_count {
+            let s0 = i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]);
+            let n0 = self.encode_sample(s0);
+            let n1 = if i + 1 < sample_count {
+                let s1 = i16::from_le_bytes([pcm[(i + 1) * 2], pcm[(i + 1) * 2 + 1]]);
+                self.encode_sample(s1)
+            } else {
+                0
+            };
+            out.push(n0 | (n1 << 4));
+            i += 2;
+        }
+        out
+    }
+
+    /// Encodes 16-bit LE mono PCM into a self-contained framed packet with a
+    /// 4-byte `[predictor: i16 LE][step_index: u8][0]` header.
+    pub fn encode_framed_packet(pcm: &[u8]) -> Vec<u8> {
+        if pcm.len() < 2 {
+            return vec![0, 0, 0, 0];
+        }
+        let first = i16::from_le_bytes([pcm[0], pcm[1]]);
+        let remaining_samples = (pcm.len() / 2).saturating_sub(1);
+        let has_pad = remaining_samples % 2 == 1;
+        let mut enc = ImaAdpcmEncoder::new(first, 0);
+        let body = enc.encode_stream(&pcm[2..]);
+        let mut out = Vec::with_capacity(IMA_ADPCM_HEADER_BYTES + body.len());
+        out.extend_from_slice(&first.to_le_bytes());
+        out.push(0); // initial step_index
+        out.push(if has_pad { 1 } else { 0 }); // bit 0: trailing pad nibble
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
 // ---------------------------------------------------------------- preprocessing
 
 /// Per-frame gate, about -46 dBFS.
@@ -884,5 +1163,75 @@ mod tests {
         ]);
         let out = preprocess(&pcm, 16_000, 1, 16, GateConfig::default());
         assert!(out.skipped, "isolated 20 ms clicks should be rejected");
+    }
+
+    #[test]
+    fn to_mono_16k_resamples_48k_stereo_and_8k_mono_accurately() {
+        // 500 ms of 440 Hz stereo @ 48 kHz -> 500 ms mono @ 16 kHz (16000 bytes).
+        let mut stereo48 = Vec::with_capacity(24_000 * 4);
+        for i in 0..24_000 {
+            let v = ((i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin() * 0.5 * 32767.0)
+                as i16;
+            stereo48.extend_from_slice(&v.to_le_bytes());
+            stereo48.extend_from_slice(&v.to_le_bytes());
+        }
+        let mono16 = to_mono_16k(&stereo48, 48_000, 2);
+        assert_eq!(mono16.len(), 8_000 * 2);
+        let rms = frame_rms(&samples(&mono16), 0, 8_000);
+        assert!((rms - 0.3536).abs() < 0.04, "unexpected 48k->16k rms={rms}");
+
+        // Anti-phase stereo cancels out to near-zero when averaged to mono.
+        let mut antiphase = Vec::with_capacity(1000 * 4);
+        for _ in 0..1000 {
+            antiphase.extend_from_slice(&10000i16.to_le_bytes());
+            antiphase.extend_from_slice(&(-10000i16).to_le_bytes());
+        }
+        let cancelled = to_mono_16k(&antiphase, 16_000, 2);
+        assert!(cancelled.iter().all(|&b| b == 0));
+
+        // 8 kHz mono -> 16 kHz mono doubles sample count.
+        let mono8 = tone(8_000, 250, 0.5);
+        let up16 = to_mono_16k(&mono8, 8_000, 1);
+        assert_eq!(up16.len(), 4_000 * 2);
+    }
+
+    #[test]
+    fn ima_adpcm_stream_and_framed_round_trip_preserve_waveform() {
+        let orig = tone(16_000, 100, 0.5); // 1600 samples = 3200 bytes
+        let mut enc = ImaAdpcmEncoder::default();
+        let packed = enc.encode_stream(&orig);
+        assert_eq!(packed.len(), 800, "4:1 compression expected");
+
+        let mut dec = ImaAdpcmDecoder::default();
+        let mut decoded = Vec::new();
+        // Split across arbitrary chunk boundaries to verify streaming state.
+        dec.decode_stream_into(&packed[..333], &mut decoded);
+        dec.decode_stream_into(&packed[333..], &mut decoded);
+        assert_eq!(decoded.len(), orig.len());
+
+        let orig_s = samples(&orig);
+        let dec_s = samples(&decoded);
+        let mut mse = 0.0f64;
+        let mut sig = 0.0f64;
+        for (&a, &b) in orig_s.iter().zip(dec_s.iter()) {
+            let err = a as f64 - b as f64;
+            mse += err * err;
+            sig += (a as f64) * (a as f64);
+        }
+        let snr_db = 10.0 * (sig / mse.max(1.0)).log10();
+        assert!(snr_db > 25.0, "IMA-ADPCM stream SNR too low: {snr_db:.1} dB");
+
+        // Framed packet mode carries its own header.
+        let pkt = ImaAdpcmEncoder::encode_framed_packet(&orig);
+        let mut framed_out = Vec::new();
+        let mut framed_dec = ImaAdpcmDecoder::default();
+        framed_dec.decode_framed_packet(&pkt, &mut framed_out).unwrap();
+        assert_eq!(framed_out.len(), orig.len());
+        assert_eq!(
+            &framed_out[..2],
+            &orig[..2],
+            "first sample must match header predictor"
+        );
+        assert!(framed_dec.decode_framed_packet(&[0, 0], &mut framed_out).is_err());
     }
 }

@@ -8,6 +8,25 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub const PROTO_MAJOR: u32 = 2;
+pub const PROTO_MINOR: u32 = 1;
+pub const SERVER_NAME: &str = "AgentDeck IME";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Capabilities advertised by this server in `HELLO_ACK`, UDP discovery, and
+/// `/api/v1/status`.
+pub const SERVER_CAPABILITIES: &[&str] = &[
+    "audio_pcm",
+    "audio_ima_adpcm",
+    "audio_cancel",
+    "key_action",
+    "text_action",
+    "control",
+    "state_sync",
+    "ws",
+    "http",
+];
+
 pub const FRAME_AUDIO_START: u8 = 0x01;
 pub const FRAME_AUDIO_PCM: u8 = 0x02;
 pub const FRAME_AUDIO_STOP: u8 = 0x03;
@@ -17,13 +36,37 @@ pub const FRAME_PONG: u8 = 0x06;
 pub const FRAME_HELLO: u8 = 0x07;
 pub const FRAME_HELLO_ACK: u8 = 0x08;
 pub const FRAME_KEY_ACTION: u8 = 0x09;
+pub const FRAME_AUDIO_CANCEL: u8 = 0x0A;
+pub const FRAME_TEXT_ACTION: u8 = 0x0B;
+pub const FRAME_SERVER_STATE: u8 = 0x0C;
+pub const FRAME_CONTROL: u8 = 0x0D;
 
 /// Upper bound for one frame; a 60 s 16 kHz mono chunk is ~1.9 MB.
 pub const MAX_PAYLOAD: usize = 4 << 20;
 /// Upper bound for a `KEY_ACTION` JSON payload.
 pub const MAX_KEY_ACTION_BYTES: usize = 256;
+/// Upper bound for an `AUDIO_CANCEL` payload.
+pub const MAX_AUDIO_CANCEL_BYTES: usize = 256;
+/// Upper bound for a `TEXT_ACTION` JSON payload.
+pub const MAX_TEXT_ACTION_BYTES: usize = 8 * 1024;
+/// Upper bound for a `CONTROL` JSON payload.
+pub const MAX_CONTROL_BYTES: usize = 512;
 /// Maximum number of synthetic key presses accepted in a single `KEY_ACTION`.
 pub const MAX_KEY_ACTION_REPEAT: u32 = 10;
+
+/// Constant-time string comparison for bearer/token validation.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -298,11 +341,47 @@ pub fn read_frame_timed_cancellable<R: TimedRead + ?Sized>(
     }))
 }
 
+/// Wire audio encoding announced in `AUDIO_START.codec` (or HTTP query).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioCodec {
+    #[default]
+    PcmS16Le,
+    ImaAdpcm,
+}
+
+impl AudioCodec {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ima_adpcm" | "ima-adpcm" | "adpcm" => AudioCodec::ImaAdpcm,
+            _ => AudioCodec::PcmS16Le,
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "pcm" | "pcm_s16le" | "s16le" => Ok(AudioCodec::PcmS16Le),
+            "ima_adpcm" | "ima-adpcm" | "adpcm" => Ok(AudioCodec::ImaAdpcm),
+            _ => Err("不支持的音频编码格式"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AudioCodec::PcmS16Le => "pcm_s16le",
+            AudioCodec::ImaAdpcm => "ima_adpcm",
+        }
+    }
+}
+
 /// Parsed `AUDIO_START` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioStart {
     pub rate: u32,
     pub channels: u16,
+    pub codec: AudioCodec,
+    /// When `codec == ImaAdpcm` and true, every audio chunk begins with a
+    /// 4-byte `[predictor: i16 LE][step_index: u8][reserved: u8]` header.
+    pub adpcm_frame_header: bool,
 }
 
 impl Default for AudioStart {
@@ -310,6 +389,8 @@ impl Default for AudioStart {
         AudioStart {
             rate: 16_000,
             channels: 1,
+            codec: AudioCodec::PcmS16Le,
+            adpcm_frame_header: false,
         }
     }
 }
@@ -327,6 +408,10 @@ impl AudioStart {
             rate: Option<u32>,
             #[serde(default)]
             ch: Option<u16>,
+            #[serde(default)]
+            codec: Option<String>,
+            #[serde(default)]
+            adpcm_frame_header: Option<bool>,
         }
         if payload.is_empty() {
             return AudioStart::default();
@@ -339,21 +424,47 @@ impl AudioStart {
             Some(r) if (MIN_RATE..=MAX_RATE).contains(&r) => r,
             _ => 16_000,
         };
-        let channels = match raw.ch {
-            Some(2) => 2,
-            _ => 1,
+        let codec = raw
+            .codec
+            .as_deref()
+            .map(AudioCodec::from_str_lossy)
+            .unwrap_or(AudioCodec::PcmS16Le);
+        // IMA-ADPCM streams are mono (1 ch) so each nibble unpacks cleanly.
+        let channels = if codec == AudioCodec::ImaAdpcm {
+            1
+        } else {
+            match raw.ch {
+                Some(2) => 2,
+                _ => 1,
+            }
         };
-        AudioStart { rate, channels }
+        let adpcm_frame_header =
+            codec == AudioCodec::ImaAdpcm && raw.adpcm_frame_header.unwrap_or(false);
+        AudioStart {
+            rate,
+            channels,
+            codec,
+            adpcm_frame_header,
+        }
     }
 }
 
-/// Allowed remote key actions sent by `FRAME_KEY_ACTION` (`0x09`).
+/// Allowed remote key actions sent by `FRAME_KEY_ACTION` (`0x09`) and `/api/v1/key`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     Backspace,
     Enter,
     Comma,
     Period,
+    Undo,
+    Space,
+    Tab,
+    Esc,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 impl KeyAction {
@@ -363,16 +474,44 @@ impl KeyAction {
             KeyAction::Enter => "回车",
             KeyAction::Comma => "逗号",
             KeyAction::Period => "句号",
+            KeyAction::Undo => "撤销",
+            KeyAction::Space => "空格",
+            KeyAction::Tab => "Tab",
+            KeyAction::Esc => "Esc",
+            KeyAction::Delete => "Delete",
+            KeyAction::Up => "上",
+            KeyAction::Down => "下",
+            KeyAction::Left => "左",
+            KeyAction::Right => "右",
         }
     }
 
     /// Direct Unicode text emitted via `KEYEVENTF_UNICODE` without touching the
-    /// clipboard. Returns `None` for virtual-key actions (`Backspace`/`Enter`).
+    /// clipboard. Returns `None` for virtual-key actions.
     pub fn unicode_text(self) -> Option<&'static str> {
         match self {
             KeyAction::Comma => Some("，"),
             KeyAction::Period => Some("。"),
-            KeyAction::Backspace | KeyAction::Enter => None,
+            _ => None,
+        }
+    }
+
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "backspace" => Some(KeyAction::Backspace),
+            "enter" => Some(KeyAction::Enter),
+            "comma" => Some(KeyAction::Comma),
+            "period" => Some(KeyAction::Period),
+            "undo" => Some(KeyAction::Undo),
+            "space" => Some(KeyAction::Space),
+            "tab" => Some(KeyAction::Tab),
+            "esc" | "escape" => Some(KeyAction::Esc),
+            "delete" | "del" => Some(KeyAction::Delete),
+            "up" => Some(KeyAction::Up),
+            "down" => Some(KeyAction::Down),
+            "left" => Some(KeyAction::Left),
+            "right" => Some(KeyAction::Right),
+            _ => None,
         }
     }
 }
@@ -399,15 +538,81 @@ impl KeyActionRequest {
             repeat: Option<u32>,
         }
         let raw: Raw = serde_json::from_slice(payload).ok()?;
-        let key = match raw.key.trim().to_ascii_lowercase().as_str() {
-            "backspace" => KeyAction::Backspace,
-            "enter" => KeyAction::Enter,
-            "comma" => KeyAction::Comma,
-            "period" => KeyAction::Period,
-            _ => return None,
-        };
+        let key = KeyAction::parse_name(&raw.key)?;
         let repeat = raw.repeat.unwrap_or(1).clamp(1, MAX_KEY_ACTION_REPEAT);
         Some(KeyActionRequest { key, repeat })
+    }
+}
+
+/// Parsed `TEXT_ACTION` (`0x0B` / HTTP `/api/v1/text` / WS `text_action`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextActionRequest {
+    pub text: String,
+    pub enter: bool,
+}
+
+impl TextActionRequest {
+    pub fn from_json(payload: &[u8]) -> Result<Self, &'static str> {
+        if payload.is_empty() {
+            return Err("TEXT_ACTION payload 为空");
+        }
+        if payload.len() > MAX_TEXT_ACTION_BYTES {
+            return Err("TEXT_ACTION payload 超过 8 KiB 上限");
+        }
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            text: String,
+            #[serde(default)]
+            enter: Option<bool>,
+        }
+        let raw: Raw = serde_json::from_slice(payload).map_err(|_| "TEXT_ACTION JSON 格式错误")?;
+        if raw.text.trim().is_empty() {
+            return Err("文本不能为空");
+        }
+        Ok(TextActionRequest {
+            text: raw.text,
+            enter: raw.enter.unwrap_or(false),
+        })
+    }
+}
+
+/// Remote control operation (`0x0D CONTROL` / HTTP `/api/v1/control` / WS `control`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlOp {
+    SetAutoInject(bool),
+    SetAutoEnter(bool),
+    GetState,
+}
+
+impl ControlOp {
+    pub fn parse_json(payload: &[u8]) -> Result<Self, &'static str> {
+        if payload.is_empty() {
+            return Err("CONTROL payload 为空");
+        }
+        if payload.len() > MAX_CONTROL_BYTES {
+            return Err("CONTROL payload 超过 512 字节上限");
+        }
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            op: String,
+            #[serde(default)]
+            value: Option<bool>,
+        }
+        let raw: Raw = serde_json::from_slice(payload).map_err(|_| "CONTROL JSON 格式错误")?;
+        Self::from_parts(&raw.op, raw.value)
+    }
+
+    pub fn from_parts(op: &str, value: Option<bool>) -> Result<Self, &'static str> {
+        match op.trim().to_ascii_lowercase().as_str() {
+            "set_auto_inject" => Ok(ControlOp::SetAutoInject(
+                value.ok_or("缺少布尔字段 value")?,
+            )),
+            "set_auto_enter" => Ok(ControlOp::SetAutoEnter(
+                value.ok_or("缺少布尔字段 value")?,
+            )),
+            "get_state" => Ok(ControlOp::GetState),
+            _ => Err("不支持的 control op"),
+        }
     }
 }
 
@@ -672,9 +877,92 @@ mod tests {
     fn key_action_rejects_empty_oversized_broken_or_unknown_payloads() {
         assert!(KeyActionRequest::from_json(b"").is_none());
         assert!(KeyActionRequest::from_json(b"{oops").is_none());
-        assert!(KeyActionRequest::from_json(br#"{"key":"escape"}"#).is_none());
+        assert!(KeyActionRequest::from_json(br#"{"key":"f12"}"#).is_none());
         assert!(KeyActionRequest::from_json(br#"{"repeat":1}"#).is_none());
         let oversized = vec![b' '; MAX_KEY_ACTION_BYTES + 1];
         assert!(KeyActionRequest::from_json(&oversized).is_none());
+    }
+
+    #[test]
+    fn key_action_supports_extended_whitelist() {
+        for (name, expected) in [
+            ("undo", KeyAction::Undo),
+            ("space", KeyAction::Space),
+            ("tab", KeyAction::Tab),
+            ("esc", KeyAction::Esc),
+            ("ESCAPE", KeyAction::Esc),
+            ("delete", KeyAction::Delete),
+            ("del", KeyAction::Delete),
+            ("up", KeyAction::Up),
+            ("down", KeyAction::Down),
+            ("left", KeyAction::Left),
+            ("right", KeyAction::Right),
+        ] {
+            let body = serde_json::json!({ "key": name, "repeat": 2 }).to_string();
+            assert_eq!(
+                KeyActionRequest::from_json(body.as_bytes()),
+                Some(KeyActionRequest {
+                    key: expected,
+                    repeat: 2,
+                }),
+                "key={name}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_action_and_control_enforce_bounds_and_validation() {
+        assert_eq!(
+            TextActionRequest::from_json(br#"{"text":"hello","enter":true}"#).unwrap(),
+            TextActionRequest {
+                text: "hello".into(),
+                enter: true,
+            }
+        );
+        assert!(TextActionRequest::from_json(br#"{"text":"   "}"#).is_err());
+        assert!(TextActionRequest::from_json(b"").is_err());
+        let huge = format!(r#"{{"text":"{}"}}"#, "a".repeat(MAX_TEXT_ACTION_BYTES));
+        assert!(TextActionRequest::from_json(huge.as_bytes()).is_err());
+
+        assert_eq!(
+            ControlOp::parse_json(br#"{"op":"set_auto_inject","value":false}"#).unwrap(),
+            ControlOp::SetAutoInject(false)
+        );
+        assert_eq!(
+            ControlOp::parse_json(br#"{"op":"set_auto_enter","value":true}"#).unwrap(),
+            ControlOp::SetAutoEnter(true)
+        );
+        assert_eq!(
+            ControlOp::parse_json(br#"{"op":"get_state"}"#).unwrap(),
+            ControlOp::GetState
+        );
+        assert!(ControlOp::parse_json(br#"{"op":"set_auto_inject"}"#).is_err());
+        assert!(ControlOp::parse_json(br#"{"op":"drop_db"}"#).is_err());
+        let big_ctrl = vec![b' '; MAX_CONTROL_BYTES + 1];
+        assert!(ControlOp::parse_json(&big_ctrl).is_err());
+    }
+
+    #[test]
+    fn audio_start_parses_ima_adpcm_and_forces_mono() {
+        let s = AudioStart::from_json(
+            br#"{"rate":16000,"ch":2,"codec":"ima_adpcm","adpcm_frame_header":true}"#,
+        );
+        assert_eq!(s.codec, AudioCodec::ImaAdpcm);
+        assert_eq!(s.channels, 1);
+        assert!(s.adpcm_frame_header);
+        assert!(
+            !AudioStart::from_json(
+                br#"{"rate":16000,"codec":"pcm_s16le","adpcm_frame_header":true}"#
+            )
+            .adpcm_frame_header
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_compares_correctly() {
+        assert!(constant_time_eq("secret-1", "secret-1"));
+        assert!(!constant_time_eq("secret-1", "secret-2"));
+        assert!(!constant_time_eq("short", "much-longer"));
+        assert!(constant_time_eq("", ""));
     }
 }

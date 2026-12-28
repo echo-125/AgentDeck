@@ -12,6 +12,7 @@ use crate::audio::GateConfig;
 use crate::correct::{default_rules, TermRule};
 
 pub const DEFAULT_LISTEN_PORT: u16 = 7801;
+pub const DEFAULT_GATEWAY_PORT: u16 = 7802;
 pub const DEFAULT_WHISPER_PORT: u16 = 8181;
 pub const CONFIG_FILE: &str = "config.toml";
 
@@ -259,6 +260,12 @@ impl AsrSettings {
 #[serde(default)]
 pub struct Config {
     pub listen_port: u16,
+    /// Enable the HTTP + WebSocket universal access gateway.
+    pub gateway_enabled: bool,
+    /// Port for the HTTP REST + WebSocket gateway.
+    pub gateway_port: u16,
+    /// Optional shared bearer/query/hello token. Empty disables auth on LAN.
+    pub auth_token: String,
     pub asr_backend: AsrBackend,
     pub whisper_exe: String,
     pub llama_exe: String,
@@ -311,6 +318,9 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             listen_port: DEFAULT_LISTEN_PORT,
+            gateway_enabled: true,
+            gateway_port: DEFAULT_GATEWAY_PORT,
+            auth_token: String::new(),
             asr_backend: AsrBackend::Whisper,
             whisper_exe: default_whisper_exe(),
             llama_exe: default_llama_exe(),
@@ -431,6 +441,10 @@ impl Config {
         if self.listen_port == 0 {
             self.listen_port = DEFAULT_LISTEN_PORT;
         }
+        if self.gateway_port == 0 {
+            self.gateway_port = DEFAULT_GATEWAY_PORT;
+        }
+        self.auth_token = self.auth_token.trim().to_string();
         if self.whisper_port == 0 {
             self.whisper_port = DEFAULT_WHISPER_PORT;
         }
@@ -500,6 +514,11 @@ impl Config {
             AsrBackend::Whisper => PathBuf::from(&self.whisper_exe),
             AsrBackend::Llama => PathBuf::from(&self.llama_exe),
         }
+    }
+
+    /// True when LAN clients must supply `auth_token` to access the server.
+    pub fn auth_required(&self) -> bool {
+        !self.auth_token.trim().is_empty()
     }
 }
 
