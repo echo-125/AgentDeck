@@ -1,0 +1,98 @@
+name: Build iOS Modern Unsigned IPA
+
+on:
+  push:
+    paths:
+      - 'ios-modern/**'
+      - '.github/workflows/ios-modern-ipa.yml'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Attach IPA to GitHub Release (requires tag or creates latest draft)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and inspect environment
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          cd ios-modern
+          xcodegen generate --spec project.yml
+
+      - name: Build unsigned Release app for iOS device
+        run: |
+          xcodebuild build \
+            -project ios-modern/AgentDeckModern.xcodeproj \
+            -scheme AgentDeckModern \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_BITCODE=NO
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AgentDeckModern.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built app not found at $APP_PATH"
+            exit 1
+          fi
+
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+
+          IPA_NAME="AgentDeckModern-iOS15-unsigned.ipa"
+          (cd build/ipa && zip -r -y "../$IPA_NAME" Payload)
+
+          echo "=== Unsigned IPA Info ==="
+          ls -lh "build/$IPA_NAME"
+          shasum -a 256 "build/$IPA_NAME"
+
+          echo "IPA_PATH=build/$IPA_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgentDeckModern-iOS15-unsigned-ipa
+          path: ${{ env.IPA_PATH }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release (tag or manual option)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.IPA_PATH }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'ios-modern-latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'AgentDeck Modern iOS (Unsigned IPA)' }}
+          generate_release_notes: true
+          make_latest: "false"

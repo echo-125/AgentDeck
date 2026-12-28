@@ -1,0 +1,92 @@
+name: AgentDeckModern
+options:
+  bundleIdPrefix: com.agentdeck
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_BITCODE: NO
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+    SUPPORTS_MACCATALYST: NO
+    GENERATE_INFOPLIST_FILE: NO
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  AgentDeckModern:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+        type: group
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: AgentDeckModern
+        PRODUCT_BUNDLE_IDENTIFIER: com.agentdeck.modern
+        INFOPLIST_FILE: Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: wholemodule
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: AgentDeck
+        CFBundleName: AgentDeckModern
+        CFBundleIdentifier: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        CFBundleExecutable: "$(EXECUTABLE_NAME)"
+        CFBundlePackageType: APPL
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleDevelopmentRegion: zh-Hans
+        LSRequiresIPhoneOS: true
+        MinimumOSVersion: "15.0"
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarStyle: UIStatusBarStyleDefault
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        CFBundleURLTypes:
+          - CFBundleURLName: com.agentdeck.modern.url
+            CFBundleURLSchemes:
+              - agentdeck-ios
+        NSLocalNetworkUsageDescription: AgentDeck 需要访问局域网以自动发现并连接您的电脑端服务。
+        NSMicrophoneUsageDescription: AgentDeck 需要使用麦克风进行低延迟语音采集，并将音频流发送至电脑端进行识别。
+        NSCameraUsageDescription: AgentDeck 需要使用相机拍摄照片发送至电脑端，或进行本地离线文字识别（OCR）。
+        NSPhotoLibraryUsageDescription: AgentDeck 需要访问相册以选择图片发送至电脑端，或进行本地离线文字识别（OCR）。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+
+schemes:
+  AgentDeckModern:
+    build:
+      targets:
+        AgentDeckModern: all
+    run:
+      config: Debug
+    archive:
+      config: Release
