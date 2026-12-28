@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, GetStockObject, InvalidateRect,
-    RoundRect, SelectObject, HFONT, PS_SOLID, WHITE_BRUSH,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
+    DeleteObject, FillRect, GetPixel, GetStockObject, InvalidateRect, RedrawWindow, RoundRect,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBRUSH, HFONT, PS_SOLID,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -30,22 +32,22 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetDlgCtrlID,
-    GetDlgItem, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, LoadImageW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA,
-    HCURSOR, HICON, HMENU, HWND_BOTTOM, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY,
-    WM_PAINT, WM_SETFONT, WM_SETREDRAW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
-    WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetParent, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HCURSOR, HICON,
+    HMENU, HWND_BOTTOM, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETREDRAW,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::correct;
@@ -61,12 +63,70 @@ const METER_CLASS: &str = "AgentDeckIMEMeter";
 const BASE_W: i32 = 512;
 const BASE_H_COLLAPSED: i32 = 232;
 const BASE_H_EXPANDED: i32 = 548;
-const BASE_H_TAB: i32 = 496;
+const BASE_H_TAB: i32 = 554;
 const MARGIN: i32 = 12;
 const ROW: i32 = 26;
 const GAP: i32 = 9;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 700;
+const WM_CTLCOLORBTN_MSG: u32 = 0x0135;
+const WM_PRINTCLIENT_MSG: u32 = 0x0318;
+const BS_GROUPBOX_STYLE: u32 = 0x0000_0007;
+const ES_PASSWORD_STYLE: u32 = 0x0020;
+
+static ORIG_GROUPBOX_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Subclass procedure for `BS_GROUPBOX` controls on Tab 4.
+///
+/// Because every control uses `WS_CLIPSIBLINGS` to avoid flicker, the tab
+/// control behind a groupbox clips out the groupbox rectangle during paint,
+/// and Win32's default groupbox does not fill its own interior — leaving stale
+/// pixels from previously visible tabs. Painting the groupbox interior with
+/// the sampled tab pane brush makes every tab switch spotless.
+unsafe extern "system" fn groupbox_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let fill_with_tab_bg = |hdc: windows::Win32::Graphics::Gdi::HDC| -> bool {
+        let Ok(parent) = GetParent(hwnd) else {
+            return false;
+        };
+        let raw = GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Ui;
+        if raw.is_null() {
+            return false;
+        }
+        let brush = (*raw).tab_bg_brush;
+        if brush.0.is_null() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            FillRect(hdc, &rc, brush);
+            return true;
+        }
+        false
+    };
+
+    if msg == WM_ERASEBKGND {
+        let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut std::ffi::c_void);
+        if fill_with_tab_bg(hdc) {
+            return LRESULT(1);
+        }
+    } else if msg == WM_PRINTCLIENT_MSG {
+        let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut std::ffi::c_void);
+        let _ = fill_with_tab_bg(hdc);
+    }
+
+    let orig = ORIG_GROUPBOX_PROC.load(Ordering::Relaxed);
+    if orig != 0 {
+        let proc_fn: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
 
 /// Single-line vertical-center + ellipsis styles for STATIC controls so long
 /// text never wraps behind adjacent controls.
@@ -95,7 +155,9 @@ pub struct Ui {
     pub tab: usize,
     pub history_expanded: bool,
     pub history_count: usize,
-    pub tab_controls: [Vec<HWND>; 3],
+    pub tab_controls: [Vec<HWND>; 4],
+    pub tab_bg_color: COLORREF,
+    pub tab_bg_brush: HBRUSH,
     pub models: Vec<engine::ModelInfo>,
     pub tray: Option<crate::win::tray::Tray>,
     pub mic: Option<crate::win::mic::MicCapture>,
@@ -440,8 +502,9 @@ pub fn register_class() -> bool {
     unsafe { RegisterClassExW(&wc) != 0 }
 }
 
-/// Creates the window, builds every control, and shows it.
-pub fn create(state: Arc<AppState>) -> Option<HWND> {
+/// Creates the window, builds every control, and shows it unless
+/// `start_minimized` is true (e.g. launched with `--minimized` at login).
+pub fn create(state: Arc<AppState>, start_minimized: bool) -> Option<HWND> {
     let class = wide(CLASS_NAME);
     let title = wide(WINDOW_TITLE);
     let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
@@ -471,8 +534,10 @@ pub fn create(state: Arc<AppState>) -> Option<HWND> {
     }
     .ok()?;
 
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+    if !start_minimized {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
     }
     Some(hwnd)
 }
@@ -522,7 +587,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             tab: 0,
             history_expanded: false,
             history_count: 0,
-            tab_controls: [Vec::new(), Vec::new(), Vec::new()],
+            tab_controls: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            tab_bg_color: COLORREF(0x00FFFFFF),
+            tab_bg_brush: HBRUSH::default(),
             models: Vec::new(),
             tray: None,
             mic: None,
@@ -559,8 +626,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             cfg.mini_window_y,
         );
         build_controls(&mut ui);
+        if let Some(tabs) = ui.child(id::TABS) {
+            let color = sample_tab_pane_color(tabs);
+            ui.tab_bg_color = color;
+            ui.tab_bg_brush = unsafe { CreateSolidBrush(color) };
+        }
         attach_tooltips(&mut ui);
         load_config_into_controls(&mut ui);
+        load_system_settings_into_controls(&mut ui);
         refresh_models(&mut ui);
         refresh_history(&mut ui);
         refresh_status(&mut ui);
@@ -620,6 +693,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         if !ui.font_bold.0.is_null() {
             unsafe {
                 let _ = DeleteObject(ui.font_bold);
+            }
+        }
+        if !ui.tab_bg_brush.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(ui.tab_bg_brush);
             }
         }
         drop(ui);
@@ -690,6 +768,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if tag == Notify::History as usize {
                 refresh_history(ui);
             }
+            if tag == Notify::Balloon as usize {
+                if let Some((title, text)) = ui.state.take_balloon() {
+                    if let Some(tray) = ui.tray.as_ref() {
+                        tray.show_balloon(&title, &text);
+                    }
+                }
+            }
             refresh_status(ui);
             LRESULT(0)
         }
@@ -741,11 +826,24 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                             unsafe { SendMessageW(tabs, TCM_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
                         if sel >= 0 {
                             ui.tab = (sel as usize).min(TAB_TITLES.len() - 1);
+                            if ui.tab == 3 {
+                                load_system_settings_into_controls(ui);
+                            }
                         }
                     }
                     show_tab(ui);
                     resize_for_current_view(ui);
                     relayout(ui);
+                    // Force the tab control and all children to repaint immediately
+                    // so switching between tabs never shows stale pixels.
+                    unsafe {
+                        let _ = RedrawWindow(
+                            ui.hwnd,
+                            None,
+                            None,
+                            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                        );
+                    }
                     refresh_status(ui);
                 } else if hdr.idFrom == id::MON_HISTORY as usize && hdr.code == LVN_ITEMCHANGED {
                     sync_selected_text(ui, lparam);
@@ -767,35 +865,45 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             );
             LRESULT(1)
         }
-        WM_CTLCOLORSTATIC => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN_MSG => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut std::ffi::c_void);
             let child_hwnd = HWND(lparam.0 as *mut std::ffi::c_void);
             let ctrl_id = unsafe { GetDlgCtrlID(child_hwnd) };
-            // Only the top-bar STATUS label sits on the grey dialog chrome.
-            // Everything inside the Common-Controls v6 tab page sits on white,
-            // so matching the background removes the grey stripe artefacts.
-            let on_tab_page = ctrl_id != id::STATUS;
-            let brush = unsafe {
-                if on_tab_page {
-                    windows::Win32::Graphics::Gdi::HBRUSH(GetStockObject(WHITE_BRUSH).0)
+            // Only the top-bar STATUS label and top-bar buttons sit on the
+            // grey dialog chrome. Everything inside the Tab page uses the
+            // sampled Tab pane color so no stark white rectangles appear.
+            let on_tab_page = !matches!(
+                ctrl_id,
+                id::STATUS | id::BTN_TOGGLE_INJECT | id::BTN_TOGGLE_ENTER
+            );
+            let (brush, bg_color) = if on_tab_page {
+                if !ui.tab_bg_brush.0.is_null() {
+                    (ui.tab_bg_brush, ui.tab_bg_color)
                 } else {
-                    windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                        windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                    (
+                        unsafe { HBRUSH(GetStockObject(WHITE_BRUSH).0) },
+                        COLORREF(0x00FFFFFF),
                     )
                 }
+            } else {
+                (
+                    unsafe {
+                        windows::Win32::Graphics::Gdi::GetSysColorBrush(
+                            windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                        )
+                    },
+                    COLORREF(unsafe {
+                        windows::Win32::Graphics::Gdi::GetSysColor(
+                            windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+                        )
+                    }),
+                )
             };
             unsafe {
                 windows::Win32::Graphics::Gdi::SetBkMode(
                     hdc,
                     windows::Win32::Graphics::Gdi::OPAQUE,
                 );
-                let bg_color = if on_tab_page {
-                    COLORREF(0x00FFFFFF)
-                } else {
-                    COLORREF(windows::Win32::Graphics::Gdi::GetSysColor(
-                        windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
-                    ))
-                };
                 windows::Win32::Graphics::Gdi::SetBkColor(hdc, bg_color);
                 let color = if ctrl_id == id::STATUS {
                     if ui.state.config_error().is_some() {
@@ -805,7 +913,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     } else {
                         COLORREF(0x00585858)
                     }
-                } else if ctrl_id == id::MON_DEVICES || ctrl_id == id::MON_LAST {
+                } else if ctrl_id == id::MON_DEVICES
+                    || ctrl_id == id::MON_LAST
+                    || ctrl_id == id::SYS_NET_HINT
+                {
                     COLORREF(0x00525964)
                 } else {
                     COLORREF(windows::Win32::Graphics::Gdi::GetSysColor(
@@ -1028,6 +1139,97 @@ fn resize_for_current_view(ui: &Ui) {
     }
 }
 
+/// Samples the exact themed background pixel of a Common-Controls v6 Tab body
+/// via `uxtheme.dll`, falling back to `COLOR_WINDOW` if unthemed.
+fn sample_tab_pane_color(tabs: HWND) -> COLORREF {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let fallback = COLORREF(unsafe {
+        windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_WINDOW)
+    });
+    let dll = wide("uxtheme.dll");
+    let Ok(hmod) = (unsafe { LoadLibraryW(pcwstr(&dll)) }) else {
+        return fallback;
+    };
+    type FnOpenTheme = unsafe extern "system" fn(HWND, *const u16) -> isize;
+    type FnCloseTheme = unsafe extern "system" fn(isize) -> i32;
+    type FnDrawBg = unsafe extern "system" fn(
+        isize,
+        windows::Win32::Graphics::Gdi::HDC,
+        i32,
+        i32,
+        *const RECT,
+        *const RECT,
+    ) -> i32;
+
+    let (Some(p_open), Some(p_close), Some(p_draw)) = (unsafe {
+        (
+            GetProcAddress(hmod, windows::core::PCSTR(c"OpenThemeData".as_ptr().cast())),
+            GetProcAddress(hmod, windows::core::PCSTR(c"CloseThemeData".as_ptr().cast())),
+            GetProcAddress(hmod, windows::core::PCSTR(c"DrawThemeBackground".as_ptr().cast())),
+        )
+    }) else {
+        return fallback;
+    };
+    let open: FnOpenTheme = unsafe { std::mem::transmute(p_open) };
+    let close: FnCloseTheme = unsafe { std::mem::transmute(p_close) };
+    let draw: FnDrawBg = unsafe { std::mem::transmute(p_draw) };
+
+    let cls = wide("TAB");
+    let htheme = unsafe { open(tabs, cls.as_ptr()) };
+    if htheme == 0 {
+        return fallback;
+    }
+
+    unsafe {
+        let hdc = CreateCompatibleDC(windows::Win32::Graphics::Gdi::HDC::default());
+        if hdc.is_invalid() {
+            close(htheme);
+            return fallback;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 16,
+                biHeight: -16,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(hdc);
+            close(htheme);
+            return fallback;
+        };
+        let old = SelectObject(hdc, bmp);
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
+        };
+        // TABP_BODY = 10, state = 0 (normal tab interior on Win10/11).
+        let hr = draw(htheme, hdc, 10, 0, &rc, std::ptr::null());
+        let px = if hr >= 0 {
+            GetPixel(hdc, 8, 8)
+        } else {
+            COLORREF(0xFFFF_FFFF)
+        };
+        SelectObject(hdc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(hdc);
+        close(htheme);
+        if px.0 == 0xFFFF_FFFF {
+            fallback
+        } else {
+            px
+        }
+    }
+}
+
 fn relayout(ui: &Ui) {
     let mut client = RECT::default();
     if unsafe { GetClientRect(ui.hwnd, &mut client) }.is_err() {
@@ -1087,7 +1289,8 @@ fn relayout(ui: &Ui) {
     match ui.tab {
         0 => layout_monitor(ui, ix, iy, iw, ih, dpi),
         1 => layout_models(ui, ix, iy, iw, ih, dpi),
-        _ => layout_params(ui, ix, iy, iw, ih, dpi),
+        2 => layout_params(ui, ix, iy, iw, ih, dpi),
+        _ => layout_system_settings(ui, ix, iy, iw, ih, dpi),
     }
 }
 
@@ -1178,18 +1381,27 @@ fn layout_monitor(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     );
 }
 
-/// Sets the history list's column widths to fill the available width.
-fn size_history_columns(ui: &Ui, w: i32, dpi: u32) {
+/// Sets the history list's column widths to fit its real client area without
+/// introducing a superfluous horizontal scrollbar.
+fn size_history_columns(ui: &Ui, fallback_w: i32, dpi: u32) {
     let Some(list) = ui.child(id::MON_HISTORY) else {
         return;
     };
+    let mut rc = RECT::default();
+    let client_w = if unsafe { GetClientRect(list, &mut rc) }.is_ok() && rc.right > rc.left {
+        rc.right - rc.left
+    } else {
+        (fallback_w - scale(4, dpi)).max(100)
+    };
+    let avail = (client_w - scale(2, dpi)).max(100);
     let fixed: i32 = HISTORY_COLUMNS[..4]
         .iter()
         .map(|(_, cw)| scale(*cw, dpi))
         .sum();
+    let last_w = (avail - fixed).max(scale(80, dpi));
     for (i, (_, cw)) in HISTORY_COLUMNS.iter().enumerate() {
         let width = if i == HISTORY_COLUMNS.len() - 1 {
-            (w - fixed).max(scale(*cw, dpi))
+            last_w
         } else {
             scale(*cw, dpi)
         };
@@ -1197,12 +1409,36 @@ fn size_history_columns(ui: &Ui, w: i32, dpi: u32) {
             SendMessageW(list, LVM_SETCOLUMNWIDTH, WPARAM(i), LPARAM(width as isize));
         }
     }
-    // A list view created at 10x10 and then resized does not always paint its
-    // header or its background until something invalidates it. Only queue the
-    // repaint here: calling `UpdateWindow` would paint the list synchronously,
-    // before the tab control's own queued `WM_PAINT`, which is what made the
-    // tabs paint over the history body.
     unsafe {
+        let _ = InvalidateRect(list, None, false);
+    }
+}
+
+/// Sizes the model list columns to fill its exact client area (zero h-scroll).
+fn size_model_columns(ui: &Ui, fallback_w: i32, dpi: u32) {
+    let Some(list) = ui.child(id::MOD_LIST) else {
+        return;
+    };
+    let mut rc = RECT::default();
+    let client_w = if unsafe { GetClientRect(list, &mut rc) }.is_ok() && rc.right > rc.left {
+        rc.right - rc.left
+    } else {
+        (fallback_w - scale(4, dpi)).max(100)
+    };
+    let avail = (client_w - scale(2, dpi)).max(100);
+    let size_w = scale(72, dpi);
+    let note_w = scale(120, dpi);
+    let model_w = (avail - size_w - note_w).max(scale(140, dpi));
+    let actual_note_w = (avail - model_w - size_w).max(scale(60, dpi));
+    unsafe {
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, WPARAM(0), LPARAM(model_w as isize));
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, WPARAM(1), LPARAM(size_w as isize));
+        SendMessageW(
+            list,
+            LVM_SETCOLUMNWIDTH,
+            WPARAM(2),
+            LPARAM(actual_note_w as isize),
+        );
         let _ = InvalidateRect(list, None, false);
     }
 }
@@ -1210,10 +1446,12 @@ fn size_history_columns(ui: &Ui, w: i32, dpi: u32) {
 fn layout_models(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     let row = scale(ROW, dpi);
     let gap = scale(GAP, dpi);
-    let status_h = row * 2 + scale(4, dpi);
+    // Reserve room for 4 crisp status lines (state, port/model, VRAM, latest log).
+    let status_h = scale(88, dpi);
     let list_h = (h - status_h - row * 2 - gap * 3).max(scale(96, dpi));
 
     place(ui, id::MOD_LIST, Rect::new(x, y, w, list_h), dpi);
+    size_model_columns(ui, w, dpi);
     let mut cy = y + list_h + gap;
     place(ui, id::MOD_STATUS, Rect::new(x, cy, w, status_h), dpi);
     cy += status_h + gap;
@@ -1349,17 +1587,19 @@ fn layout_params(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
         place(ui, *ctrl, Rect::new(cx + label_w, cy, field_w, row), dpi);
     }
     cy += row + gap / 2;
-    // Checkboxes need the whole cell rather than a label + field pair.
+    // Put all 3 checkboxes on one clean row unless extremely narrow.
+    let chk_cols = if w >= scale(330, dpi) { 3 } else { 1 };
+    let chk_w = (w - gap * (chk_cols - 1)) / chk_cols;
     for (i, ctrl) in [id::PAR_NORM, id::PAR_NF, id::PAR_CORRECT]
         .iter()
         .enumerate()
     {
-        let col = (i as i32) % cols;
+        let col = (i as i32) % chk_cols;
         if i > 0 && col == 0 {
-            cy += row + gap / 2;
+            cy += row + scale(2, dpi);
         }
-        let cx = x + col * (cell_w + gap);
-        place(ui, *ctrl, Rect::new(cx, cy, cell_w, row), dpi);
+        let cx = x + col * (chk_w + gap);
+        place(ui, *ctrl, Rect::new(cx, cy, chk_w, row), dpi);
     }
     cy += row + gap;
 
@@ -1377,22 +1617,222 @@ fn layout_params(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
     place(
         ui,
         id::PAR_BTN_RESET,
-        Rect::new(x + 2 * (bw + gap), cy, bw, row),
+        Rect::new(x + 2 * (bw + gap), cy, w - 2 * (bw + gap), row),
         dpi,
     );
     cy += row + gap;
 
-    let avail = (h - (cy - y) - row - gap).max(scale(120, dpi));
-    let prompt_h = avail / 2;
+    let lbl_h = scale(18, dpi);
+    let bottom_pad = scale(4, dpi);
+    let apply_y = y + h - row - bottom_pad;
+    let remaining = (apply_y - cy - gap - lbl_h * 2 - scale(10, dpi)).max(scale(116, dpi));
+    let prompt_h = remaining / 2;
+    let terms_h = remaining - prompt_h;
+
+    place(ui, id::PAR_PROMPT_LABEL, Rect::new(x, cy, w, lbl_h), dpi);
+    cy += lbl_h + scale(2, dpi);
     place(ui, id::PAR_PROMPT, Rect::new(x, cy, w, prompt_h), dpi);
-    cy += prompt_h + gap / 2;
-    let terms_h = (h - (cy - y) - row - gap / 2).max(scale(64, dpi));
+    cy += prompt_h + scale(8, dpi);
+
+    place(ui, id::PAR_TERMS_LABEL, Rect::new(x, cy, w, lbl_h), dpi);
+    cy += lbl_h + scale(2, dpi);
     place(ui, id::PAR_TERMS, Rect::new(x, cy, w, terms_h), dpi);
-    cy += terms_h + gap / 2;
+
     place(
         ui,
         id::PAR_BTN_APPLY,
-        Rect::new(x + w - bw, cy, bw, row),
+        Rect::new(x + w - bw, apply_y, bw, row),
+        dpi,
+    );
+}
+
+fn layout_system_settings(ui: &Ui, x: i32, y: i32, w: i32, h: i32, dpi: u32) {
+    let row = scale(24, dpi);
+    let pad = scale(12, dpi);
+    let gap = scale(8, dpi);
+    let combo_h = row + scale(120, dpi);
+    let mut cy = y;
+
+    // Group 1: Startup & runtime
+    let g1_h = scale(82, dpi);
+    place(ui, id::SYS_GRP_STARTUP, Rect::new(x, cy, w, g1_h), dpi);
+    let half = (w - pad * 2 - gap) / 2;
+    place(
+        ui,
+        id::SYS_AUTOSTART,
+        Rect::new(x + pad, cy + scale(22, dpi), w - pad * 2, row),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_AUTO_ENGINE,
+        Rect::new(x + pad, cy + scale(50, dpi), half, row),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_SAVE_WAV,
+        Rect::new(x + pad + half + gap, cy + scale(50, dpi), half, row),
+        dpi,
+    );
+    cy += g1_h + gap;
+
+    // Group 2: Floating mini window
+    let g2_h = scale(82, dpi);
+    place(ui, id::SYS_GRP_MINI, Rect::new(x, cy, w, g2_h), dpi);
+    place(
+        ui,
+        id::SYS_MINI_ENABLE,
+        Rect::new(x + pad, cy + scale(22, dpi), w - pad * 2, row),
+        dpi,
+    );
+    let mode_lbl_w = scale(58, dpi);
+    let mode_w = scale(84, dpi);
+    let op_lbl_w = scale(126, dpi);
+    let op_x = x + pad + mode_lbl_w + mode_w + gap * 2;
+    let op_w = (x + w - pad - op_x - op_lbl_w).max(scale(54, dpi));
+    place(
+        ui,
+        id::SYS_MINI_MODE_LBL,
+        Rect::new(x + pad, cy + scale(52, dpi), mode_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_MINI_MODE,
+        Rect::new(x + pad + mode_lbl_w, cy + scale(49, dpi), mode_w, combo_h),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_MINI_OPACITY_LBL,
+        Rect::new(op_x, cy + scale(52, dpi), op_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_MINI_OPACITY,
+        Rect::new(op_x + op_lbl_w, cy + scale(49, dpi), op_w, row),
+        dpi,
+    );
+    cy += g2_h + gap;
+
+    // Group 3: LAN & HTTP/WS Gateway
+    let g3_h = scale(114, dpi);
+    place(ui, id::SYS_GRP_NET, Rect::new(x, cy, w, g3_h), dpi);
+    let port_lbl_w = scale(58, dpi);
+    let port_w = scale(54, dpi);
+    let gw_chk_w = scale(146, dpi);
+    let gw_lbl_w = scale(58, dpi);
+    let gw_chk_x = x + pad + port_lbl_w + port_w + scale(10, dpi);
+    let gw_port_x = gw_chk_x + gw_chk_w + scale(6, dpi);
+    let gw_port_w = (x + w - pad - gw_port_x - gw_lbl_w).max(scale(52, dpi));
+    place(
+        ui,
+        id::SYS_TCP_PORT_LBL,
+        Rect::new(x + pad, cy + scale(24, dpi), port_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_TCP_PORT,
+        Rect::new(x + pad + port_lbl_w, cy + scale(21, dpi), port_w, row),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_GW_ENABLE,
+        Rect::new(gw_chk_x, cy + scale(21, dpi), gw_chk_w, row),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_GW_PORT_LBL,
+        Rect::new(gw_port_x, cy + scale(24, dpi), gw_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_GW_PORT,
+        Rect::new(gw_port_x + gw_lbl_w, cy + scale(21, dpi), gw_port_w, row),
+        dpi,
+    );
+    let tok_lbl_w = scale(104, dpi);
+    place(
+        ui,
+        id::SYS_TOKEN_LBL,
+        Rect::new(x + pad, cy + scale(56, dpi), tok_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_TOKEN,
+        Rect::new(
+            x + pad + tok_lbl_w,
+            cy + scale(53, dpi),
+            w - pad * 2 - tok_lbl_w,
+            row,
+        ),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_NET_HINT,
+        Rect::new(x + pad, cy + scale(84, dpi), w - pad * 2, scale(20, dpi)),
+        dpi,
+    );
+    cy += g3_h + gap;
+
+    // Group 4: Image & text injection
+    let g4_h = scale(82, dpi);
+    place(ui, id::SYS_GRP_INJECT, Rect::new(x, cy, w, g4_h), dpi);
+    let img_lbl_w = scale(68, dpi);
+    place(
+        ui,
+        id::SYS_IMG_MODE_LBL,
+        Rect::new(x + pad, cy + scale(24, dpi), img_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_IMG_MODE,
+        Rect::new(
+            x + pad + img_lbl_w,
+            cy + scale(21, dpi),
+            w - pad * 2 - img_lbl_w,
+            combo_h,
+        ),
+        dpi,
+    );
+    let punc_lbl_w = scale(122, dpi);
+    place(
+        ui,
+        id::SYS_TRASH_PUNC_LBL,
+        Rect::new(x + pad, cy + scale(54, dpi), punc_lbl_w, scale(20, dpi)),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_TRASH_PUNC,
+        Rect::new(x + pad + punc_lbl_w, cy + scale(51, dpi), scale(72, dpi), row),
+        dpi,
+    );
+
+    // Bottom action row
+    let btn_row = scale(ROW, dpi);
+    let bottom_y = y + h - btn_row - scale(4, dpi);
+    let bw = (w - gap * 2) / 3;
+    place(ui, id::SYS_BTN_OPEN_DIR, Rect::new(x, bottom_y, bw, btn_row), dpi);
+    place(
+        ui,
+        id::SYS_BTN_OPEN_CFG,
+        Rect::new(x + bw + gap, bottom_y, bw, btn_row),
+        dpi,
+    );
+    place(
+        ui,
+        id::SYS_BTN_SAVE,
+        Rect::new(x + 2 * (bw + gap), bottom_y, w - 2 * (bw + gap), btn_row),
         dpi,
     );
 }
@@ -1530,6 +1970,7 @@ fn build_controls(ui: &mut Ui) {
     let mut monitor = Vec::new();
     let mut models = Vec::new();
     let mut params = Vec::new();
+    let mut sys = Vec::new();
 
     // ---- monitor
     monitor.push(create_child(
@@ -1730,11 +2171,27 @@ fn build_controls(ui: &mut Ui) {
     ));
     params.push(create_child(
         parent,
+        static_class(),
+        "热词提示（initial_prompt）",
+        SINGLE_LINE_STATIC,
+        WINDOW_EX_STYLE(0),
+        id::PAR_PROMPT_LABEL,
+    ));
+    params.push(create_child(
+        parent,
         edit_class(),
         "",
         MULTILINE | WS_VSCROLL.0 | WS_BORDER.0,
         WS_EX_CLIENTEDGE,
         id::PAR_PROMPT,
+    ));
+    params.push(create_child(
+        parent,
+        static_class(),
+        "术语修正规则（每行：错词 => 正词）",
+        SINGLE_LINE_STATIC,
+        WINDOW_EX_STYLE(0),
+        id::PAR_TERMS_LABEL,
     ));
     params.push(create_child(
         parent,
@@ -1767,10 +2224,133 @@ fn build_controls(ui: &mut Ui) {
         ));
     }
 
+    // ---- system settings (Tab 4)
+    let group_hwnds = [
+        create_child(parent, button_class(), "启动与运行", BS_GROUPBOX_STYLE, WINDOW_EX_STYLE(0), id::SYS_GRP_STARTUP),
+        create_child(parent, button_class(), "悬浮窗设置", BS_GROUPBOX_STYLE, WINDOW_EX_STYLE(0), id::SYS_GRP_MINI),
+        create_child(parent, button_class(), "局域网与接入网关", BS_GROUPBOX_STYLE, WINDOW_EX_STYLE(0), id::SYS_GRP_NET),
+        create_child(parent, button_class(), "图片与文本注入", BS_GROUPBOX_STYLE, WINDOW_EX_STYLE(0), id::SYS_GRP_INJECT),
+    ];
+    for g in group_hwnds {
+        if let Some(gb) = g {
+            let prev = unsafe {
+                SetWindowLongPtrW(gb, GWLP_WNDPROC, groupbox_wndproc as *const () as isize)
+            };
+            if prev != 0 && ORIG_GROUPBOX_PROC.load(Ordering::Relaxed) == 0 {
+                ORIG_GROUPBOX_PROC.store(prev, Ordering::Relaxed);
+            }
+        }
+        sys.push(g);
+    }
+
+    for (ctrl, text) in [
+        (id::SYS_AUTOSTART, "开机自动启动（静默到托盘）"),
+        (id::SYS_AUTO_ENGINE, "启动时自动运行 ASR 引擎"),
+        (id::SYS_SAVE_WAV, "保存最后一段音频 (last.wav)"),
+        (id::SYS_MINI_ENABLE, "启用常驻迷你悬浮窗"),
+        (id::SYS_GW_ENABLE, "启用 HTTP/WS 网关"),
+    ] {
+        sys.push(create_child(
+            parent,
+            button_class(),
+            text,
+            BS_AUTOCHECKBOX as u32,
+            WINDOW_EX_STYLE(0),
+            ctrl,
+        ));
+    }
+
+    for (ctrl, text) in [
+        (id::SYS_MINI_MODE_LBL, "默认形态"),
+        (id::SYS_MINI_OPACITY_LBL, "不透明度 (100-255)"),
+        (id::SYS_TCP_PORT_LBL, "TCP 端口"),
+        (id::SYS_GW_PORT_LBL, "网关端口"),
+        (id::SYS_TOKEN_LBL, "访问鉴权 Token"),
+        (id::SYS_NET_HINT, "说明：留空为局域网开放；端口或网关开关变更需重启生效"),
+        (id::SYS_IMG_MODE_LBL, "收图行为"),
+        (id::SYS_TRASH_PUNC_LBL, "短句去标点阈值"),
+    ] {
+        sys.push(create_child(
+            parent,
+            static_class(),
+            text,
+            SINGLE_LINE_STATIC,
+            WINDOW_EX_STYLE(0),
+            ctrl,
+        ));
+    }
+
+    sys.push(create_child(
+        parent,
+        combo_class(),
+        "",
+        (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0,
+        WINDOW_EX_STYLE(0),
+        id::SYS_MINI_MODE,
+    ));
+    if let Some(h) = ui.child(id::SYS_MINI_MODE) {
+        for label in ["胶囊", "悬浮球"] {
+            let w = wide(label);
+            unsafe {
+                SendMessageW(h, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+            }
+        }
+    }
+
+    sys.push(create_child(
+        parent,
+        combo_class(),
+        "",
+        (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0,
+        WINDOW_EX_STYLE(0),
+        id::SYS_IMG_MODE,
+    ));
+    if let Some(h) = ui.child(id::SYS_IMG_MODE) {
+        for label in ["智能检测输入区自动粘贴", "仅存入剪贴板", "总是直接粘贴"] {
+            let w = wide(label);
+            unsafe {
+                SendMessageW(h, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+            }
+        }
+    }
+
+    for (ctrl, extra) in [
+        (id::SYS_MINI_OPACITY, 0u32),
+        (id::SYS_TCP_PORT, 0),
+        (id::SYS_GW_PORT, 0),
+        (id::SYS_TOKEN, ES_PASSWORD_STYLE),
+        (id::SYS_TRASH_PUNC, 0),
+    ] {
+        sys.push(create_child(
+            parent,
+            edit_class(),
+            "",
+            WS_BORDER.0 | extra,
+            WS_EX_CLIENTEDGE,
+            ctrl,
+        ));
+    }
+
+    for (ctrl, text) in [
+        (id::SYS_BTN_OPEN_DIR, "打开配置目录"),
+        (id::SYS_BTN_OPEN_CFG, "打开 config.toml"),
+        (id::SYS_BTN_SAVE, "保存设置"),
+    ] {
+        sys.push(create_child(
+            parent,
+            button_class(),
+            text,
+            BS_PUSHBUTTON as u32,
+            WINDOW_EX_STYLE(0),
+            ctrl,
+        ));
+    }
+
     ui.tab_controls = [
         monitor.into_iter().flatten().collect(),
         models.into_iter().flatten().collect(),
         params.into_iter().flatten().collect(),
+        sys.into_iter().flatten().collect(),
     ];
 
     if let Some(h) = ui.child(id::MON_HISTORY) {
@@ -1811,6 +2391,28 @@ fn build_controls(ui: &mut Ui) {
     // sit on top of them in Z order (new children are placed above older
     // siblings). Push it to the bottom so the page contents always paint over
     // its background.
+    // Keep groupboxes behind their inner controls, and keep the tab control
+    // at the very bottom so page contents always paint over its background.
+    for gid in [
+        id::SYS_GRP_STARTUP,
+        id::SYS_GRP_MINI,
+        id::SYS_GRP_NET,
+        id::SYS_GRP_INJECT,
+    ] {
+        if let Some(gb) = ui.child(gid) {
+            unsafe {
+                let _ = SetWindowPos(
+                    gb,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
     if let Some(tabs) = ui.child(id::TABS) {
         unsafe {
             let _ = SetWindowPos(
@@ -1893,6 +2495,35 @@ fn all_control_ids() -> Vec<i32> {
         id::PAR_BTN_SAVE_PRESET,
         id::PAR_BTN_RESET,
         id::PAR_CORRECT,
+        id::PAR_PROMPT_LABEL,
+        id::PAR_TERMS_LABEL,
+        id::SYS_GRP_STARTUP,
+        id::SYS_AUTOSTART,
+        id::SYS_AUTO_ENGINE,
+        id::SYS_SAVE_WAV,
+        id::SYS_GRP_MINI,
+        id::SYS_MINI_ENABLE,
+        id::SYS_MINI_MODE_LBL,
+        id::SYS_MINI_MODE,
+        id::SYS_MINI_OPACITY_LBL,
+        id::SYS_MINI_OPACITY,
+        id::SYS_GRP_NET,
+        id::SYS_TCP_PORT_LBL,
+        id::SYS_TCP_PORT,
+        id::SYS_GW_ENABLE,
+        id::SYS_GW_PORT_LBL,
+        id::SYS_GW_PORT,
+        id::SYS_TOKEN_LBL,
+        id::SYS_TOKEN,
+        id::SYS_NET_HINT,
+        id::SYS_GRP_INJECT,
+        id::SYS_IMG_MODE_LBL,
+        id::SYS_IMG_MODE,
+        id::SYS_TRASH_PUNC_LBL,
+        id::SYS_TRASH_PUNC,
+        id::SYS_BTN_OPEN_DIR,
+        id::SYS_BTN_OPEN_CFG,
+        id::SYS_BTN_SAVE,
     ];
     v.extend((0..8).map(|i| id::PAR_LABEL + i));
     v
@@ -2103,10 +2734,14 @@ fn refresh_status(ui: &mut Ui) {
     } else {
         ""
     };
-    let phase = if lv.phase.is_empty() {
-        ""
+    let phase = if !lv.phase.is_empty() {
+        lv.phase.as_str()
+    } else if dev.recording > 0 {
+        "录音中"
+    } else if engine.running {
+        "空闲"
     } else {
-        &lv.phase
+        ""
     };
     let text = if phase.is_empty() {
         format!("{dot} · {model}{cfg_warn}")
@@ -2141,11 +2776,20 @@ fn refresh_status(ui: &mut Ui) {
     } else {
         ui.lan_ip.clone()
     };
-    let listen_label = format!("{lan}:{}", cfg.listen_port);
+    let listen_label = if cfg.gateway_enabled {
+        format!("{lan}:{} / HTTP {}", cfg.listen_port, cfg.gateway_port)
+    } else {
+        format!("{lan}:{}", cfg.listen_port)
+    };
+    let idle_listen_label = if cfg.gateway_enabled {
+        format!("TCP {} / HTTP {}", cfg.listen_port, cfg.gateway_port)
+    } else {
+        format!("TCP {}", cfg.listen_port)
+    };
 
     // Monitor tab live text (denoised single-line summaries; full diagnostics
     // live in hover tooltips so nothing gets harshly truncated at default width).
-    let device_line = format_device_summary(&dev, &listen_label);
+    let device_line = format_device_summary(&dev, &idle_listen_label);
     set_cached_text(hwnd, id::MON_DEVICES, &mut ui.cached_devices, &device_line);
 
     let meter_mode = if lv.phase == "录音中" || dev.recording > 0 {
@@ -2281,6 +2925,7 @@ fn refresh_status(ui: &mut Ui) {
             event_is_error: ev.is_error,
             event_short: &ev.short,
             event_preview: &ev.preview,
+            event_flash_ms: ev.flash_ms,
             auto_inject: st.toggles.auto_inject(),
             auto_enter: st.toggles.auto_enter(),
             tooltip: &mini_tip,
@@ -2291,43 +2936,45 @@ fn refresh_status(ui: &mut Ui) {
         overlay.update_from_status(show_legacy, &lv.phase, lv.rms, &last);
     }
 
-    // Model tab status.
+    // Model tab status: 4 crisp non-clipping lines.
     if ui.tab == 1 {
-        let vram = if let Some(reading) = ui.vram.clone() {
-            engine::format_vram(Some(reading))
+        let vram = if let Some((used_mib, total_mib, gpu)) = ui.vram.clone() {
+            let short_gpu = compact_gpu_name(&gpu);
+            format!(
+                "{:.1} / {:.1} GB ({short_gpu})",
+                used_mib as f64 / 1024.0,
+                total_mib as f64 / 1024.0
+            )
         } else if ui.vram_inflight {
-            "显存: 查询中…".to_string()
+            "查询中…".to_string()
         } else {
-            engine::format_vram(None)
+            "不可用".to_string()
         };
         let tail = st.engine.log_tail();
         let tail_line = tail
             .iter()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .map(|l| format!("\n日志: {}", l.trim()))
-            .unwrap_or_default();
+            .map(|l| truncate_chars(l.trim(), 58))
+            .unwrap_or_else(|| "暂无日志".to_string());
         let backend_label = match st.config().asr_backend {
             crate::config::AsrBackend::Whisper => "后端: whisper",
             crate::config::AsrBackend::Llama => "后端: llama",
         };
         ui.set_text(id::MOD_BTN_BACKEND, backend_label);
+        let model_label = if engine.model.is_empty() {
+            "未选模型"
+        } else {
+            short_model_name(&engine.model)
+        };
         ui.set_text(
             id::MOD_STATUS,
             &format!(
-                "{} · {}\n端口 {} · {} · {}{}",
-                if engine.running {
-                    "服务运行中"
-                } else {
-                    "服务已停止"
-                },
+                "服务: {} · {}\n端口: {} · 模型: {}\n显存: {}\n日志: {}",
+                if engine.running { "运行中" } else { "已停止" },
                 engine.backend.label(),
                 engine.port,
-                if engine.model.is_empty() {
-                    "未选模型"
-                } else {
-                    &engine.model
-                },
+                model_label,
                 vram,
                 tail_line,
             ),
@@ -2364,6 +3011,7 @@ fn refresh_history(ui: &mut Ui) {
         SendMessageW(list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
         let _ = InvalidateRect(list, None, true);
     }
+    size_history_columns(ui, scale(BASE_W - 40, ui.dpi), ui.dpi);
 }
 
 fn insert_row(list: HWND, index: usize, cells: &[String], record_id: u64) {
@@ -2443,6 +3091,7 @@ fn refresh_models(ui: &mut Ui) {
         SendMessageW(list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
         let _ = InvalidateRect(list, None, true);
     }
+    size_model_columns(ui, scale(BASE_W - 40, ui.dpi), ui.dpi);
 }
 
 fn selected_model_index(ui: &Ui) -> Option<usize> {
@@ -2589,10 +3238,196 @@ fn on_command(ui: &mut Ui, ctrl: i32, code: u32) {
             let cfg = crate::config::Config::default();
             let _ = ui.state.set_config(cfg);
             load_config_into_controls(ui);
+            load_system_settings_into_controls(ui);
         }
         id::PAR_PRESET if selection_changed => load_preset(ui),
+        id::SYS_BTN_OPEN_DIR if clicked => {
+            let dir = crate::config::Config::base_dir();
+            open_shell_target(&dir);
+        }
+        id::SYS_BTN_OPEN_CFG if clicked => {
+            let cfg_path = crate::config::Config::config_path();
+            if !cfg_path.exists() {
+                let _ = ui.state.config().save(&cfg_path);
+            }
+            open_shell_target(&cfg_path);
+        }
+        id::SYS_BTN_SAVE if clicked => save_system_settings(ui),
         _ => {}
     }
+}
+
+fn compact_gpu_name(gpu: &str) -> String {
+    let mut s = gpu.trim().to_string();
+    for prefix in ["NVIDIA GeForce ", "NVIDIA ", "AMD Radeon "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    s = s.replace(" Laptop GPU", "").replace(" GPU", "");
+    truncate_chars(&s, 22)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let clean = s.replace(['\r', '\n'], " ");
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
+fn open_shell_target(path: &std::path::Path) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: HWND,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    let op = wide("open");
+    let target = wide(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
+fn load_system_settings_into_controls(ui: &mut Ui) {
+    let cfg = ui.state.config();
+    // Reflect the real Windows registry state whenever the System tab loads.
+    let reg_autostart = crate::win::autostart::is_enabled();
+    ui.set_checked(id::SYS_AUTOSTART, reg_autostart);
+    ui.set_checked(id::SYS_AUTO_ENGINE, cfg.autostart_engine);
+    ui.set_checked(id::SYS_SAVE_WAV, cfg.save_last_wav);
+    ui.set_checked(id::SYS_MINI_ENABLE, cfg.mini_window_enabled);
+    let mode_idx = match cfg.mini_window_mode {
+        crate::config::MiniWindowMode::Pill => 0,
+        crate::config::MiniWindowMode::Ball => 1,
+    };
+    ui.combo_set(id::SYS_MINI_MODE, mode_idx);
+    ui.set_text(id::SYS_MINI_OPACITY, &cfg.mini_window_opacity.to_string());
+    ui.set_text(id::SYS_TCP_PORT, &cfg.listen_port.to_string());
+    ui.set_checked(id::SYS_GW_ENABLE, cfg.gateway_enabled);
+    ui.set_text(id::SYS_GW_PORT, &cfg.gateway_port.to_string());
+    ui.set_text(id::SYS_TOKEN, &cfg.auth_token);
+    let img_idx = match cfg.image_paste_mode.as_str() {
+        "clipboard_only" => 1,
+        "always_paste" => 2,
+        _ => 0,
+    };
+    ui.combo_set(id::SYS_IMG_MODE, img_idx);
+    ui.set_text(id::SYS_TRASH_PUNC, &cfg.trash_punc_thresh.to_string());
+}
+
+fn save_system_settings(ui: &mut Ui) {
+    let prev = ui.state.config();
+    let autostart = ui.checked(id::SYS_AUTOSTART);
+    let autostart_engine = ui.checked(id::SYS_AUTO_ENGINE);
+    let save_last_wav = ui.checked(id::SYS_SAVE_WAV);
+    let mini_enabled = ui.checked(id::SYS_MINI_ENABLE);
+    let mini_mode = match ui.combo_index(id::SYS_MINI_MODE) {
+        1 => crate::config::MiniWindowMode::Ball,
+        _ => crate::config::MiniWindowMode::Pill,
+    };
+    let opacity = ui
+        .text(id::SYS_MINI_OPACITY)
+        .trim()
+        .parse::<u8>()
+        .unwrap_or(prev.mini_window_opacity)
+        .clamp(100, 255);
+    let listen_port = ui
+        .text(id::SYS_TCP_PORT)
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .unwrap_or(prev.listen_port);
+    let gateway_enabled = ui.checked(id::SYS_GW_ENABLE);
+    let gateway_port = ui
+        .text(id::SYS_GW_PORT)
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .unwrap_or(prev.gateway_port);
+    let auth_token = ui.text(id::SYS_TOKEN).trim().to_string();
+    let image_paste_mode = match ui.combo_index(id::SYS_IMG_MODE) {
+        1 => "clipboard_only".to_string(),
+        2 => "always_paste".to_string(),
+        _ => "auto".to_string(),
+    };
+    let trash_punc_thresh = ui
+        .text(id::SYS_TRASH_PUNC)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(prev.trash_punc_thresh)
+        .min(64);
+
+    let restart_needed = listen_port != prev.listen_port
+        || gateway_enabled != prev.gateway_enabled
+        || gateway_port != prev.gateway_port;
+
+    let mut reg_err = None;
+    if let Err(e) = crate::win::autostart::set_enabled(autostart) {
+        reg_err = Some(e);
+    }
+
+    let save_res = ui.state.mutate_config(|c| {
+        c.launch_at_startup = autostart;
+        c.autostart_engine = autostart_engine;
+        c.save_last_wav = save_last_wav;
+        c.mini_window_enabled = mini_enabled;
+        c.mini_window_mode = mini_mode;
+        c.mini_window_opacity = opacity;
+        c.listen_port = listen_port;
+        c.gateway_enabled = gateway_enabled;
+        c.gateway_port = gateway_port;
+        c.auth_token = auth_token;
+        c.image_paste_mode = image_paste_mode;
+        c.trash_punc_thresh = trash_punc_thresh;
+    });
+
+    match (save_res, reg_err) {
+        (Err(e), _) => ui.state.set_last_inject(format!("保存系统设置失败: {e}")),
+        (Ok(()), Some(e)) => ui
+            .state
+            .set_last_inject(format!("设置已保存，但开机自启更新失败: {e}")),
+        (Ok(()), None) => {
+            if restart_needed {
+                ui.state.set_last_inject("系统设置已保存（端口或网关变更重启后生效）");
+                let title = wide("系统设置");
+                let body = wide("设置已保存。\n\nTCP 端口、网关开关或网关端口已变更，重启 AgentDeck 后生效。");
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        ui.hwnd,
+                        pcwstr(&body),
+                        pcwstr(&title),
+                        windows::Win32::UI::WindowsAndMessaging::MB_OK
+                            | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                    );
+                }
+            } else {
+                ui.state.set_last_inject("系统设置已保存并生效");
+            }
+        }
+    }
+    load_system_settings_into_controls(ui);
+    ui.state.notify_state_changed();
+    refresh_status(ui);
 }
 
 /// Applies the selected preset's decode settings to the parameter fields.
@@ -3067,7 +3902,7 @@ fn on_mini_command(ui: &mut Ui, cmd: i32) {
 
 fn format_device_summary(dev: &crate::state::DeviceSnapshot, listen_label: &str) -> String {
     match dev.sessions.len() {
-        0 => format!("未连接 · 监听 {listen_label}"),
+        0 => format!("未连接 · {listen_label}"),
         1 => {
             let d = &dev.sessions[0];
             let state = if d.recording { "录音中" } else { "待命" };
@@ -3128,8 +3963,8 @@ mod tests {
         use crate::state::{ConnectionId, DeviceSession, DeviceSnapshot};
         let empty = DeviceSnapshot::default();
         assert_eq!(
-            format_device_summary(&empty, "192.168.1.100:7801"),
-            "未连接 · 监听 192.168.1.100:7801"
+            format_device_summary(&empty, "TCP 7801 / HTTP 7802"),
+            "未连接 · TCP 7801 / HTTP 7802"
         );
 
         let now = Instant::now();

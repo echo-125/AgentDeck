@@ -2,7 +2,8 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
@@ -109,6 +110,30 @@ impl Tray {
             // Required by the shell so the menu dismisses on an outside click.
             let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             cmd
+        }
+    }
+
+    /// Displays a system tray balloon notification (`NIF_INFO`).
+    pub fn show_balloon(&self, title: &str, text: &str) {
+        if !self.added {
+            return;
+        }
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        let t = wide(title);
+        let tn = t.len().min(data.szInfoTitle.len());
+        data.szInfoTitle[..tn].copy_from_slice(&t[..tn]);
+        let b = wide(text);
+        let bn = b.len().min(data.szInfo.len());
+        data.szInfo[..bn].copy_from_slice(&b[..bn]);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 

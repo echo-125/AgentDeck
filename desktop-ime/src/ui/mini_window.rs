@@ -56,7 +56,7 @@ pub const MSG_MINI_CMD: u32 = 0x8000 + 4;
 /// updated coordinates to `config.toml` (throttled: never per pixel).
 pub const MSG_MINI_POS: u32 = 0x8000 + 5;
 
-const PILL_W: i32 = 148;
+const PILL_W: i32 = 164;
 const PILL_H: i32 = 34;
 const BALL_SIZE: i32 = 44;
 const DEFAULT_MARGIN: i32 = 24;
@@ -93,6 +93,7 @@ pub struct MiniUpdateInput<'a> {
     pub event_is_error: bool,
     pub event_short: &'a str,
     pub event_preview: &'a str,
+    pub event_flash_ms: u64,
     pub auto_inject: bool,
     pub auto_enter: bool,
     pub tooltip: &'a str,
@@ -678,8 +679,13 @@ impl MiniWindow {
                 } else {
                     format_delivered_preview(input.event_preview)
                 };
+                let dur = if input.event_flash_ms > 0 {
+                    Duration::from_millis(input.event_flash_ms)
+                } else {
+                    DELIVERED_DURATION
+                };
                 st.status = MiniStatus::Delivered { preview };
-                st.flash_until = Some(Instant::now() + DELIVERED_DURATION);
+                st.flash_until = Some(Instant::now() + dur);
             }
         }
 
@@ -1792,9 +1798,9 @@ mod tests {
 
     #[test]
     fn window_size_scales_with_dpi() {
-        assert_eq!(window_size(MiniWindowMode::Pill, 96), (148, 34));
+        assert_eq!(window_size(MiniWindowMode::Pill, 96), (164, 34));
         assert_eq!(window_size(MiniWindowMode::Ball, 96), (44, 44));
-        assert_eq!(window_size(MiniWindowMode::Pill, 144), (222, 51));
+        assert_eq!(window_size(MiniWindowMode::Pill, 144), (246, 51));
         assert_eq!(window_size(MiniWindowMode::Ball, 144), (66, 66));
     }
 }

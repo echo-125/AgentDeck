@@ -16,15 +16,16 @@ use std::time::{Duration, Instant};
 
 use crate::audio;
 use crate::net::{
-    self, anon_id, check_auth_token, clip, execute_control, execute_key_action,
-    execute_text_action, hello_ack_error, hello_ack_value, level_of, pcm_limit_message,
-    pcm_limit_violation, register_session, AsrJob, AsrPendingGuard, AsrResult, ConnEntry,
-    Hello, ServerShared, Subscriber, LEVEL_NOTIFY_INTERVAL,
+    self, anon_id, check_auth_token, clip, execute_control, execute_image_action,
+    execute_key_action, execute_text_action, hello_ack_error, hello_ack_value, level_of,
+    pcm_limit_message, pcm_limit_violation, register_session, AsrJob, AsrPendingGuard, AsrResult,
+    ConnEntry, Hello, ServerShared, Subscriber, LEVEL_NOTIFY_INTERVAL,
 };
 use crate::protocol::{
-    self, AudioCodec, AudioStart, ControlOp, KeyAction, TextActionRequest, MAX_AUDIO_CANCEL_BYTES,
-    MAX_CONTROL_BYTES, MAX_KEY_ACTION_BYTES, MAX_PAYLOAD, MAX_TEXT_ACTION_BYTES, PROTO_MAJOR,
-    PROTO_MINOR, SERVER_CAPABILITIES, SERVER_NAME, SERVER_VERSION,
+    self, AudioCodec, AudioStart, ControlOp, ImageMeta, KeyAction, TextActionRequest,
+    MAX_AUDIO_CANCEL_BYTES, MAX_CONTROL_BYTES, MAX_KEY_ACTION_BYTES, MAX_PAYLOAD,
+    MAX_TEXT_ACTION_BYTES, PROTO_MAJOR, PROTO_MINOR, SERVER_CAPABILITIES, SERVER_NAME,
+    SERVER_VERSION,
 };
 use crate::state::{ConnectionId, Notify};
 
@@ -919,6 +920,19 @@ fn handle_http_api(
             }
             handle_http_audio(shared, &stream, &cancel, &req);
         }
+        ("POST", "/api/v1/image") => {
+            if !http_authorized(&shared, &req, false) {
+                let _ = write_http_json(
+                    &mut out,
+                    401,
+                    "Unauthorized",
+                    &serde_json::json!({ "ok": false, "err": "unauthorized" }),
+                );
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            handle_http_image(shared, &stream, &cancel, &req);
+        }
         (_, path) if path.starts_with("/api/v1/") => {
             let known = matches!(
                 path,
@@ -928,6 +942,7 @@ fn handle_http_api(
                     | "/api/v1/key"
                     | "/api/v1/control"
                     | "/api/v1/audio"
+                    | "/api/v1/image"
             );
             let (code, reason, msg) = if known {
                 (405, "Method Not Allowed", "不支持的 HTTP 方法")
@@ -951,6 +966,118 @@ fn handle_http_api(
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn handle_http_image(
+    shared: Arc<ServerShared>,
+    stream: &TcpStream,
+    cancel: &AtomicBool,
+    req: &HttpRequest,
+) {
+    let mut out = stream;
+    let content_type = req
+        .headers
+        .get("content-type")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if !content_type.is_empty() && !crate::win::image::is_supported_image_mime(&content_type) {
+        let _ = write_http_json(
+            &mut out,
+            400,
+            "Bad Request",
+            &serde_json::json!({
+                "ok": false,
+                "pasted": false,
+                "clipboard": false,
+                "width": 0,
+                "height": 0,
+                "target_app": "",
+                "summary": "",
+                "err": "仅支持 image/jpeg、image/png 或 image/bmp"
+            }),
+        );
+        return;
+    }
+
+    let body = match read_http_body(stream, req, crate::win::image::MAX_IMAGE_BYTES, cancel) {
+        Ok(b) => b,
+        Err((code, reason, msg)) => {
+            let _ = write_http_json(
+                &mut out,
+                code,
+                reason,
+                &serde_json::json!({
+                    "ok": false,
+                    "pasted": false,
+                    "clipboard": false,
+                    "width": 0,
+                    "height": 0,
+                    "target_app": "",
+                    "summary": "",
+                    "err": msg
+                }),
+            );
+            return;
+        }
+    };
+    if body.is_empty() {
+        let _ = write_http_json(
+            &mut out,
+            400,
+            "Bad Request",
+            &serde_json::json!({
+                "ok": false,
+                "pasted": false,
+                "clipboard": false,
+                "width": 0,
+                "height": 0,
+                "target_app": "",
+                "summary": "",
+                "err": "图片数据为空"
+            }),
+        );
+        return;
+    }
+
+    let filename = req
+        .query
+        .get("filename")
+        .map(|s| clip(s, 128))
+        .unwrap_or_default();
+    let origin = req
+        .query
+        .get("device_name")
+        .or_else(|| req.query.get("origin"))
+        .map(|s| clip(s, 64))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            stream
+                .peer_addr()
+                .map(|a| format!("http-{}", a.ip()))
+                .unwrap_or_else(|_| "http".into())
+        });
+    let meta = ImageMeta {
+        mime: content_type,
+        filename,
+    };
+    let (report, _) = execute_image_action(&shared.state, &body, &meta, "http", &origin);
+    let status = if report.ok { 200 } else { 400 };
+    let reason = if report.ok { "OK" } else { "Bad Request" };
+    let _ = write_http_json(
+        &mut out,
+        status,
+        reason,
+        &serde_json::json!({
+            "ok": report.ok,
+            "pasted": report.pasted,
+            "clipboard": report.clipboard,
+            "width": report.width,
+            "height": report.height,
+            "target_app": report.target_app,
+            "summary": report.summary,
+            "err": report.err,
+        }),
+    );
 }
 
 fn handle_http_audio(

@@ -156,7 +156,8 @@ fn main() {
         });
     }
 
-    if ui::main_window::create(state.clone()).is_none() {
+    let start_minimized = win::autostart::has_minimized_arg(std::env::args());
+    if ui::main_window::create(state.clone(), start_minimized).is_none() {
         fatal("AgentDeck 语音输入法", "创建主窗口失败。");
         return;
     }

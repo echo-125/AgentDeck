@@ -26,6 +26,7 @@ pub enum Notify {
     History = 2,
     Status = 3,
     Level = 4,
+    Balloon = 5,
 }
 
 /// Identifies one accepted TCP connection. This is deliberately separate from
@@ -170,6 +171,8 @@ pub struct InjectEvent {
     pub short: String,
     pub detail: String,
     pub preview: String,
+    /// Optional custom mini-window flash duration in ms (0 = default).
+    pub flash_ms: u64,
 }
 
 pub struct AppState {
@@ -189,6 +192,8 @@ pub struct AppState {
     last_inject_detail: Mutex<String>,
     /// Monotonic event snapshot for transient flashes on the mini window.
     last_inject_event: Mutex<InjectEvent>,
+    /// Optional pending system tray balloon `(title, text)`.
+    pending_balloon: Mutex<Option<(String, String)>>,
     /// A config.toml that failed to parse; shown once in the monitor tab so a
     /// hand-edit mistake is visible instead of silently reverting to defaults.
     pub config_error: Mutex<Option<String>>,
@@ -220,6 +225,7 @@ impl AppState {
             last_inject: Mutex::new(String::new()),
             last_inject_detail: Mutex::new(String::new()),
             last_inject_event: Mutex::new(InjectEvent::default()),
+            pending_balloon: Mutex::new(None),
             config_error: Mutex::new(config_error),
             pending_asr: AtomicUsize::new(0),
             level_notify_pending: AtomicBool::new(false),
@@ -534,6 +540,18 @@ impl AppState {
         detail: impl Into<String>,
         preview: impl Into<String>,
     ) {
+        self.record_inject_event_with_flash(ok, is_error, short, detail, preview, 0);
+    }
+
+    pub fn record_inject_event_with_flash(
+        &self,
+        ok: bool,
+        is_error: bool,
+        short: impl Into<String>,
+        detail: impl Into<String>,
+        preview: impl Into<String>,
+        flash_ms: u64,
+    ) {
         let short = short.into();
         let detail = detail.into();
         let preview = preview.into();
@@ -552,6 +570,22 @@ impl AppState {
         ev.short = short;
         ev.detail = detail;
         ev.preview = preview;
+        ev.flash_ms = flash_ms;
+    }
+
+    pub fn queue_balloon(&self, title: impl Into<String>, text: impl Into<String>) {
+        *self
+            .pending_balloon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((title.into(), text.into()));
+        self.notify(Notify::Balloon);
+    }
+
+    pub fn take_balloon(&self) -> Option<(String, String)> {
+        self.pending_balloon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn last_inject(&self) -> String {

@@ -1426,6 +1426,417 @@ pub fn deliver(
     )
 }
 
+// ---------------------------------------------------------------- image paste
+
+/// Behavior when an image arrives via TCP `0x0E` or HTTP `POST /api/v1/image`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePasteMode {
+    Auto,
+    ClipboardOnly,
+    AlwaysPaste,
+}
+
+impl ImagePasteMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "clipboard_only" => ImagePasteMode::ClipboardOnly,
+            "always_paste" => ImagePasteMode::AlwaysPaste,
+            _ => ImagePasteMode::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImagePasteMode::Auto => "auto",
+            ImagePasteMode::ClipboardOnly => "clipboard_only",
+            ImagePasteMode::AlwaysPaste => "always_paste",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInjectReport {
+    pub ok: bool,
+    pub clipboard: bool,
+    pub pasted: bool,
+    pub width: u32,
+    pub height: u32,
+    pub target_app: String,
+    pub summary: String,
+    pub err: String,
+}
+
+/// Writes a 24-bit BGR bottom-up `CF_DIB` buffer to the system clipboard and
+/// intentionally does NOT restore the previous contents.
+pub fn write_cf_dib(hwnd: HWND, dib_bytes: &[u8]) -> Result<(), String> {
+    if dib_bytes.len() < 40 {
+        return Err("CF_DIB 数据无效".into());
+    }
+    let _tx = clipboard_mutex();
+    let Some(mut mem) = GlobalMem::alloc(dib_bytes) else {
+        return Err("分配 CF_DIB 剪贴板内存失败".into());
+    };
+    if !clipboard_open(hwnd) {
+        return Err("无法打开剪贴板（可能被其他程序占用）".into());
+    }
+    let ok = unsafe {
+        let emptied = EmptyClipboard().is_ok();
+        let set = emptied && SetClipboardData(CF_DIB, HANDLE(mem.raw().0)).is_ok();
+        if set {
+            mem.disarm();
+        }
+        let _ = CloseClipboard();
+        set
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("写入 CF_DIB 剪贴板失败".into())
+    }
+}
+
+// Raw Win32 / COM declarations for caret & UI Automation focus detection
+// (keeps Cargo.toml free of extra features or crates).
+#[repr(C)]
+struct GuiThreadInfo {
+    cb_size: u32,
+    flags: u32,
+    hwnd_active: isize,
+    hwnd_focus: isize,
+    hwnd_capture: isize,
+    hwnd_menu_owner: isize,
+    hwnd_move_size: isize,
+    hwnd_caret: isize,
+    rc_caret: RECT,
+}
+
+const GUI_CARETBLINKING: u32 = 0x0000_0001;
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ComGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const CLSID_CUI_AUTOMATION: ComGuid = ComGuid {
+    data1: 0xFF48_DBA4,
+    data2: 0x60EF,
+    data3: 0x4201,
+    data4: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E],
+};
+
+const IID_IUI_AUTOMATION: ComGuid = ComGuid {
+    data1: 0x30CB_E57D,
+    data2: 0xD9D0,
+    data3: 0x452A,
+    data4: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE],
+};
+
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
+const UIA_DOCUMENT_CONTROL_TYPE_ID: i32 = 50030;
+const UIA_COMBOBOX_CONTROL_TYPE_ID: i32 = 50003;
+const UIA_VALUE_PATTERN_ID: i32 = 10002;
+const UIA_TEXT_PATTERN_ID: i32 = 10014;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const ComGuid,
+        p_unk_outer: *mut std::ffi::c_void,
+        dw_cls_context: u32,
+        riid: *const ComGuid,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+struct ComPtr(*mut std::ffi::c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = *(self.0 as *const *const usize);
+                let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                let _ = release(self.0);
+            }
+        }
+    }
+}
+
+struct CoInitGuard(bool);
+
+impl Drop for CoInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn has_gui_caret(hwnd: HWND) -> bool {
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 {
+        return false;
+    }
+    let mut info = GuiThreadInfo {
+        cb_size: std::mem::size_of::<GuiThreadInfo>() as u32,
+        flags: 0,
+        hwnd_active: 0,
+        hwnd_focus: 0,
+        hwnd_capture: 0,
+        hwnd_menu_owner: 0,
+        hwnd_move_size: 0,
+        hwnd_caret: 0,
+        rc_caret: RECT::default(),
+    };
+    let ok = unsafe { GetGUIThreadInfo(tid, &mut info) };
+    ok != 0 && (info.hwnd_caret != 0 || (info.flags & GUI_CARETBLINKING) != 0)
+}
+
+/// Checks via Windows UI Automation whether the focused control is an editable
+/// text input element (`Edit`, `Document`, `ComboBox`, or writable `ValuePattern`
+/// / `TextPattern`). Fails closed (`false`) if COM/UIA is unavailable.
+fn has_uia_editable_focus() -> bool {
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        // S_OK (0) or S_FALSE (1) require matching CoUninitialize; RPC_E_CHANGED_MODE
+        // (0x80010106) means the thread is already MTA and must NOT uninitialize.
+        let _co_guard = CoInitGuard(hr_init == 0 || hr_init == 1);
+
+        let mut uia_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_CUI_AUTOMATION,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IUI_AUTOMATION,
+            &mut uia_raw,
+        );
+        if hr < 0 || uia_raw.is_null() {
+            return false;
+        }
+        let uia = ComPtr(uia_raw);
+
+        // IUIAutomation::GetFocusedElement (vtable slot 8)
+        let uia_vtbl = *(uia.0 as *const *const usize);
+        let get_focused: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(*uia_vtbl.add(8));
+        let mut elem_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        if get_focused(uia.0, &mut elem_raw) < 0 || elem_raw.is_null() {
+            return false;
+        }
+        let elem = ComPtr(elem_raw);
+
+        // IUIAutomationElement::get_CurrentControlType (vtable slot 21)
+        let elem_vtbl = *(elem.0 as *const *const usize);
+        let get_ctrl_type: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
+            std::mem::transmute(*elem_vtbl.add(21));
+        let mut ctrl_type: i32 = 0;
+        if get_ctrl_type(elem.0, &mut ctrl_type) < 0 {
+            return false;
+        }
+
+        // IUIAutomationElement::GetCurrentPattern (vtable slot 16)
+        let get_pattern: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            i32,
+            *mut *mut std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(*elem_vtbl.add(16));
+
+        // Prefer checking writable ValuePattern first.
+        let mut val_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        if get_pattern(elem.0, UIA_VALUE_PATTERN_ID, &mut val_raw) >= 0 && !val_raw.is_null() {
+            let val_pat = ComPtr(val_raw);
+            let vp_vtbl = *(val_pat.0 as *const *const usize);
+            // IUIAutomationValuePattern::get_CurrentIsReadOnly (vtable slot 5)
+            let is_readonly: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i16) -> i32 =
+                std::mem::transmute(*vp_vtbl.add(5));
+            let mut ro: i16 = 0;
+            if is_readonly(val_pat.0, &mut ro) >= 0 {
+                if ro != 0 {
+                    return false;
+                }
+                if matches!(
+                    ctrl_type,
+                    UIA_EDIT_CONTROL_TYPE_ID
+                        | UIA_DOCUMENT_CONTROL_TYPE_ID
+                        | UIA_COMBOBOX_CONTROL_TYPE_ID
+                ) {
+                    return true;
+                }
+                return true;
+            }
+        }
+
+        if matches!(ctrl_type, UIA_EDIT_CONTROL_TYPE_ID | UIA_DOCUMENT_CONTROL_TYPE_ID) {
+            let mut text_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            if get_pattern(elem.0, UIA_TEXT_PATTERN_ID, &mut text_raw) >= 0 && !text_raw.is_null() {
+                let _text_pat = ComPtr(text_raw);
+                return true;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Returns true when the sampled foreground window appears to have an editable
+/// text input focus (either a classic Win32 caret or a UIA editable control).
+pub fn is_editable_focus(hwnd: isize) -> bool {
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    if has_gui_caret(h) {
+        return true;
+    }
+    has_uia_editable_focus()
+}
+
+/// Decodes an incoming image into `CF_DIB`, writes it to the system clipboard
+/// (never restoring the old clipboard), and optionally sends `Ctrl+V` when
+/// foreground guards and `ImagePasteMode` allow it.
+pub fn inject_image(
+    bytes: &[u8],
+    mode: ImagePasteMode,
+    auto_inject: bool,
+    paste_delay_ms: u64,
+) -> ImageInjectReport {
+    let dib = match crate::win::image::decode_to_cf_dib(bytes) {
+        Ok(d) => d,
+        Err(err) => {
+            return ImageInjectReport {
+                ok: false,
+                clipboard: false,
+                pasted: false,
+                width: 0,
+                height: 0,
+                target_app: String::new(),
+                summary: format!("图片解码失败: {err}"),
+                err,
+            };
+        }
+    };
+
+    if let Err(err) = write_cf_dib(HWND::default(), &dib.dib_bytes) {
+        return ImageInjectReport {
+            ok: false,
+            clipboard: false,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: String::new(),
+            summary: format!("图片写入剪贴板失败: {err}"),
+            err,
+        };
+    }
+
+    let stored_summary = "图片已存入剪贴板".to_string();
+    if mode == ImagePasteMode::ClipboardOnly || !auto_inject {
+        return ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: String::new(),
+            summary: stored_summary,
+            err: String::new(),
+        };
+    }
+
+    let Some(target) = sample_target() else {
+        return ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: String::new(),
+            summary: stored_summary,
+            err: String::new(),
+        };
+    };
+    if target.own || target.shell || target.fullscreen || target.elevated {
+        return ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: target_label(&target),
+            summary: stored_summary,
+            err: String::new(),
+        };
+    }
+
+    if mode == ImagePasteMode::Auto && !is_editable_focus(target.hwnd) {
+        return ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: target_label(&target),
+            summary: stored_summary,
+            err: String::new(),
+        };
+    }
+
+    sleep(Duration::from_millis(paste_delay_ms.max(10)));
+    if !target.still_foreground() {
+        return ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: target_label(&target),
+            summary: stored_summary,
+            err: String::new(),
+        };
+    }
+
+    let app = target_label(&target);
+    let pasted = press_chord(Chord::CtrlV);
+    if pasted {
+        ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: true,
+            width: dib.width,
+            height: dib.height,
+            summary: format!("已粘贴图片 → {app}"),
+            target_app: app,
+            err: String::new(),
+        }
+    } else {
+        ImageInjectReport {
+            ok: true,
+            clipboard: true,
+            pasted: false,
+            width: dib.width,
+            height: dib.height,
+            target_app: app,
+            summary: stored_summary,
+            err: String::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

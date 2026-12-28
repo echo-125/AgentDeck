@@ -260,6 +260,10 @@ impl AsrSettings {
 #[serde(default)]
 pub struct Config {
     pub listen_port: u16,
+    /// Start silently to the system tray on Windows login (default `false`).
+    pub launch_at_startup: bool,
+    /// Image receiving behavior: `"auto"`, `"clipboard_only"`, or `"always_paste"`.
+    pub image_paste_mode: String,
     /// Enable the HTTP + WebSocket universal access gateway.
     pub gateway_enabled: bool,
     /// Port for the HTTP REST + WebSocket gateway.
@@ -318,6 +322,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             listen_port: DEFAULT_LISTEN_PORT,
+            launch_at_startup: false,
+            image_paste_mode: "auto".into(),
             gateway_enabled: true,
             gateway_port: DEFAULT_GATEWAY_PORT,
             auth_token: String::new(),
@@ -441,6 +447,11 @@ impl Config {
         if self.listen_port == 0 {
             self.listen_port = DEFAULT_LISTEN_PORT;
         }
+        self.image_paste_mode = match self.image_paste_mode.trim().to_ascii_lowercase().as_str() {
+            "clipboard_only" => "clipboard_only".into(),
+            "always_paste" => "always_paste".into(),
+            _ => "auto".into(),
+        };
         if self.gateway_port == 0 {
             self.gateway_port = DEFAULT_GATEWAY_PORT;
         }

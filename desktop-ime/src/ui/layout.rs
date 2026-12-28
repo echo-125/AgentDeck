@@ -83,7 +83,42 @@ pub mod id {
     pub const PAR_BTN_SAVE_PRESET: i32 = 514;
     pub const PAR_BTN_RESET: i32 = 515;
     pub const PAR_CORRECT: i32 = 516;
+    pub const PAR_PROMPT_LABEL: i32 = 517;
+    pub const PAR_TERMS_LABEL: i32 = 518;
     pub const PAR_LABEL: i32 = 520;
+
+    // Tab 4: system settings
+    pub const SYS_GRP_STARTUP: i32 = 600;
+    pub const SYS_AUTOSTART: i32 = 601;
+    pub const SYS_AUTO_ENGINE: i32 = 602;
+    pub const SYS_SAVE_WAV: i32 = 603;
+
+    pub const SYS_GRP_MINI: i32 = 610;
+    pub const SYS_MINI_ENABLE: i32 = 611;
+    pub const SYS_MINI_MODE_LBL: i32 = 612;
+    pub const SYS_MINI_MODE: i32 = 613;
+    pub const SYS_MINI_OPACITY_LBL: i32 = 614;
+    pub const SYS_MINI_OPACITY: i32 = 615;
+
+    pub const SYS_GRP_NET: i32 = 620;
+    pub const SYS_TCP_PORT_LBL: i32 = 621;
+    pub const SYS_TCP_PORT: i32 = 622;
+    pub const SYS_GW_ENABLE: i32 = 623;
+    pub const SYS_GW_PORT_LBL: i32 = 624;
+    pub const SYS_GW_PORT: i32 = 625;
+    pub const SYS_TOKEN_LBL: i32 = 626;
+    pub const SYS_TOKEN: i32 = 627;
+    pub const SYS_NET_HINT: i32 = 628;
+
+    pub const SYS_GRP_INJECT: i32 = 630;
+    pub const SYS_IMG_MODE_LBL: i32 = 631;
+    pub const SYS_IMG_MODE: i32 = 632;
+    pub const SYS_TRASH_PUNC_LBL: i32 = 633;
+    pub const SYS_TRASH_PUNC: i32 = 634;
+
+    pub const SYS_BTN_OPEN_DIR: i32 = 640;
+    pub const SYS_BTN_OPEN_CFG: i32 = 641;
+    pub const SYS_BTN_SAVE: i32 = 642;
 
     // Tray menu
     pub const TRAY_OPEN: i32 = 900;
@@ -102,7 +137,7 @@ pub mod id {
     pub const MINI_TOGGLE_MAIN: i32 = 916;
 }
 
-pub const TAB_TITLES: [&str; 3] = ["监控与记录", "模型管理", "参数微调"];
+pub const TAB_TITLES: [&str; 4] = ["监控与记录", "模型管理", "参数微调", "系统设置"];
 
 /// Number of columns (1 through `max_cols`, clipped to 3) for the parameter
 /// grid that still leaves every field at least `min_field_w` wide once the
@@ -211,6 +246,35 @@ mod tests {
             id::PAR_BTN_SAVE_PRESET,
             id::PAR_BTN_RESET,
             id::PAR_CORRECT,
+            id::PAR_PROMPT_LABEL,
+            id::PAR_TERMS_LABEL,
+            id::SYS_GRP_STARTUP,
+            id::SYS_AUTOSTART,
+            id::SYS_AUTO_ENGINE,
+            id::SYS_SAVE_WAV,
+            id::SYS_GRP_MINI,
+            id::SYS_MINI_ENABLE,
+            id::SYS_MINI_MODE_LBL,
+            id::SYS_MINI_MODE,
+            id::SYS_MINI_OPACITY_LBL,
+            id::SYS_MINI_OPACITY,
+            id::SYS_GRP_NET,
+            id::SYS_TCP_PORT_LBL,
+            id::SYS_TCP_PORT,
+            id::SYS_GW_ENABLE,
+            id::SYS_GW_PORT_LBL,
+            id::SYS_GW_PORT,
+            id::SYS_TOKEN_LBL,
+            id::SYS_TOKEN,
+            id::SYS_NET_HINT,
+            id::SYS_GRP_INJECT,
+            id::SYS_IMG_MODE_LBL,
+            id::SYS_IMG_MODE,
+            id::SYS_TRASH_PUNC_LBL,
+            id::SYS_TRASH_PUNC,
+            id::SYS_BTN_OPEN_DIR,
+            id::SYS_BTN_OPEN_CFG,
+            id::SYS_BTN_SAVE,
             id::TRAY_OPEN,
             id::TRAY_TOGGLE_INJECT,
             id::TRAY_TOGGLE_ENGINE,

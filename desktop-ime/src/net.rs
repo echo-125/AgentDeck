@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 
 use crate::audio;
 use crate::protocol::{
-    self, AudioCodec, AudioStart, ControlOp, Frame, KeyAction, KeyActionRequest,
+    self, AudioCodec, AudioStart, ControlOp, Frame, ImageMeta, KeyAction, KeyActionRequest,
     TextActionRequest, FRAME_AUDIO_CANCEL, FRAME_AUDIO_PCM, FRAME_AUDIO_START, FRAME_AUDIO_STOP,
-    FRAME_CONTROL, FRAME_HELLO, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG, FRAME_RESULT,
-    FRAME_SERVER_STATE, FRAME_TEXT_ACTION, MAX_AUDIO_CANCEL_BYTES, PROTO_MAJOR, PROTO_MINOR,
-    SERVER_CAPABILITIES, SERVER_NAME, SERVER_VERSION,
+    FRAME_CONTROL, FRAME_HELLO, FRAME_IMAGE_ACTION, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG,
+    FRAME_RESULT, FRAME_SERVER_STATE, FRAME_TEXT_ACTION, MAX_AUDIO_CANCEL_BYTES, PROTO_MAJOR,
+    PROTO_MINOR, SERVER_CAPABILITIES, SERVER_NAME, SERVER_VERSION,
 };
 use crate::state::{AppState, ConnectionId, DeviceSession, Notify};
 
@@ -1138,6 +1138,84 @@ pub(crate) fn execute_text_action(
     (ok, summary, err)
 }
 
+/// Shared execution path for `0x0E IMAGE_ACTION` and HTTP `POST /api/v1/image`.
+pub(crate) fn execute_image_action(
+    state: &AppState,
+    image_bytes: &[u8],
+    meta: &ImageMeta,
+    source: &str,
+    origin: &str,
+) -> (crate::win::inject::ImageInjectReport, i64) {
+    let started = Instant::now();
+    let cfg = state.config();
+    let mode = crate::win::inject::ImagePasteMode::parse(&cfg.image_paste_mode);
+    let report = crate::win::inject::inject_image(
+        image_bytes,
+        mode,
+        state.toggles.auto_inject(),
+        cfg.paste_delay_ms,
+    );
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+
+    if report.ok {
+        let preview = if report.pasted {
+            report.summary.clone()
+        } else {
+            "图片已存入剪贴板".to_string()
+        };
+        let flash_ms = if report.pasted { 1500 } else { 3500 };
+        let detail = if meta.filename.is_empty() {
+            format!("{} ({}x{})", report.summary, report.width, report.height)
+        } else {
+            format!(
+                "{} · {} ({}x{})",
+                report.summary, meta.filename, report.width, report.height
+            )
+        };
+        crate::win::log::info(&detail);
+        state.record_inject_event_with_flash(
+            true,
+            false,
+            report.summary.clone(),
+            detail.clone(),
+            preview,
+            flash_ms,
+        );
+        if !report.pasted && report.clipboard && !cfg.mini_window_enabled {
+            state.queue_balloon("AgentDeck", "图片已存入剪贴板，可随时 Ctrl+V 粘贴");
+        }
+        let label = if meta.filename.is_empty() {
+            format!("[图片 {}x{}] {}", report.width, report.height, report.summary)
+        } else {
+            format!(
+                "[图片 {} {}x{}] {}",
+                meta.filename, report.width, report.height, report.summary
+            )
+        };
+        state.store.add(crate::store::Record {
+            id: 0,
+            at: std::time::SystemTime::now(),
+            source: source.to_string(),
+            origin: origin.to_string(),
+            model: "image".to_string(),
+            raw: label.clone(),
+            text: label,
+            err: String::new(),
+            elapsed_ms,
+            audio_ms: 0,
+            rate: audio::TARGET_SAMPLE_RATE,
+            channels: 1,
+            pcm: Vec::new(),
+        });
+        state.notify(Notify::History);
+    } else {
+        crate::win::log::warn(&report.summary);
+        state.record_inject_event(false, true, "图片失败", report.summary.clone(), "");
+    }
+    state.notify(Notify::Status);
+    (report, elapsed_ms)
+}
+
 /// Shared execution path for `0x0D CONTROL`, WS `control`, and HTTP
 /// `POST /api/v1/control`. Persists toggle changes to `config.toml`, notifies
 /// the GUI/tray/mini-window, and broadcasts `SERVER_STATE`.
@@ -1752,6 +1830,50 @@ fn serve_connection(
                     keep_going = result_error(&outbound, err);
                 }
             },
+            FRAME_IMAGE_ACTION => {
+                let origin = if hello.device_name.is_empty() {
+                    ip.clone()
+                } else {
+                    hello.device_name.clone()
+                };
+                match protocol::parse_image_action(&frame.payload) {
+                    Ok((meta, img_bytes)) => {
+                        let (report, elapsed_ms) = execute_image_action(
+                            &shared.state,
+                            img_bytes,
+                            &meta,
+                            "net",
+                            &origin,
+                        );
+                        let body = serde_json::json!({
+                            "ok": report.ok,
+                            "action": "image",
+                            "pasted": report.pasted,
+                            "clipboard": report.clipboard,
+                            "width": report.width,
+                            "height": report.height,
+                            "text": report.summary,
+                            "ms": elapsed_ms,
+                            "err": report.err,
+                        })
+                        .to_string();
+                        keep_going = outbound.send(FRAME_RESULT, body.as_bytes());
+                    }
+                    Err(err) => {
+                        let body = serde_json::json!({
+                            "ok": false,
+                            "action": "image",
+                            "pasted": false,
+                            "clipboard": false,
+                            "text": "",
+                            "ms": 0,
+                            "err": err,
+                        })
+                        .to_string();
+                        keep_going = outbound.send(FRAME_RESULT, body.as_bytes());
+                    }
+                }
+            }
             // RESULT / PONG / SERVER_STATE are server-to-device; unknown frame
             // types are ignored on purpose so a future client can add one safely.
             _ => {}

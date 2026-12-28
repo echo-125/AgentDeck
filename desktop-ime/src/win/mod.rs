@@ -1,7 +1,9 @@
 //! Windows-specific surfaces: window plumbing, tray, clipboard injection,
 //! microphone capture, file dialogs.
 
+pub mod autostart;
 pub mod dialog;
+pub mod image;
 pub mod inject;
 pub mod job;
 pub mod log;

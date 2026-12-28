@@ -21,6 +21,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "audio_cancel",
     "key_action",
     "text_action",
+    "image_action",
     "control",
     "state_sync",
     "ws",
@@ -40,9 +41,22 @@ pub const FRAME_AUDIO_CANCEL: u8 = 0x0A;
 pub const FRAME_TEXT_ACTION: u8 = 0x0B;
 pub const FRAME_SERVER_STATE: u8 = 0x0C;
 pub const FRAME_CONTROL: u8 = 0x0D;
+pub const FRAME_IMAGE_ACTION: u8 = 0x0E;
 
 /// Upper bound for one frame; a 60 s 16 kHz mono chunk is ~1.9 MB.
 pub const MAX_PAYLOAD: usize = 4 << 20;
+/// Exclusive upper bound for `FRAME_IMAGE_ACTION` (`0x0E`).
+pub const MAX_IMAGE_PAYLOAD: usize = 12 * 1024 * 1024;
+/// Upper bound for `IMAGE_ACTION` JSON metadata prefix.
+pub const MAX_IMAGE_META_BYTES: usize = 4 * 1024;
+
+pub fn max_payload_for(kind: u8) -> usize {
+    if kind == FRAME_IMAGE_ACTION {
+        MAX_IMAGE_PAYLOAD
+    } else {
+        MAX_PAYLOAD
+    }
+}
 /// Upper bound for a `KEY_ACTION` JSON payload.
 pub const MAX_KEY_ACTION_BYTES: usize = 256;
 /// Upper bound for an `AUDIO_CANCEL` payload.
@@ -120,7 +134,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<Frame>, FrameError> {
         return Ok(None);
     }
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-    if len as usize > MAX_PAYLOAD {
+    if len as usize > max_payload_for(header[0]) {
         return Err(FrameError::PayloadTooLarge(len));
     }
     let mut payload = vec![0u8; len as usize];
@@ -319,7 +333,7 @@ pub fn read_frame_timed_cancellable<R: TimedRead + ?Sized>(
     header[0] = first[0];
     read_exact_timed(r, &mut header[1..], deadline, cancel)?;
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_PAYLOAD {
+    if len > max_payload_for(header[0]) {
         return Err(FrameError::PayloadTooLarge(len as u32));
     }
 
@@ -614,6 +628,44 @@ impl ControlOp {
             _ => Err("不支持的 control op"),
         }
     }
+}
+
+/// Optional metadata header carried by `FRAME_IMAGE_ACTION` (`0x0E`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct ImageMeta {
+    pub mime: String,
+    pub filename: String,
+}
+
+/// Parses `[meta_len: 2B BE][meta_json][image_bytes]` from an `IMAGE_ACTION`
+/// (`0x0E`) frame payload. When `meta_len == 0`, the remaining bytes are raw
+/// image data.
+pub fn parse_image_action(payload: &[u8]) -> Result<(ImageMeta, &[u8]), &'static str> {
+    if payload.len() < 2 {
+        return Err("IMAGE_ACTION payload 过短");
+    }
+    if payload.len() > MAX_IMAGE_PAYLOAD {
+        return Err("IMAGE_ACTION payload 超过 12 MiB 上限");
+    }
+    let meta_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if meta_len > MAX_IMAGE_META_BYTES {
+        return Err("IMAGE_ACTION meta 长度超过上限");
+    }
+    if 2 + meta_len > payload.len() {
+        return Err("IMAGE_ACTION meta 长度越界");
+    }
+    let meta = if meta_len == 0 {
+        ImageMeta::default()
+    } else {
+        serde_json::from_slice(&payload[2..2 + meta_len])
+            .map_err(|_| "IMAGE_ACTION meta JSON 格式错误")?
+    };
+    let image_bytes = &payload[2 + meta_len..];
+    if image_bytes.is_empty() {
+        return Err("IMAGE_ACTION 图片内容为空");
+    }
+    Ok((meta, image_bytes))
 }
 
 #[cfg(test)]
@@ -964,5 +1016,29 @@ mod tests {
         assert!(!constant_time_eq("secret-1", "secret-2"));
         assert!(!constant_time_eq("short", "much-longer"));
         assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn image_action_parses_meta_and_raw_and_enforces_12m_cap() {
+        let mut pkt = Vec::new();
+        let meta = br#"{"mime":"image/png","filename":"a.png"}"#;
+        pkt.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(meta);
+        pkt.extend_from_slice(&[1, 2, 3, 4]);
+        let (parsed, bytes) = parse_image_action(&pkt).unwrap();
+        assert_eq!(parsed.mime, "image/png");
+        assert_eq!(parsed.filename, "a.png");
+        assert_eq!(bytes, &[1, 2, 3, 4]);
+
+        let mut raw_pkt = vec![0, 0];
+        raw_pkt.extend_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let (m, b) = parse_image_action(&raw_pkt).unwrap();
+        assert!(m.mime.is_empty());
+        assert_eq!(b, &[0xFF, 0xD8, 0xFF]);
+
+        assert!(parse_image_action(&[0, 0]).is_err());
+        assert!(parse_image_action(&[0, 5, b'{']).is_err());
+        assert_eq!(max_payload_for(FRAME_IMAGE_ACTION), MAX_IMAGE_PAYLOAD);
+        assert_eq!(max_payload_for(FRAME_AUDIO_PCM), MAX_PAYLOAD);
     }
 }

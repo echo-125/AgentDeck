@@ -15,8 +15,8 @@ use agentdeck_ime::gateway::ws_accept_key;
 use agentdeck_ime::net::{AudioServer, ServerLimits, DISCOVERY_MAGIC};
 use agentdeck_ime::protocol::{
     self, encode, Frame, FRAME_AUDIO_CANCEL, FRAME_AUDIO_PCM, FRAME_AUDIO_START, FRAME_AUDIO_STOP,
-    FRAME_CONTROL, FRAME_HELLO, FRAME_HELLO_ACK, FRAME_KEY_ACTION, FRAME_PING, FRAME_PONG,
-    FRAME_RESULT, FRAME_SERVER_STATE, FRAME_TEXT_ACTION,
+    FRAME_CONTROL, FRAME_HELLO, FRAME_HELLO_ACK, FRAME_IMAGE_ACTION, FRAME_KEY_ACTION,
+    FRAME_PING, FRAME_PONG, FRAME_RESULT, FRAME_SERVER_STATE, FRAME_TEXT_ACTION,
 };
 use agentdeck_ime::state::AppState;
 
@@ -807,5 +807,98 @@ fn auth_token_protects_tcp_http_ws_and_udp_reports_auth_required() {
     drop(bad_tcp);
     drop(ok_tcp);
     drop(ok_ws);
+    server.stop();
+}
+
+// ------------------------------------------------------------ Image action
+
+#[test]
+fn tcp_and_http_image_action_decode_bmp_and_reject_invalid_payloads() {
+    let cfg = Config {
+        auto_inject: false,
+        image_paste_mode: "clipboard_only".into(),
+        ..Config::default()
+    };
+    let st = AppState::new(cfg, EngineManager::new(1), None);
+    let (server, tcp_port, gw_port) = start_with_gateway(&st);
+
+    // 1. TCP 0x0E IMAGE_ACTION with metadata header
+    let mut sock = connect(tcp_port);
+    sock.write_all(&encode(FRAME_HELLO, br#"{"device_id":"img-dev"}"#))
+        .unwrap();
+    let ack: serde_json::Value = serde_json::from_slice(&read_frame(&mut sock).payload).unwrap();
+    assert!(
+        ack["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "image_action"),
+        "HELLO_ACK must advertise image_action: {ack}"
+    );
+
+    let bmp = agentdeck_ime::win::image::make_test_bmp(4, 3, 0x20, 0x60, 0xA0);
+    let meta = br#"{"mime":"image/bmp","filename":"tiny.bmp"}"#;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    payload.extend_from_slice(meta);
+    payload.extend_from_slice(&bmp);
+
+    sock.write_all(&encode(FRAME_IMAGE_ACTION, &payload))
+        .unwrap();
+    let res_frame = read_frame(&mut sock);
+    assert_eq!(res_frame.kind, FRAME_RESULT);
+    let r: serde_json::Value = serde_json::from_slice(&res_frame.payload).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["action"], "image");
+    assert_eq!(r["clipboard"], true);
+    assert_eq!(r["pasted"], false);
+    assert_eq!(r["width"], 4);
+    assert_eq!(r["height"], 3);
+
+    // Corrupt image bytes over TCP -> ok: false, connection stays open
+    let mut bad_payload = vec![0, 0];
+    bad_payload.extend_from_slice(b"not-an-image");
+    sock.write_all(&encode(FRAME_IMAGE_ACTION, &bad_payload))
+        .unwrap();
+    let bad_r: serde_json::Value = serde_json::from_slice(&read_frame(&mut sock).payload).unwrap();
+    assert_eq!(bad_r["ok"], false, "{bad_r}");
+    assert_eq!(bad_r["clipboard"], false);
+
+    // 2. HTTP POST /api/v1/image
+    let (status, hj) = http_json(
+        gw_port,
+        "POST",
+        "/api/v1/image?filename=http.bmp",
+        &[("Content-Type", "image/bmp")],
+        &bmp,
+    );
+    assert_eq!(status, 200, "{hj}");
+    assert_eq!(hj["ok"], true);
+    assert_eq!(hj["clipboard"], true);
+    assert_eq!(hj["pasted"], false);
+    assert_eq!(hj["width"], 4);
+    assert_eq!(hj["height"], 3);
+
+    // Bad MIME -> 400
+    let (status, _) = http_json(
+        gw_port,
+        "POST",
+        "/api/v1/image",
+        &[("Content-Type", "image/svg+xml")],
+        b"<svg/>",
+    );
+    assert_eq!(status, 400);
+
+    // Corrupt bytes with valid MIME -> 400
+    let (status, _) = http_json(
+        gw_port,
+        "POST",
+        "/api/v1/image",
+        &[("Content-Type", "image/png")],
+        b"corrupt",
+    );
+    assert_eq!(status, 400);
+
+    drop(sock);
     server.stop();
 }

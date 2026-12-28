@@ -230,6 +230,14 @@ static class Program {
         } catch {}
 
         try {
+            using (RegistryKey runKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) {
+                if (runKey != null) {
+                    runKey.DeleteValue("AgentDeckIME", false);
+                }
+            }
+        } catch {}
+
+        try {
             string exePath = Path.Combine(installDir, ExeName);
             if (File.Exists(exePath)) File.Delete(exePath);
         } catch {}
