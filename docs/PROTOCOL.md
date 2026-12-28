@@ -36,6 +36,7 @@ AGENTDECK_DISCOVER_V1
     "audio_cancel",
     "key_action",
     "text_action",
+    "image_action",
     "control",
     "state_sync",
     "ws",
@@ -94,6 +95,7 @@ AGENTDECK_DISCOVER_V1
 | `0x0B` | `TEXT_ACTION` | C → S | `8 KiB` | **v2.1 新增**：JSON `{text, enter}`，绕过 ASR 直接安全注入文本，回 `0x04 RESULT` |
 | `0x0C` | `SERVER_STATE` | S → C | — | **v2.1 新增**：仅推给声明 `"state_sync"` 能力的客户端 |
 | `0x0D` | `CONTROL` | C → S | `512 B` | **v2.1 新增**：远程切换 `auto_inject` / `auto_enter` 或查询状态，回 `0x0C SERVER_STATE` |
+| `0x0E` | `IMAGE_ACTION` | C → S | **`12 MiB`** | **v2.2 扩展**：`[meta_len: 2B BE][meta_json][image_bytes]`，解码写入 `CF_DIB` 剪贴板并按策略智能粘贴，回 `0x04 RESULT` |
 
 ### 3.3 `HELLO` 与 `HELLO_ACK`
 
@@ -181,6 +183,25 @@ AGENTDECK_DISCOVER_V1
   ```
   支持 `op`：`"set_auto_inject"`（需布尔 `value`）、`"set_auto_enter"`（需布尔 `value`）、`"get_state"`（无需 `value`）。切换开关会立即持久化到 `config.toml`、刷新主窗口/托盘/迷你窗，并广播 `SERVER_STATE`。
 
+### 3.6 `IMAGE_ACTION`（`0x0E`，上限 `12 MiB`）
+
+Payload 二进制布局：
+
+```text
++--------------------+--------------------+----------------------+
+| 2 B big-endian     | M B (optional)     | remaining bytes      |
+| meta_len M         | meta_json (UTF-8)  | JPEG / PNG / BMP     |
++--------------------+--------------------+----------------------+
+```
+
+- `meta_len == 0` 时可直接跟裸图片字节。
+- `meta_json` 示例：`{"mime":"image/jpeg","filename":"photo.jpg"}`（上限 `4 KiB`）。
+- 服务端通过系统 `gdiplus.dll` 解码为 24-bit BGR bottom-up `CF_DIB` 写入系统剪贴板（**不还原旧剪贴板**），再按 `image_paste_mode`（`auto` / `clipboard_only` / `always_paste`）与 5 重前台安全守卫决定是否自动 `Ctrl+V`。
+- 完成后回传 `0x04 RESULT` JSON：
+  ```json
+  {"ok":true,"action":"image","pasted":false,"clipboard":true,"width":1080,"height":1920,"text":"图片已存入剪贴板","ms":24,"err":""}
+  ```
+
 ---
 
 ## 4. 音频格式、重采样与 `IMA-ADPCM` 规范
@@ -231,6 +252,7 @@ AGENTDECK_DISCOVER_V1
 | `POST /api/v1/key` | 是 | JSON `{"key":"enter","repeat":1}` | `{ok, summary, err}` |
 | `POST /api/v1/control` | 是 | JSON `{"op":"set_auto_inject","value":true}` | `{ok, state, err}` |
 | `POST /api/v1/audio` | 是 | `Content-Type: audio/wav`（16-bit PCM WAV）；或原始流 + `?rate=16000&ch=1&codec=pcm_s16le`（可选 `adpcm_frame_header=true`、`device_name=...`），上限 `16 MiB` | `{ok, text, raw, ms, injected, summary, err}` |
+| `POST /api/v1/image` | 是 | `Content-Type: image/jpeg` / `image/png` / `image/bmp`（可选 `?filename=...&device_name=...`），上限 `12 MiB` | `{ok, pasted, clipboard, width, height, target_app, summary, err}` |
 
 ### 常见 HTTP 状态码
 
