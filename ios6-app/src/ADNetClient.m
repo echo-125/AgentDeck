@@ -43,6 +43,7 @@ static const uint8_t kFramePong       = 0x06;
 static const uint8_t kFrameHello      = 0x07;
 static const uint8_t kFrameHelloAck   = 0x08;
 static const uint8_t kFrameKeyAction  = 0x09;
+static const uint8_t kFrameImageAction = 0x0E;
 
 /// How long to wait between reconnect attempts, in seconds. The first few are
 /// quick so a transient blip heals fast; after that it backs off so a PC that is
@@ -62,9 +63,10 @@ static const NSTimeInterval kDeadLinkSeconds = 22.0;
 static const NSTimeInterval kHandshakeTimeout = 5.0;
 
 /// Upper bounds. The protocol frame limit is 4 MiB; the send queue keeps at
-/// most 2 MiB of unsent frames and drops the oldest PCM first when full.
+/// most 4 MiB of unsent frames (so a ~2 MiB image fits comfortably alongside
+/// keepalives/keys) and drops the oldest PCM first when full.
 static const NSUInteger kMaxFramePayload = (4u << 20);
-static const NSUInteger kMaxTxBytes = (2u << 20);
+static const NSUInteger kMaxTxBytes = (4u << 20);
 static const NSUInteger kMaxRxBytes = (5u << 20);
 
 typedef NS_ENUM(NSInteger, ADReadStatus) {
@@ -439,7 +441,12 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     if (![key isEqualToString:@"backspace"] &&
         ![key isEqualToString:@"enter"] &&
         ![key isEqualToString:@"comma"] &&
-        ![key isEqualToString:@"period"]) {
+        ![key isEqualToString:@"period"] &&
+        ![key isEqualToString:@"undo"] &&
+        ![key isEqualToString:@"up"] &&
+        ![key isEqualToString:@"down"] &&
+        ![key isEqualToString:@"left"] &&
+        ![key isEqualToString:@"right"]) {
         return NO;
     }
     NSUInteger clamped = (repeat < 1) ? 1 : (repeat > 10 ? 10 : repeat);
@@ -447,6 +454,29 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
     if (json == nil) return NO;
     return [self _enqueueFrameType:kFrameKeyAction payload:json];
+}
+
+- (BOOL)sendImageData:(NSData *)jpegData mime:(NSString *)mime filename:(NSString *)name {
+    if (jpegData == nil || jpegData.length == 0) return NO;
+    NSString *safeMime = (mime.length > 0) ? mime : @"image/jpeg";
+    NSString *safeName = (name.length > 0) ? name : @"photo.jpg";
+    NSDictionary *meta = @{
+        @"mime": safeMime,
+        @"filename": safeName,
+    };
+    NSData *metaJson = [NSJSONSerialization dataWithJSONObject:meta options:0 error:NULL];
+    if (metaJson == nil || metaJson.length > 4096u) return NO;
+    if (2u + metaJson.length + jpegData.length > kMaxFramePayload) return NO;
+
+    NSMutableData *payload = [NSMutableData dataWithCapacity:2u + metaJson.length + jpegData.length];
+    uint16_t mlen = (uint16_t)metaJson.length;
+    uint8_t metaHdr[2];
+    metaHdr[0] = (uint8_t)((mlen >> 8) & 0xFF);
+    metaHdr[1] = (uint8_t)(mlen & 0xFF);
+    [payload appendBytes:metaHdr length:2];
+    [payload appendData:metaJson];
+    [payload appendData:jpegData];
+    return [self _enqueueFrameType:kFrameImageAction payload:payload];
 }
 
 #pragma mark - queueing
@@ -503,7 +533,8 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         case kFrameAudioStop:  accept = (_connected && _audioOpen); break;
         case kFramePing:       accept = (_connected && _handshaked); break;
         case kFramePong:       accept = _connected; break;
-        case kFrameKeyAction:  accept = (_connected && _handshaked); break;
+        case kFrameKeyAction:   accept = (_connected && _handshaked); break;
+        case kFrameImageAction: accept = (_connected && _handshaked); break;
         default:               accept = NO; break;
     }
     if (accept && ![self _makeRoomLocked:frame.length]) accept = NO;
@@ -839,20 +870,26 @@ static NSData *ADMakeFrame(uint8_t type, NSData *payload) {
         return;
     }
     if (type == kFrameResult) {
-        // Results are only legal while an AUDIO_STOP that carried data is
-        // outstanding on this connection. Duplicates and late replies from a
-        // previous connection (or from before a reconnect) are dropped.
-        if (_awaitingResults == 0) return;
         pthread_mutex_lock(&_lock);
         BOOL handshaked = _handshaked;
         NSUInteger gen = _connectionGeneration;
         pthread_mutex_unlock(&_lock);
         if (!handshaked) return;
-        _awaitingResults--;
+
         NSDictionary *json = nil;
         if (payload.length > 0) {
             id obj = [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL];
             if ([obj isKindOfClass:[NSDictionary class]]) json = (NSDictionary *)obj;
+        }
+        BOOL isImageResult = (json != nil &&
+                              [[json objectForKey:@"action"] isKindOfClass:[NSString class]] &&
+                              [[json objectForKey:@"action"] isEqualToString:@"image"]);
+        if (!isImageResult) {
+            // Speech results are only legal while an AUDIO_STOP that carried
+            // data is outstanding on this connection. Duplicates and late
+            // replies from a previous connection are dropped.
+            if (_awaitingResults == 0) return;
+            _awaitingResults--;
         }
         if (json == nil) json = @{ @"ok": @NO, @"err": @"bad result json" };
         dispatch_async(dispatch_get_main_queue(), ^{

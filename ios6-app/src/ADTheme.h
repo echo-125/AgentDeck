@@ -6,10 +6,11 @@
 #import <UIKit/UIKit.h>
 
 typedef NS_ENUM(NSInteger, ADThemeLayoutStyle) {
-    ADThemeLayoutClassic = 0,   // Stacked iOS 6 voice memo layout
-    ADThemeLayoutTapeDeck = 1,  // TE TP-7 / Braun T3 central dial + dual vertical paddles + micro switches
-    ADThemeLayoutCyberDeck = 2, // Asymmetric 45-degree chamfered HUD polygons + scope + launch trigger
-    ADThemeLayoutAuroraOrb = 3, // Borderless translucent header + stadium pills + orb + satellite bubbles
+    ADThemeLayoutClassic = 0,     // Stacked iOS 6 voice memo layout
+    ADThemeLayoutTapeDeck = 1,    // TE TP-7 / Braun T3 central dial + dual vertical paddles + micro switches
+    ADThemeLayoutCyberDeck = 2,   // Asymmetric 45-degree chamfered HUD polygons + scope + launch trigger
+    ADThemeLayoutAuroraOrb = 3,   // Borderless translucent header + stadium pills + orb + satellite bubbles
+    ADThemeLayoutClassicPlus = 4, // Classic iOS 6 chrome with 3x2 D-pad, undo, photo send & compact PTT
 };
 
 typedef NS_ENUM(NSInteger, ADKeyButtonStyle) {
@@ -165,10 +166,11 @@ typedef NS_ENUM(NSInteger, ADCardStyle) {
 - (void)applyToNavigationController:(UINavigationController *)nav
                  navigationItem:(UINavigationItem *)item;
 
-// Factories for the 4 built-in themes.
+// Factories for the 5 built-in themes.
 + (NSArray *)allThemes;
 + (ADTheme *)themeWithId:(NSString *)themeId;
 + (ADTheme *)classicTheme;
++ (ADTheme *)classicPlusTheme;
 + (ADTheme *)studioTheme;
 + (ADTheme *)terminalTheme;
 + (ADTheme *)auroraTheme;

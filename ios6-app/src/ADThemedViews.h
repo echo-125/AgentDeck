@@ -37,6 +37,12 @@ typedef NS_ENUM(NSInteger, ADVectorGlyph) {
     ADVectorGlyphReconnect = 3,
     ADVectorGlyphBackspace = 4,
     ADVectorGlyphEnter = 5,
+    ADVectorGlyphArrowUp = 6,
+    ADVectorGlyphArrowDown = 7,
+    ADVectorGlyphArrowLeft = 8,
+    ADVectorGlyphArrowRight = 9,
+    ADVectorGlyphCamera = 10,
+    ADVectorGlyphUndo = 11,
 };
 
 typedef NS_ENUM(NSInteger, ADCardRole) {

@@ -93,7 +93,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     ADUtteranceInterrupted = 6,
 };
 
-@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate, UITableViewDataSource, UITableViewDelegate, ADPTTButtonTrackingDelegate>
+@interface ADRootViewController () <ADRecorderDelegate, ADNetClientDelegate, UITableViewDataSource, UITableViewDelegate, ADPTTButtonTrackingDelegate, UIActionSheetDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate>
 @property (nonatomic, strong) UIImageView *bgImageView;
 @property (nonatomic, assign) CGSize lastBgSize;
 @property (nonatomic, copy) NSString *lastBgThemeId;
@@ -142,8 +142,27 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 @property (nonatomic, strong) ADKeyButton *commaButton;
 @property (nonatomic, strong) ADKeyButton *periodButton;
 @property (nonatomic, strong) ADKeyButton *reconnectButton;
+@property (nonatomic, strong) ADKeyButton *upButton;
+@property (nonatomic, strong) ADKeyButton *downButton;
+@property (nonatomic, strong) ADKeyButton *leftButton;
+@property (nonatomic, strong) ADKeyButton *rightButton;
+@property (nonatomic, strong) ADKeyButton *photoButton;
+@property (nonatomic, strong) ADKeyButton *undoButton;
 @property (nonatomic, strong) NSTimer *backspaceRepeatTimer;
 @property (nonatomic, assign) BOOL backspaceRepeating;
+@property (nonatomic, strong) NSTimer *dirRepeatTimer;
+@property (nonatomic, copy) NSString *dirRepeatKey;
+@property (nonatomic, copy) NSString *dirRepeatLabel;
+
+// Image picker / async compression state (ClassicPlus)
+@property (nonatomic, strong) dispatch_queue_t imageQueue;
+@property (nonatomic, assign) BOOL pickerPresented;
+@property (nonatomic, assign) BOOL imageProcessing;
+@property (nonatomic, assign) NSUInteger imageStatusToken;
+@property (nonatomic, copy) NSString *imageStatusText;
+@property (nonatomic, copy) NSString *imageStatusDetail;
+@property (nonatomic, strong) UIColor *imageStatusColor;
+@property (nonatomic, assign) NSTimeInterval imageStatusUntil;
 
 // Main PTT control + slide-up cancel HUD
 @property (nonatomic, strong) ADPTTButton *pttButton;
@@ -213,6 +232,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
     self.netRttMs = -1.0;
     self.utteranceState = ADUtteranceIdle;
+    self.imageQueue = dispatch_queue_create("com.he2000.agentdeck.image", DISPATCH_QUEUE_SERIAL);
 
     self.bgImageView = [[UIImageView alloc] initWithFrame:self.view.bounds];
     self.bgImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -289,6 +309,11 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self.cancelHUD showHintAboveFrame:self.pttButton.frame];
     [self.cancelHUD updateWithVerticalDistance:76.0 armed:YES];
 }
+
+- (void)debugPreviewPhotoSheet {
+    ADTrace("debugPreviewPhotoSheet");
+    [self presentPhotoSourceSheet];
+}
 #endif
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -299,7 +324,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [self stopBackspaceRepeat];
+    [self stopAllKeyRepeats];
     [self stopDimTimer];
     [self hideDimOverlay];
     [self.pttButton stopAmbientAnimations];
@@ -307,13 +332,13 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)viewDidUnload {
     [super viewDidUnload];
-    [self stopBackspaceRepeat];
+    [self stopAllKeyRepeats];
     [self stopDimTimer];
     [self stopUITimer];
 }
 
 - (void)dealloc {
-    [self stopBackspaceRepeat];
+    [self stopAllKeyRepeats];
     [self stopDimTimer];
     [self stopUITimer];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -375,10 +400,73 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.deckSilkLabel.hidden = YES;
     self.deckDialCaption.hidden = YES;
     self.reconnectButton.hidden = NO;
+    self.upButton.hidden = YES;
+    self.downButton.hidden = YES;
+    self.leftButton.hidden = YES;
+    self.rightButton.hidden = YES;
+    self.photoButton.hidden = YES;
+    self.undoButton.hidden = YES;
     self.logDivider.hidden = NO;
     self.meterView.hidden = NO;
 
     switch (t.layoutStyle) {
+        case ADThemeLayoutClassicPlus: {
+            // --- 皮肤 5: 经典增强 (320x416pt exact math, scaled cleanly on 320x504pt) ---
+            CGFloat statusY = 8.0;
+            CGFloat statusH = 54.0;
+            CGFloat logY = 68.0;
+            CGFloat logH = 60.0;
+            CGFloat btnH = 48.0 + MIN(12.0, floorf(extra * 0.14));
+            CGFloat row0Y = 136.0;
+            CGFloat row1Y = row0Y + btnH + 5.0; // 189pt on 4s (bottom 237)
+            CGFloat funcY = row1Y + btnH + 9.0; // 246pt on 4s
+            CGFloat funcH = 42.0;               // 246..288 on 4s
+            CGFloat pttY = funcY + funcH + 8.0; // 296pt on 4s
+            CGFloat pttH = MAX(106.0, height - 14.0 - pttY); // 106pt on 4s (296..402)
+
+            self.statusPanel.frame = CGRectMake(side, statusY, innerW, statusH);
+            self.statusDot.frame = CGRectMake(12, 11, 11, 11);
+            self.metaLabel.frame = CGRectMake(12, 29, innerW - 24, 12);
+            if (self.meterView.superview != self.statusPanel) {
+                [self.statusPanel addSubview:self.meterView];
+            }
+            self.meterView.frame = CGRectMake(12, 43, innerW - 24, 6);
+            [self layoutStatusHeaderForTheme:t];
+
+            self.logPanel.frame = CGRectMake(side, logY, innerW, logH);
+            [self layoutLogCardSubviewsWithWidth:innerW height:logH headerH:22.0];
+
+            // Left 3x2 D-pad + punctuation cluster (x=10..158, w=148, each 46x48, gap=5)
+            self.upButton.hidden = NO;
+            self.downButton.hidden = NO;
+            self.leftButton.hidden = NO;
+            self.rightButton.hidden = NO;
+            self.photoButton.hidden = NO;
+            self.undoButton.hidden = NO;
+            self.reconnectButton.hidden = YES;
+
+            CGFloat dW = 46.0;
+            CGFloat dGap = 5.0;
+            self.commaButton.frame  = CGRectMake(side, row0Y, dW, btnH);
+            self.upButton.frame     = CGRectMake(side + dW + dGap, row0Y, dW, btnH);
+            self.periodButton.frame = CGRectMake(side + (dW + dGap) * 2.0, row0Y, dW, btnH);
+            self.leftButton.frame   = CGRectMake(side, row1Y, dW, btnH);
+            self.downButton.frame   = CGRectMake(side + dW + dGap, row1Y, dW, btnH);
+            self.rightButton.frame  = CGRectMake(side + (dW + dGap) * 2.0, row1Y, dW, btnH);
+
+            // Right stacked primary edit controls (x=166..310, w=144, each 144x48)
+            self.backspaceButton.frame = CGRectMake(166.0, row0Y, 144.0, btnH);
+            self.enterButton.frame     = CGRectMake(166.0, row1Y, 144.0, btnH);
+
+            // Photo & Undo utility row (y=246..288, h=42)
+            self.photoButton.frame = CGRectMake(side, funcY, 192.0, funcH);
+            self.undoButton.frame  = CGRectMake(210.0, funcY, 100.0, funcH);
+
+            // Compact PTT button (y=296..402, h=106)
+            self.pttButton.frame = CGRectMake(side, pttY, innerW, pttH);
+            break;
+        }
+
         case ADThemeLayoutTapeDeck: {
             // --- 皮肤 2: 工业随身听 (TE TP-7 / Braun T3) ---
             CGFloat statusY = 8.0;
@@ -580,8 +668,10 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     CGFloat rightPad = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 14.0
                      : (t.layoutStyle == ADThemeLayoutAuroraOrb ? 0.0 : 12.0);
     CGFloat pillY = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 11.0
-                  : (t.layoutStyle == ADThemeLayoutAuroraOrb ? 7.0 : 8.0);
-    CGFloat pillH = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 20.0 : 22.0;
+                  : (t.layoutStyle == ADThemeLayoutAuroraOrb ? 7.0
+                  : (t.layoutStyle == ADThemeLayoutClassicPlus ? 5.0 : 8.0));
+    CGFloat pillH = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 20.0
+                  : (t.layoutStyle == ADThemeLayoutClassicPlus ? 20.0 : 22.0);
     CGFloat pillW = MIN(136.0, MAX(66.0, ceilf(textSz.width) + 26.0));
     CGFloat pillX = innerW - rightPad - pillW;
 
@@ -590,7 +680,8 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.linkBadgeLabel.frame = CGRectMake(18.0, 0.0, pillW - 24.0, pillH);
 
     CGFloat titleX = (t.layoutStyle == ADThemeLayoutAuroraOrb) ? 20.0 : 28.0;
-    CGFloat titleY = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 10.0 : 6.0;
+    CGFloat titleY = (t.layoutStyle == ADThemeLayoutTapeDeck) ? 10.0
+                   : (t.layoutStyle == ADThemeLayoutClassicPlus ? 3.0 : 6.0);
     CGFloat titleW = MAX(60.0, pillX - titleX - 8.0);
     self.statusLabel.frame = CGRectMake(titleX, titleY, titleW, 25.0);
 }
@@ -610,7 +701,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.statusLabel.backgroundColor = [UIColor clearColor];
     self.statusLabel.text = @"待命";
     self.statusLabel.adjustsFontSizeToFitWidth = YES;
-    self.statusLabel.minimumScaleFactor = 0.78;
+    self.statusLabel.minimumScaleFactor = 0.62;
     [panel addSubview:self.statusLabel];
 
     // Tappable connection capsule triggers reconnect across ALL 4 skins.
@@ -756,6 +847,58 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     [self.reconnectButton addTarget:self action:@selector(onReconnect:)
                    forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.reconnectButton];
+
+    // ClassicPlus D-pad arrow buttons (hold to repeat: 0.35s delay, 0.10s interval)
+    ADVectorGlyph arrowGlyphs[4] = {
+        ADVectorGlyphArrowUp,
+        ADVectorGlyphArrowDown,
+        ADVectorGlyphArrowLeft,
+        ADVectorGlyphArrowRight,
+    };
+    NSMutableArray *arrows = [NSMutableArray arrayWithCapacity:4];
+    for (NSInteger i = 0; i < 4; i++) {
+        ADKeyButton *btn = [[ADKeyButton alloc] initWithFrame:CGRectZero];
+        btn.tag = i + 1;
+        btn.keyShape = ADKeyShapeRounded;
+        btn.vectorGlyph = arrowGlyphs[i];
+        btn.symbolOnly = YES;
+        btn.glyphSize = 20.0;
+        btn.hidden = YES;
+        [btn addTarget:self action:@selector(onDirectionDown:)
+      forControlEvents:UIControlEventTouchDown];
+        [btn addTarget:self action:@selector(onDirectionUp:)
+      forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside
+                     | UIControlEventTouchCancel];
+        [self.view addSubview:btn];
+        [arrows addObject:btn];
+    }
+    self.upButton = [arrows objectAtIndex:0];
+    self.downButton = [arrows objectAtIndex:1];
+    self.leftButton = [arrows objectAtIndex:2];
+    self.rightButton = [arrows objectAtIndex:3];
+
+    // ClassicPlus Photo & Undo utility buttons
+    self.photoButton = [[ADKeyButton alloc] initWithFrame:CGRectZero];
+    self.photoButton.keyShape = ADKeyShapeRounded;
+    self.photoButton.vectorGlyph = ADVectorGlyphCamera;
+    self.photoButton.labelText = @"拍照 / 相册";
+    self.photoButton.glyphSize = 18.0;
+    self.photoButton.labelSize = 14.5;
+    self.photoButton.hidden = YES;
+    [self.photoButton addTarget:self action:@selector(onPhotoButton:)
+               forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.photoButton];
+
+    self.undoButton = [[ADKeyButton alloc] initWithFrame:CGRectZero];
+    self.undoButton.keyShape = ADKeyShapeRounded;
+    self.undoButton.vectorGlyph = ADVectorGlyphUndo;
+    self.undoButton.labelText = @"撤销";
+    self.undoButton.glyphSize = 17.0;
+    self.undoButton.labelSize = 14.5;
+    self.undoButton.hidden = YES;
+    [self.undoButton addTarget:self action:@selector(onUndo:)
+              forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.undoButton];
 }
 
 - (void)buildPTTButton {
@@ -841,6 +984,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 #pragma mark - 主题应用与异构控件配置
 
 - (void)onThemeDidChange:(NSNotification *)note {
+    [self stopAllKeyRepeats];
     [self applyTheme];
 }
 
@@ -859,7 +1003,12 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)configureKeyGeometryForTheme:(ADTheme *)t {
     // Clear previous per-layout flags cleanly.
-    NSArray *allKeys = @[ self.backspaceButton, self.enterButton, self.commaButton, self.periodButton, self.reconnectButton ];
+    NSArray *allKeys = @[
+        self.backspaceButton, self.enterButton,
+        self.commaButton, self.periodButton, self.reconnectButton,
+        self.upButton, self.downButton, self.leftButton, self.rightButton,
+        self.photoButton, self.undoButton,
+    ];
     for (ADKeyButton *k in allKeys) {
         k.theme = t;
         k.verticalLayout = NO;
@@ -873,6 +1022,47 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.enterButton.labelText = @"回车";
 
     switch (t.layoutStyle) {
+        case ADThemeLayoutClassicPlus:
+            self.backspaceButton.keyShape = ADKeyShapeRounded;
+            self.backspaceButton.glyphSize = 18.0;
+            self.backspaceButton.labelSize = 16.0;
+
+            self.enterButton.keyShape = ADKeyShapeRounded;
+            self.enterButton.glyphSize = 18.0;
+            self.enterButton.labelSize = 16.0;
+
+            self.commaButton.keyShape = ADKeyShapeRounded;
+            self.commaButton.symbolOnly = YES;
+            self.commaButton.labelText = nil;
+            self.commaButton.glyphSize = 18.0;
+
+            self.periodButton.keyShape = ADKeyShapeRounded;
+            self.periodButton.symbolOnly = YES;
+            self.periodButton.labelText = nil;
+            self.periodButton.glyphSize = 18.0;
+
+            self.upButton.symbolOnly = YES;
+            self.downButton.symbolOnly = YES;
+            self.leftButton.symbolOnly = YES;
+            self.rightButton.symbolOnly = YES;
+            self.upButton.keyShape = ADKeyShapeRounded;
+            self.downButton.keyShape = ADKeyShapeRounded;
+            self.leftButton.keyShape = ADKeyShapeRounded;
+            self.rightButton.keyShape = ADKeyShapeRounded;
+
+            self.photoButton.keyShape = ADKeyShapeRounded;
+            self.photoButton.labelText = @"拍照 / 相册";
+            self.photoButton.glyphSize = 18.0;
+            self.photoButton.labelSize = 14.5;
+
+            self.undoButton.keyShape = ADKeyShapeRounded;
+            self.undoButton.labelText = @"撤销";
+            self.undoButton.glyphSize = 17.0;
+            self.undoButton.labelSize = 14.5;
+
+            self.pttButton.pttShape = ADPTTShapeBar;
+            break;
+
         case ADThemeLayoutTapeDeck:
             self.backspaceButton.keyShape = ADKeyShapeVerticalPaddle;
             self.backspaceButton.verticalLayout = YES;
@@ -1044,7 +1234,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)onToggleLogExpand:(id)sender {
     [self resetDimTimer];
-    [self stopBackspaceRepeat];
+    [self stopAllKeyRepeats];
     [[ADFeedbackManager sharedManager] playFunctionKeyFeedbackAllowSound:!self.recording];
     if (self.logExpanded) {
         [self onCloseLogOverlay:nil];
@@ -1306,7 +1496,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)resetDimTimer {
     [self stopDimTimer];
-    if (!self.alwaysOn || !self.dimWhenIdle || self.recording) {
+    if (!self.alwaysOn || !self.dimWhenIdle || self.recording || self.pickerPresented) {
         [self hideDimOverlay];
         return;
     }
@@ -1319,7 +1509,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)onDimTimer:(NSTimer *)timer {
     self.dimTimer = nil;
-    if (!self.alwaysOn || !self.dimWhenIdle || self.recording) return;
+    if (!self.alwaysOn || !self.dimWhenIdle || self.recording || self.pickerPresented) return;
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
     self.dimOverlay.frame = self.view.bounds;
     [self.view bringSubviewToFront:self.dimOverlay];
@@ -1503,7 +1693,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     if (state != ADNetStateConnected) {
         self.handshaked = NO;
         self.netRttMs = -1.0;
-        [self stopBackspaceRepeat];
+        [self stopAllKeyRepeats];
     }
     if (state == ADNetStateConnected) {
         [self appendEntryKind:@"sys" text:@"已连接 PC" meta:nil];
@@ -1546,6 +1736,12 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 }
 
 - (void)netClient:(ADNetClient *)client didReceiveResult:(NSDictionary *)result {
+    NSString *action = [result objectForKey:@"action"];
+    if ([action isKindOfClass:[NSString class]] && [action isEqualToString:@"image"]) {
+        [self handleImageActionResult:result];
+        return;
+    }
+
     BOOL ok = [[result objectForKey:@"ok"] boolValue];
     NSString *text = [result objectForKey:@"text"];
     NSString *err = [result objectForKey:@"err"];
@@ -1844,7 +2040,7 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 }
 
 - (void)onAppDidEnterBackground:(NSNotification *)note {
-    [self stopBackspaceRepeat];
+    [self stopAllKeyRepeats];
     if (self.recording || self.pendingStart) {
         self.startToken++;
         self.pendingStart = NO;
@@ -2027,6 +2223,19 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
         }
     }
 
+    if (self.imageStatusText.length > 0 &&
+        !self.recording && !self.pendingStart &&
+        (self.imageProcessing || [NSDate timeIntervalSinceReferenceDate] < self.imageStatusUntil)) {
+        self.statusLabel.text = self.imageStatusText;
+        self.statusLabel.textColor = self.imageStatusColor ?: t.accentColor;
+        self.statusDot.dotColor = self.imageStatusColor ?: t.accentColor;
+        self.statusDot.showGlow = YES;
+        if (self.imageStatusDetail.length > 0) {
+            self.metaLabel.text = self.imageStatusDetail;
+            self.metaLabel.textColor = self.imageStatusColor ?: t.textSecondary;
+        }
+    }
+
     if (self.toastMessage.length > 0 && [NSDate timeIntervalSinceReferenceDate] < self.toastUntil) {
         self.metaLabel.text = self.toastMessage;
         self.metaLabel.textColor = t.warningColor;
@@ -2074,6 +2283,12 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
     self.periodButton.alpha = a;
     self.backspaceButton.alpha = a;
     self.enterButton.alpha = a;
+    self.upButton.alpha = a;
+    self.downButton.alpha = a;
+    self.leftButton.alpha = a;
+    self.rightButton.alpha = a;
+    self.undoButton.alpha = a;
+    self.photoButton.alpha = (ready && !self.imageProcessing) ? 1.0 : 0.68;
 }
 
 #pragma mark - 快捷标点与远程按键
@@ -2162,6 +2377,333 @@ typedef NS_ENUM(NSInteger, ADUtteranceState) {
 
 - (void)onEnter:(id)sender {
     [self sendRemoteKey:@"enter" label:@"回车" silentRepeat:NO];
+}
+
+- (void)onUndo:(id)sender {
+    [self sendRemoteKey:@"undo" label:@"撤销" silentRepeat:NO];
+}
+
+- (NSString *)directionKeyForTag:(NSInteger)tag outLabel:(NSString **)outLabel {
+    switch (tag) {
+        case 1: if (outLabel) *outLabel = @"↑"; return @"up";
+        case 2: if (outLabel) *outLabel = @"↓"; return @"down";
+        case 3: if (outLabel) *outLabel = @"←"; return @"left";
+        case 4: if (outLabel) *outLabel = @"→"; return @"right";
+        default: return nil;
+    }
+}
+
+- (void)onDirectionDown:(UIButton *)sender {
+    [self stopDirectionRepeat];
+    NSString *label = nil;
+    NSString *key = [self directionKeyForTag:sender.tag outLabel:&label];
+    if (key.length == 0) return;
+    if (![self sendRemoteKey:key label:label silentRepeat:NO]) {
+        return;
+    }
+    self.dirRepeatKey = key;
+    self.dirRepeatLabel = label;
+    self.dirRepeatTimer =
+        [NSTimer scheduledTimerWithTimeInterval:0.35
+                                         target:self
+                                       selector:@selector(onDirectionHoldTimer:)
+                                       userInfo:nil
+                                        repeats:NO];
+}
+
+- (void)onDirectionHoldTimer:(NSTimer *)timer {
+    self.dirRepeatTimer = nil;
+    if (self.dirRepeatKey.length == 0) return;
+    if (![self sendRemoteKey:self.dirRepeatKey label:self.dirRepeatLabel silentRepeat:NO]) {
+        [self stopDirectionRepeat];
+        return;
+    }
+    self.dirRepeatTimer =
+        [NSTimer scheduledTimerWithTimeInterval:0.10
+                                         target:self
+                                       selector:@selector(onDirectionRepeatTick:)
+                                       userInfo:nil
+                                        repeats:YES];
+}
+
+- (void)onDirectionRepeatTick:(NSTimer *)timer {
+    if (self.dirRepeatKey.length == 0 ||
+        ![self sendRemoteKey:self.dirRepeatKey label:self.dirRepeatLabel silentRepeat:NO]) {
+        [self stopDirectionRepeat];
+    }
+}
+
+- (void)onDirectionUp:(id)sender {
+    [self stopDirectionRepeat];
+}
+
+- (void)stopDirectionRepeat {
+    if (self.dirRepeatTimer != nil) {
+        [self.dirRepeatTimer invalidate];
+        self.dirRepeatTimer = nil;
+    }
+    self.dirRepeatKey = nil;
+    self.dirRepeatLabel = nil;
+}
+
+- (void)stopAllKeyRepeats {
+    [self stopBackspaceRepeat];
+    [self stopDirectionRepeat];
+}
+
+#pragma mark - 拍照 / 相册传图 (0x0E IMAGE_ACTION)
+
+- (void)setImageStatusText:(NSString *)text
+                    detail:(NSString *)detail
+                     color:(UIColor *)color
+                  duration:(NSTimeInterval)duration
+                processing:(BOOL)processing {
+    NSUInteger token = ++self.imageStatusToken;
+    self.imageProcessing = processing;
+    self.imageStatusText = text;
+    self.imageStatusDetail = detail;
+    self.imageStatusColor = color;
+    self.imageStatusUntil = processing ? 0.0 : ([NSDate timeIntervalSinceReferenceDate] + duration);
+    [self updateStatus];
+
+    if (!processing && duration > 0.0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((duration + 0.05) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           if (token != self.imageStatusToken) return;
+                           self.imageStatusText = nil;
+                           self.imageStatusDetail = nil;
+                           self.imageStatusColor = nil;
+                           self.imageStatusUntil = 0.0;
+                           [self updateStatus];
+                       });
+    }
+}
+
+- (void)onPhotoButton:(id)sender {
+    [self resetDimTimer];
+    [self stopAllKeyRepeats];
+    if (self.recording || self.pendingStart || self.imageProcessing) return;
+    if (self.netState != ADNetStateConnected || !self.handshaked) {
+        [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+        [self showShortToast:@"未连接 PC"];
+        return;
+    }
+    [[ADFeedbackManager sharedManager] playFunctionKeyFeedbackAllowSound:YES];
+    [self presentPhotoSourceSheet];
+}
+
+- (void)presentPhotoSourceSheet {
+    UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:@"发送图片到电脑"
+                                                       delegate:self
+                                              cancelButtonTitle:nil
+                                         destructiveButtonTitle:nil
+                                              otherButtonTitles:nil];
+    if ([UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeCamera]) {
+        [sheet addButtonWithTitle:@"拍照发送"];
+    }
+    [sheet addButtonWithTitle:@"从相册选择"];
+    sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"取消"];
+    [sheet showInView:self.view];
+}
+
+- (void)actionSheet:(UIActionSheet *)actionSheet clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (buttonIndex == actionSheet.cancelButtonIndex || buttonIndex < 0) return;
+    NSString *title = [actionSheet buttonTitleAtIndex:buttonIndex];
+    UIImagePickerControllerSourceType src = UIImagePickerControllerSourceTypePhotoLibrary;
+    if ([title isEqualToString:@"拍照发送"]) {
+        if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeCamera]) return;
+        src = UIImagePickerControllerSourceTypeCamera;
+    } else if ([title isEqualToString:@"从相册选择"]) {
+        if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypePhotoLibrary]) return;
+        src = UIImagePickerControllerSourceTypePhotoLibrary;
+    } else {
+        return;
+    }
+
+    self.pickerPresented = YES;
+    [self stopDimTimer];
+    [self hideDimOverlay];
+
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.delegate = self;
+    picker.sourceType = src;
+    picker.allowsEditing = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    self.pickerPresented = NO;
+    [picker dismissViewControllerAnimated:YES completion:^{
+        [self resetDimTimer];
+    }];
+}
+
+- (void)imagePickerController:(UIImagePickerController *)picker
+didFinishPickingMediaWithInfo:(NSDictionary *)info {
+    UIImage *picked = [info objectForKey:UIImagePickerControllerOriginalImage];
+    BOOL fromCamera = (picker.sourceType == UIImagePickerControllerSourceTypeCamera);
+    self.pickerPresented = NO;
+
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    [self setImageStatusText:@"处理图片中…"
+                      detail:@"正在压缩与修正方向…"
+                       color:t.warningColor
+                    duration:0.0
+                  processing:YES];
+
+    [picker dismissViewControllerAnimated:YES completion:^{
+        [self resetDimTimer];
+    }];
+
+    if (picked == nil) {
+        [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+        [self setImageStatusText:@"图片读取失败"
+                          detail:@"未获取到有效图片"
+                           color:t.recordingColor
+                        duration:2.5
+                      processing:NO];
+        return;
+    }
+
+    NSUInteger reqToken = self.imageStatusToken;
+    NSString *filename = fromCamera ? @"camera.jpg" : @"photo.jpg";
+    dispatch_async(self.imageQueue, ^{
+        NSData *jpegData = nil;
+        @autoreleasepool {
+            CGSize srcSize = picked.size;
+            CGFloat maxSide = MAX(srcSize.width, srcSize.height);
+            CGSize targetSize = srcSize;
+            const CGFloat kMaxLongEdge = 1600.0;
+            if (maxSide > kMaxLongEdge && maxSide > 0.0) {
+                CGFloat scale = kMaxLongEdge / maxSide;
+                targetSize = CGSizeMake(MAX(1.0, floorf(srcSize.width * scale)),
+                                        MAX(1.0, floorf(srcSize.height * scale)));
+            }
+            if (targetSize.width < 1.0 || targetSize.height < 1.0) {
+                targetSize = CGSizeMake(1.0, 1.0);
+            }
+
+            // Opaque 1x context draws with imageOrientation applied, fixing EXIF rotation
+            // and bounding peak bitmap RAM on iPhone 4s (512MB).
+            UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
+            [picked drawInRect:CGRectMake(0.0, 0.0, targetSize.width, targetSize.height)];
+            UIImage *normalized = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+
+            if (normalized != nil) {
+                jpegData = UIImageJPEGRepresentation(normalized, 0.82);
+                if (jpegData != nil && jpegData.length > (2u * 1024u * 1024u)) {
+                    @autoreleasepool {
+                        NSData *reencoded = UIImageJPEGRepresentation(normalized, 0.65);
+                        if (reencoded != nil && reencoded.length > 0) {
+                            jpegData = reencoded;
+                        }
+                    }
+                }
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ADTheme *cur = [ADThemeManager sharedManager].currentTheme;
+            if (reqToken != self.imageStatusToken) return;
+            if (jpegData == nil || jpegData.length == 0) {
+                [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+                [self appendEntryKind:@"error" text:@"[图片] 压缩编码失败" meta:nil];
+                [self setImageStatusText:@"图片处理失败"
+                                  detail:@"JPEG 编码失败"
+                                   color:cur.recordingColor
+                                duration:2.8
+                              processing:NO];
+                return;
+            }
+            if (self.netState != ADNetStateConnected || !self.handshaked) {
+                [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+                [self appendEntryKind:@"error" text:@"[图片] 发送失败: 未连接 PC" meta:nil];
+                [self setImageStatusText:@"未连接 PC"
+                                  detail:@"连接断开，请重试"
+                                   color:cur.recordingColor
+                                duration:2.8
+                              processing:NO];
+                return;
+            }
+            if (![self.net sendImageData:jpegData mime:@"image/jpeg" filename:filename]) {
+                [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+                [self appendEntryKind:@"error" text:@"[图片] 发送失败: 入队失败" meta:nil];
+                [self setImageStatusText:@"图片发送失败"
+                                  detail:@"网络队列已满或图片过大"
+                                   color:cur.recordingColor
+                                duration:2.8
+                              processing:NO];
+                return;
+            }
+
+            NSString *kbDetail = [NSString stringWithFormat:@"%.0f KB · 等待电脑响应…",
+                                  jpegData.length / 1024.0];
+            [self setImageStatusText:@"发送图片中…"
+                              detail:kbDetail
+                               color:cur.accentColor
+                            duration:0.0
+                          processing:YES];
+            NSUInteger waitToken = self.imageStatusToken;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               if (waitToken != self.imageStatusToken || !self.imageProcessing) return;
+                               ADTheme *late = [ADThemeManager sharedManager].currentTheme;
+                               [self appendEntryKind:@"error" text:@"[图片] 等待电脑确认超时" meta:nil];
+                               [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+                               [self setImageStatusText:@"图片发送超时"
+                                                 detail:@"电脑端未响应 0x0E"
+                                                  color:late.warningColor
+                                               duration:3.0
+                                             processing:NO];
+                           });
+        });
+    });
+}
+
+- (void)handleImageActionResult:(NSDictionary *)result {
+    ADTheme *t = [ADThemeManager sharedManager].currentTheme;
+    BOOL ok = [[result objectForKey:@"ok"] boolValue];
+    BOOL pasted = [[result objectForKey:@"pasted"] boolValue];
+    BOOL clipboard = [[result objectForKey:@"clipboard"] boolValue];
+    NSString *summary = [result objectForKey:@"text"];
+    NSString *target = [result objectForKey:@"target"];
+    NSString *err = [result objectForKey:@"err"];
+    NSString *summaryStr = ([summary isKindOfClass:[NSString class]] && summary.length > 0) ? summary : nil;
+    NSString *targetStr = ([target isKindOfClass:[NSString class]] && target.length > 0) ? target : nil;
+    NSString *detailText = summaryStr ?: (targetStr ? [NSString stringWithFormat:@"目标: %@", targetStr] : nil);
+
+    if (ok && pasted) {
+        NSString *entry = detailText
+            ? [NSString stringWithFormat:@"[图片] %@", (summaryStr ?: [NSString stringWithFormat:@"已粘贴 → %@", targetStr])]
+            : @"[图片] 已粘贴到电脑";
+        [self appendEntryKind:@"result" text:entry meta:nil];
+        [[ADFeedbackManager sharedManager] playImageSuccessFeedback];
+        [self setImageStatusText:@"图片已粘贴到电脑"
+                          detail:(detailText ?: @"已自动粘贴")
+                           color:t.connectedColor
+                        duration:2.6
+                      processing:NO];
+    } else if (ok && !pasted && clipboard) {
+        NSString *entry = summaryStr ? [NSString stringWithFormat:@"[图片] %@", summaryStr] : @"[图片] 已存入剪贴板";
+        [self appendEntryKind:@"result" text:entry meta:nil];
+        [[ADFeedbackManager sharedManager] playImageClipboardFeedback];
+        [self setImageStatusText:@"图片已存入电脑剪贴板"
+                          detail:@"当前无输入光标，可在电脑按 Ctrl+V"
+                           color:t.warningColor
+                        duration:3.2
+                      processing:NO];
+    } else {
+        NSString *reason = ([err isKindOfClass:[NSString class]] && err.length > 0)
+            ? err : @"电脑端处理图片失败";
+        [self appendEntryKind:@"error" text:[NSString stringWithFormat:@"[图片] 失败: %@", reason] meta:nil];
+        [[ADFeedbackManager sharedManager] playErrorFeedbackAllowSound:YES];
+        [self setImageStatusText:@"图片发送失败"
+                          detail:reason
+                           color:t.recordingColor
+                        duration:3.2
+                      processing:NO];
+    }
 }
 
 #pragma mark - ADPTTButtonTrackingDelegate (精准上滑取消状态机)

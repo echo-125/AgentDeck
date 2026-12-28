@@ -56,10 +56,15 @@ typedef NS_ENUM(NSInteger, ADNetState) {
 - (void)sendPCM:(NSData *)pcm;
 - (void)sendAudioStop;
 /// Sends a `KEY_ACTION` (`0x09`) frame (`@"backspace"`, `@"enter"`, `@"comma"`,
-/// or `@"period"`) when connected and handshake-ACKed. Returns YES if the frame
-/// was enqueued.
+/// `@"period"`, `@"undo"`, `@"up"`, `@"down"`, `@"left"`, or `@"right"`) when
+/// connected and handshake-ACKed. Returns YES if the frame was enqueued.
 - (BOOL)sendKeyAction:(NSString *)key;
 - (BOOL)sendKeyAction:(NSString *)key repeat:(NSUInteger)repeat;
+
+/// Sends an `IMAGE_ACTION` (`0x0E`) frame formatted as:
+/// `[0x0E][payload_len:4B BE][meta_len:2B BE][meta_json][jpeg_bytes]`.
+/// Returns YES if the frame was enqueued.
+- (BOOL)sendImageData:(NSData *)jpegData mime:(NSString *)mime filename:(NSString *)name;
 
 /// Broadcasts a UDP discovery probe on the local LAN and calls `completion` on
 /// the main thread with an array of `@{ @"host", @"port", @"server" }` dicts.

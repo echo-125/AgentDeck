@@ -23,6 +23,8 @@
 - (void)playRecordStopFeedback;
 - (void)playCancelThresholdFeedbackAllowSound:(BOOL)allowSound;
 - (void)playCancelConfirmFeedback;
+- (void)playImageSuccessFeedback;
+- (void)playImageClipboardFeedback;
 - (void)playErrorFeedbackAllowSound:(BOOL)allowSound;
 
 - (BOOL)shouldDelayCaptureForStartSound;

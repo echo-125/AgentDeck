@@ -113,7 +113,7 @@ static UIFont *ADSafeSansFont(CGFloat size, BOOL bold) {
     CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(0, size.height), 0);
     CGGradientRelease(grad);
 
-    if (self.layoutStyle == ADThemeLayoutClassic) {
+    if (self.layoutStyle == ADThemeLayoutClassic || self.layoutStyle == ADThemeLayoutClassicPlus) {
         // Subtle iOS 6 vertical pinstripe texture.
         CGContextSetFillColorWithColor(ctx, ADHex(0x6D7C93, 0.065).CGColor);
         for (CGFloat x = 0; x < size.width; x += 7.0) {
@@ -206,7 +206,8 @@ static UIFont *ADSafeSansFont(CGFloat size, BOOL bold) {
     [attrs setObject:[self statusFont:18.0 bold:YES] forKey:UITextAttributeFont];
     if (self.navTitleShadowColor != nil) {
         [attrs setObject:self.navTitleShadowColor forKey:UITextAttributeTextShadowColor];
-        CGFloat offY = self.isDark ? 0.0 : (self.layoutStyle == ADThemeLayoutClassic ? -1.0 : 0.0);
+        BOOL classicBar = (self.layoutStyle == ADThemeLayoutClassic || self.layoutStyle == ADThemeLayoutClassicPlus);
+        CGFloat offY = self.isDark ? 0.0 : (classicBar ? -1.0 : 0.0);
         [attrs setObject:[NSValue valueWithUIOffset:UIOffsetMake(0.0, offY)]
                   forKey:UITextAttributeTextShadowOffset];
     } else {
@@ -230,7 +231,8 @@ static UIFont *ADSafeSansFont(CGFloat size, BOOL bold) {
         titleLbl.textColor = self.navTitleColor;
         if (self.navTitleShadowColor != nil) {
             titleLbl.shadowColor = self.navTitleShadowColor;
-            CGFloat offY = self.isDark ? 0.0 : (self.layoutStyle == ADThemeLayoutClassic ? -1.0 : 0.0);
+            BOOL classicBar = (self.layoutStyle == ADThemeLayoutClassic || self.layoutStyle == ADThemeLayoutClassicPlus);
+            CGFloat offY = self.isDark ? 0.0 : (classicBar ? -1.0 : 0.0);
             titleLbl.shadowOffset = CGSizeMake(0.0, offY);
         } else {
             titleLbl.shadowColor = [UIColor clearColor];
@@ -684,12 +686,23 @@ static UIFont *ADSafeSansFont(CGFloat size, BOOL bold) {
     return t;
 }
 
++ (ADTheme *)classicPlusTheme {
+    ADTheme *t = [ADTheme classicTheme];
+    t.themeId = @"classic_plus";
+    t.name = @"经典增强";
+    t.summary = @"经典风格含方向键与拍照传图";
+    t.previewColors = @[ ADHex(0xDCE1E8, 1), ADHex(0xFFFFFF, 1), ADHex(0x2878DB, 1), ADHex(0x1E8FA8, 1) ];
+    t.layoutStyle = ADThemeLayoutClassicPlus;
+    return t;
+}
+
 + (NSArray *)allThemes {
     static NSArray *themes = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         themes = @[
             [ADTheme classicTheme],
+            [ADTheme classicPlusTheme],
             [ADTheme studioTheme],
             [ADTheme terminalTheme],
             [ADTheme auroraTheme],

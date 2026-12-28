@@ -431,7 +431,7 @@ static NSString *const ADThemeCellId = @"ADThemeCell";
     self.bannerCard.theme = t;
     [self.bannerCard setNeedsDisplay];
 
-    self.bannerReconnectBtn.backgroundColor = (t.layoutStyle == ADThemeLayoutClassic)
+    self.bannerReconnectBtn.backgroundColor = (t.layoutStyle == ADThemeLayoutClassic || t.layoutStyle == ADThemeLayoutClassicPlus)
         ? t.pillOkBg : t.keyTopColor;
     self.bannerReconnectBtn.layer.borderColor = t.accentColor.CGColor;
     self.bannerReconnectBtn.layer.cornerRadius = (t.layoutStyle == ADThemeLayoutCyberDeck) ? 2.0
@@ -543,7 +543,7 @@ static NSString *const ADThemeCellId = @"ADThemeCell";
     label.text = title;
     label.font = [t statusFont:13.5 bold:YES];
     label.textColor = t.tableHeaderColor;
-    if (t.layoutStyle == ADThemeLayoutClassic) {
+    if (t.layoutStyle == ADThemeLayoutClassic || t.layoutStyle == ADThemeLayoutClassicPlus) {
         label.shadowColor = [UIColor colorWithWhite:1.0 alpha:0.75];
         label.shadowOffset = CGSizeMake(0.0, 1.0);
     }
@@ -620,7 +620,7 @@ static NSString *const ADThemeCellId = @"ADThemeCell";
     NSInteger rows = [self tableView:tableView numberOfRowsInSection:indexPath.section];
     BOOL isFirst = (indexPath.row == 0);
     BOOL isLast = (indexPath.row == rows - 1);
-    BOOL isClassic = (t.layoutStyle == ADThemeLayoutClassic);
+    BOOL isClassic = (t.layoutStyle == ADThemeLayoutClassic || t.layoutStyle == ADThemeLayoutClassicPlus);
 
     // Always render explicit rounded grouped chrome via ADGroupedRowBgView on
     // iOS 6: setting cell.backgroundView = nil after assigning a custom view

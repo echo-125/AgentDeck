@@ -313,6 +313,16 @@ static NSData *ADGenerateTwoToneWav(double f1, double d1Ms, double gapMs,
     [self playSound:_soundCancelConfirm fallback:1053 allowSound:YES];
 }
 
+- (void)playImageSuccessFeedback {
+    [self playVibePattern:@[ @YES, @35, @NO, @30, @YES, @25 ] intensity:1.0f allowFallback:NO];
+    [self playSound:_soundStart fallback:1113 allowSound:YES];
+}
+
+- (void)playImageClipboardFeedback {
+    [self playVibePattern:@[ @YES, @40 ] intensity:0.95f allowFallback:NO];
+    [self playSound:_soundComma fallback:1104 allowSound:YES];
+}
+
 - (void)playErrorFeedbackAllowSound:(BOOL)allowSound {
     [self playVibePattern:@[ @YES, @85, @NO, @55, @YES, @85 ] intensity:1.0f allowFallback:YES];
     [self playSound:_soundError fallback:1053 allowSound:allowSound];

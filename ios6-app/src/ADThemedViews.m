@@ -155,6 +155,98 @@ static void ADDrawVectorGlyph(CGContextRef ctx, ADVectorGlyph glyph, CGPoint cen
             CGContextStrokePath(ctx);
             break;
         }
+        case ADVectorGlyphArrowUp:
+        case ADVectorGlyphArrowDown:
+        case ADVectorGlyphArrowLeft:
+        case ADVectorGlyphArrowRight: {
+            // Balanced vector directional arrow rotated cleanly around (cx, cy).
+            CGContextSaveGState(ctx);
+            CGContextTranslateCTM(ctx, cx, cy);
+            CGFloat angle = 0.0;
+            if (glyph == ADVectorGlyphArrowDown) angle = M_PI;
+            else if (glyph == ADVectorGlyphArrowLeft) angle = -M_PI_2;
+            else if (glyph == ADVectorGlyphArrowRight) angle = M_PI_2;
+            if (angle != 0.0) CGContextRotateCTM(ctx, angle);
+
+            CGFloat lw = MAX(2.0, size * 0.145);
+            CGFloat tipY = -size * 0.38;
+            CGFloat tailY = size * 0.38;
+            CGFloat wingX = size * 0.30;
+            CGFloat wingY = -size * 0.07;
+
+            CGContextSetLineWidth(ctx, lw);
+            CGContextMoveToPoint(ctx, 0.0, tailY);
+            CGContextAddLineToPoint(ctx, 0.0, tipY + 0.5);
+            CGContextStrokePath(ctx);
+
+            CGContextMoveToPoint(ctx, -wingX, wingY);
+            CGContextAddLineToPoint(ctx, 0.0, tipY);
+            CGContextAddLineToPoint(ctx, wingX, wingY);
+            CGContextStrokePath(ctx);
+            CGContextRestoreGState(ctx);
+            break;
+        }
+        case ADVectorGlyphCamera: {
+            // Crisp outline camera icon: rounded body + top bump + lens + flash dot.
+            CGFloat lw = MAX(1.5, size * 0.105);
+            CGFloat bw = size * 1.12;
+            CGFloat bh = size * 0.74;
+            CGFloat bx = cx - bw * 0.5;
+            CGFloat by = cy - bh * 0.5 + size * 0.08;
+            CGContextSetLineWidth(ctx, lw);
+
+            // Body with flat top shoulder into viewfinder bump.
+            CGFloat bumpW = bw * 0.36;
+            CGFloat bumpH = size * 0.16;
+            CGFloat r = size * 0.12;
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, bx + r, by);
+            CGContextAddLineToPoint(ctx, cx - bumpW * 0.62, by);
+            CGContextAddLineToPoint(ctx, cx - bumpW * 0.38, by - bumpH);
+            CGContextAddLineToPoint(ctx, cx + bumpW * 0.38, by - bumpH);
+            CGContextAddLineToPoint(ctx, cx + bumpW * 0.62, by);
+            CGContextAddLineToPoint(ctx, bx + bw - r, by);
+            CGContextAddArcToPoint(ctx, bx + bw, by, bx + bw, by + r, r);
+            CGContextAddLineToPoint(ctx, bx + bw, by + bh - r);
+            CGContextAddArcToPoint(ctx, bx + bw, by + bh, bx + bw - r, by + bh, r);
+            CGContextAddLineToPoint(ctx, bx + r, by + bh);
+            CGContextAddArcToPoint(ctx, bx, by + bh, bx, by + bh - r, r);
+            CGContextAddLineToPoint(ctx, bx, by + r);
+            CGContextAddArcToPoint(ctx, bx, by, bx + r, by, r);
+            CGContextClosePath(ctx);
+            CGContextStrokePath(ctx);
+
+            // Center lens ring.
+            CGFloat lensR = bh * 0.27;
+            CGContextAddArc(ctx, cx, by + bh * 0.52, lensR, 0.0, M_PI * 2.0, 0);
+            CGContextStrokePath(ctx);
+
+            // Subtle flash dot.
+            CGFloat fr = MAX(1.1, size * 0.065);
+            CGContextFillEllipseInRect(ctx, CGRectMake(bx + bw - size * 0.22 - fr, by + size * 0.15 - fr, fr * 2.0, fr * 2.0));
+            break;
+        }
+        case ADVectorGlyphUndo: {
+            // Clean curved counter-clockwise undo arrow (↶).
+            CGFloat lw = MAX(1.7, size * 0.125);
+            CGContextSetLineWidth(ctx, lw);
+            CGFloat ar = size * 0.34;
+            CGFloat acx = cx + size * 0.06;
+            CGFloat acy = cy + size * 0.12;
+            CGContextAddArc(ctx, acx, acy, ar, -M_PI * 0.92, M_PI * 0.12, 0);
+            CGContextStrokePath(ctx);
+
+            // Arrowhead at left-top arc endpoint pointing down-left.
+            CGFloat startA = -M_PI * 0.92;
+            CGFloat ax = acx + cosf(startA) * ar;
+            CGFloat ay = acy + sinf(startA) * ar;
+            CGFloat wing = size * 0.22;
+            CGContextMoveToPoint(ctx, ax - wing * 0.18, ay - wing * 0.96);
+            CGContextAddLineToPoint(ctx, ax, ay);
+            CGContextAddLineToPoint(ctx, ax + wing * 0.98, ay - wing * 0.10);
+            CGContextStrokePath(ctx);
+            break;
+        }
         default:
             break;
     }
@@ -334,13 +426,14 @@ static void ADDrawVectorGlyph(CGContextRef ctx, ADVectorGlyph glyph, CGPoint cen
     }
 
     // Classic Skeuo & Aurora Glass cards.
+    BOOL isClassic = (t.layoutStyle == ADThemeLayoutClassic || t.layoutStyle == ADThemeLayoutClassicPlus);
     CGFloat radius = t.cardCornerRadius;
     CGFloat bw = t.cardBorderWidth;
-    CGRect face = (t.layoutStyle == ADThemeLayoutClassic)
+    CGRect face = isClassic
         ? CGRectMake(0.5, 0.5, bounds.size.width - 1.0, bounds.size.height - 2.0)
         : CGRectInset(bounds, bw * 0.5, bw * 0.5);
 
-    if (t.layoutStyle == ADThemeLayoutClassic) {
+    if (isClassic) {
         ADAddRoundedRect(ctx, CGRectOffset(face, 0.0, 1.0), radius);
         CGContextSetFillColorWithColor(ctx, [t.cardShadowColor colorWithAlphaComponent:t.cardShadowOpacity].CGColor);
         CGContextFillPath(ctx);
@@ -1494,6 +1587,30 @@ static void ADDrawVectorGlyph(CGContextRef ctx, ADVectorGlyph glyph, CGPoint cen
             CGContextSetFillColorWithColor(ctx, accent.CGColor);
             CGContextFillEllipseInRect(ctx, CGRectMake(ix + 1.0, iy + ih - 5.0, 4.0, 4.0));
             CGContextFillEllipseInRect(ctx, CGRectMake(ix + iw - 5.0, iy + ih - 5.0, 4.0, 4.0));
+            break;
+        }
+        case ADThemeLayoutClassicPlus: {
+            // Compact top bar + log card + left 3x2 D-pad + right dual keys + photo/undo row + compact PTT.
+            CGContextSetFillColorWithColor(ctx, card.CGColor);
+            CGContextFillRect(ctx, CGRectMake(ix, iy, iw, 4.5));
+            CGContextFillRect(ctx, CGRectMake(ix, iy + 6.0, iw, 4.5));
+            // Left 3x2 mini grid
+            for (int r = 0; r < 2; r++) {
+                for (int c = 0; c < 3; c++) {
+                    CGContextFillRect(ctx, CGRectMake(ix + c * 4.5, iy + 12.0 + r * 4.5, 3.7, 3.6));
+                }
+            }
+            // Right dual stacked primary keys
+            CGContextFillRect(ctx, CGRectMake(ix + 15.0, iy + 12.0, iw - 15.0, 3.6));
+            CGContextFillRect(ctx, CGRectMake(ix + 15.0, iy + 16.5, iw - 15.0, 3.6));
+            // Photo/undo strip
+            CGContextSetFillColorWithColor(ctx, accent.CGColor);
+            CGContextFillRect(ctx, CGRectMake(ix, iy + 21.5, iw * 0.62, 3.2));
+            CGContextSetFillColorWithColor(ctx, card.CGColor);
+            CGContextFillRect(ctx, CGRectMake(ix + iw * 0.67, iy + 21.5, iw * 0.33, 3.2));
+            // Compact bottom PTT bar
+            CGContextSetFillColorWithColor(ctx, primary.CGColor);
+            CGContextFillRect(ctx, CGRectMake(ix, iy + 26.0, iw, MAX(6.0, ih - 26.0)));
             break;
         }
         default: {

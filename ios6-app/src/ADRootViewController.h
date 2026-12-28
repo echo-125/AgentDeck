@@ -26,6 +26,9 @@
 /// Displays the recording + slide-up cancel threshold-crossed HUD for
 /// headless visual verification (`agentdeck://cancelhud`). Debug builds only.
 - (void)debugPreviewCancelArmed;
+/// Opens the photo/album UIActionSheet for screenshot verification
+/// (`agentdeck://photosheet`). Debug builds only.
+- (void)debugPreviewPhotoSheet;
 #endif
 
 /// Pushes the settings screen. Also reachable through `agentdeck://settings`.

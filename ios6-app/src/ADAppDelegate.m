@@ -102,6 +102,14 @@ didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
         }
         return YES;
     }
+    if ([host isEqualToString:@"photosheet"]) {
+        ADRootViewController *root = [nav.viewControllers objectAtIndex:0];
+        [nav popToRootViewControllerAnimated:NO];
+        if ([root respondsToSelector:@selector(debugPreviewPhotoSheet)]) {
+            [root performSelector:@selector(debugPreviewPhotoSheet)];
+        }
+        return YES;
+    }
     if ([host hasPrefix:@"theme_"]) {
         NSString *tid = [host substringFromIndex:6];
         [[ADThemeManager sharedManager] selectThemeWithId:tid];
