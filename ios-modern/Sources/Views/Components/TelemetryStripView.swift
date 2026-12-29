@@ -2,18 +2,19 @@ import SwiftUI
 
 struct TelemetryStripView: View {
     @EnvironmentObject private var store: AppStore
+    @EnvironmentObject private var meter: AudioMeterStore
 
     var body: some View {
         HStack(spacing: 8) {
-            metric(String(format: "%.1fMB", store.memoryMB))
+            metric(String(format: "%.1fMB", meter.memoryMB))
             sep
             metric("WS:\(store.connectionStatus.shortCode)")
             sep
             metric("RTT:\(store.rttMs.map { "\($0)ms" } ?? "-")")
             sep
-            metric(String(format: "RMS:%.2f", store.currentRMS))
+            metric(String(format: "RMS:%.2f", meter.currentRMS))
             sep
-            metric("PKT:\(store.sentChunksCount)")
+            metric("PKT:\(meter.sentChunksCount)")
         }
         .font(.system(size: 10, weight: .medium, design: .monospaced))
         .foregroundColor(.orange)

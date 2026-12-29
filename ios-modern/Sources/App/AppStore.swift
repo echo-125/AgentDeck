@@ -60,6 +60,7 @@ final class AppStore: ObservableObject {
     let client = AgentDeckClient()
     let audioEngine = AudioCaptureEngine()
     let appleSpeech = AppleSpeechEngine()
+    let meter = AudioMeterStore()
     let logger = DebugLogger.shared
 
     // Published state
@@ -80,14 +81,10 @@ final class AppStore: ObservableObject {
     @Published var draftHeight: CGFloat = 36
     @Published var nextSequenceNumber: Int = 1
 
-    // Recording & live telemetry
+    // Recording state (high-frequency RMS/waveform/timer lives in `meter`)
     @Published var recordingPhase: RecordingPhase = .idle
     @Published var activeRecordingEngine: SpeechEngineKind = .pc
-    @Published var currentRMS: Float = 0.0
-    @Published var waveformSamples: [Float] = Array(repeating: 0.04, count: 28)
-    @Published var recordingElapsed: TimeInterval = 0.0
-    @Published var memoryMB: Double = 0.0
-    @Published var sentChunksCount: Int = 0
+    @Published var cancelProgress: Double = 0.0
 
     // Crash report
     @Published var lastCrashReport: String?
@@ -106,9 +103,6 @@ final class AppStore: ObservableObject {
     @Published var showProtocolProbeSheet: Bool = false
     @Published var showHostSwitcherSheet: Bool = false
 
-    private var recordStartedAt: Date?
-    private var recordingTimer: Timer?
-    private var telemetryTimer: Timer?
     private var toastDismissTask: DispatchWorkItem?
     private var lastSubmittedKind: HistoryItemKind = .voice
     private var lastSubmittedText: String = ""
@@ -234,16 +228,13 @@ final class AppStore: ObservableObject {
         }
 
         let capturedClient = client
-        audioEngine.onPCMChunk = { [weak self] chunk in
+        audioEngine.onPCMChunk = { chunk in
             capturedClient.sendAudioChunk(chunk)
-            let count = capturedClient.sentAudioChunks
-            DispatchQueue.main.async {
-                self?.sentChunksCount = count
-            }
         }
 
-        audioEngine.onRMSUpdate = { [weak self] rms in
-            self?.handleRMSUpdate(rms)
+        let capturedMeter = meter
+        audioEngine.onRMSUpdate = { rms in
+            capturedMeter.pushRMS(rms)
         }
 
         audioEngine.onMaxDurationReached = { [weak self] in
@@ -265,8 +256,8 @@ final class AppStore: ObservableObject {
         }
 
         // Apple Speech callbacks
-        appleSpeech.onRMSUpdate = { [weak self] rms in
-            self?.handleRMSUpdate(rms)
+        appleSpeech.onRMSUpdate = { rms in
+            capturedMeter.pushRMS(rms)
         }
 
         appleSpeech.onPartialText = { [weak self] partial in
@@ -342,16 +333,6 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func handleRMSUpdate(_ rms: Float) {
-        currentRMS = rms
-        if recordingPhase == .holding || recordingPhase == .locked || recordingPhase == .cancelArmed {
-            var samples = waveformSamples
-            samples.removeFirst()
-            samples.append(max(0.04, rms))
-            waveformSamples = samples
-        }
-    }
-
     var isRecordingActive: Bool {
         recordingPhase == .holding || recordingPhase == .cancelArmed || recordingPhase == .locked
     }
@@ -366,8 +347,7 @@ final class AppStore: ObservableObject {
             if isRecordingActive {
                 cancelRecording()
             }
-            telemetryTimer?.invalidate()
-            telemetryTimer = nil
+            meter.stopTelemetry()
             client.disconnectForBackground()
         }
     }
@@ -727,7 +707,6 @@ final class AppStore: ObservableObject {
                 }
                 if self.isRecordingActive { return }
                 self.client.resetSentChunkCounter()
-                self.sentChunksCount = 0
                 let injectOverride: Bool? = self.settings.draftReviewMode ? false : nil
                 self.lastSubmittedExpectsDraft = self.settings.draftReviewMode
                 self.client.sendAudioStart(rate: 16000, channels: 1, inject: injectOverride)
@@ -779,6 +758,7 @@ final class AppStore: ObservableObject {
     }
 
     private func enterActiveRecordingUI(locked: Bool) {
+        cancelProgress = 0.0
         if locked {
             ADHapticManager.shared.recordLock()
             recordingPhase = .locked
@@ -786,16 +766,21 @@ final class AppStore: ObservableObject {
             ADHapticManager.shared.recordStart()
             recordingPhase = .holding
         }
-        recordStartedAt = Date()
-        recordingElapsed = 0.0
-        waveformSamples = Array(repeating: 0.06, count: 28)
-        startRecordingTimer()
+        meter.beginRecording()
+    }
+
+    func updateCancelProgress(_ progress: Double) {
+        let clamped = max(0.0, min(1.0, progress))
+        if abs(clamped - cancelProgress) > 0.02 {
+            cancelProgress = clamped
+        }
     }
 
     func updateCancelArmed(_ armed: Bool) {
         guard recordingPhase == .holding || recordingPhase == .cancelArmed else { return }
         if armed && recordingPhase != .cancelArmed {
             recordingPhase = .cancelArmed
+            cancelProgress = 1.0
             ADHapticManager.shared.cancelThreshold()
         } else if !armed && recordingPhase != .holding {
             recordingPhase = .holding
@@ -805,6 +790,7 @@ final class AppStore: ObservableObject {
     func lockRecording() {
         guard recordingPhase == .holding || recordingPhase == .cancelArmed else { return }
         recordingPhase = .locked
+        cancelProgress = 0.0
         ADHapticManager.shared.recordLock()
         logger.log("录音已锁定（免手按长录）", category: .audio)
     }
@@ -813,12 +799,8 @@ final class AppStore: ObservableObject {
         guard isRecordingActive else { return }
         lastSubmittedKind = .voice
         lastSubmittedText = ""
-        recordingTimer?.invalidate()
-        recordingTimer = nil
-        recordStartedAt = nil
-        recordingElapsed = 0.0
-        currentRMS = 0.0
-        waveformSamples = Array(repeating: 0.04, count: 28)
+        cancelProgress = 0.0
+        meter.endRecording()
         recordingPhase = .processing
         ADHapticManager.shared.keyTap()
 
@@ -847,23 +829,9 @@ final class AppStore: ObservableObject {
     }
 
     private func resetRecordingUI() {
-        recordingTimer?.invalidate()
-        recordingTimer = nil
-        recordStartedAt = nil
-        recordingElapsed = 0.0
-        currentRMS = 0.0
-        waveformSamples = Array(repeating: 0.04, count: 28)
+        cancelProgress = 0.0
+        meter.endRecording()
         recordingPhase = .idle
-    }
-
-    private func startRecordingTimer() {
-        recordingTimer?.invalidate()
-        recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self = self, let start = self.recordStartedAt else { return }
-                self.recordingElapsed = Date().timeIntervalSince(start)
-            }
-        }
     }
 
     // MARK: - URL Scheme handler
@@ -946,18 +914,11 @@ final class AppStore: ObservableObject {
     }
 
     private func startTelemetryTimerIfNeeded() {
-        telemetryTimer?.invalidate()
-        telemetryTimer = nil
-        guard settings.debugModeEnabled && settings.showTelemetryStrip else { return }
-        memoryMB = MemoryMetrics.currentFootprintMB()
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            let mb = MemoryMetrics.currentFootprintMB()
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.memoryMB = mb
-                self.sentChunksCount = self.client.sentAudioChunks
-            }
-        }
+        let capturedClient = client
+        meter.startTelemetry(
+            enabled: settings.debugModeEnabled && settings.showTelemetryStrip,
+            chunkProvider: { capturedClient.sentAudioChunks }
+        )
     }
 
     // MARK: - Helpers

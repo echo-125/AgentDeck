@@ -6,53 +6,53 @@ struct PhraseDeckView: View {
     @State private var isCreating = false
 
     private let columns = [
-        GridItem(.flexible(), spacing: 8),
-        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 9),
+        GridItem(.flexible(), spacing: 9),
     ]
 
     var body: some View {
         let keyPhrases = store.phrases.filter { $0.kind == .key }
         let textPhrases = store.phrases.filter { $0.kind == .text }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("点击直发 · 长按编辑")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Button {
-                    ADHapticManager.shared.keyTap()
-                    isCreating = true
-                    editingPhrase = PhraseItem(title: "", kind: .text, content: "", sendEnter: true, symbolName: "paperplane")
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "plus.circle.fill")
-                        Text("新增")
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text("点击直发 · 长按编辑")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button {
+                        ADHapticManager.shared.keyTap()
+                        isCreating = true
+                        editingPhrase = PhraseItem(title: "", kind: .text, content: "", sendEnter: true, symbolName: "paperplane")
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus.circle.fill")
+                            Text("新增")
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(ADTheme.accent)
                     }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(ADTheme.accent)
+                    .buttonStyle(.adPressable)
                 }
-                .buttonStyle(.adPressable)
-            }
-            .padding(.horizontal, 2)
+                .padding(.horizontal, 2)
 
-            if !keyPhrases.isEmpty {
-                ADHorizontalShelf(spacing: 7, verticalPadding: 1) {
-                    ForEach(keyPhrases) { phrase in
-                        keyShelfChip(phrase)
+                if !keyPhrases.isEmpty {
+                    ADHorizontalShelf(spacing: 7, verticalPadding: 2) {
+                        ForEach(keyPhrases) { phrase in
+                            keyShelfChip(phrase)
+                        }
                     }
                 }
-            }
 
-            ScrollView(showsIndicators: false) {
-                LazyVGrid(columns: columns, spacing: 8) {
+                LazyVGrid(columns: columns, spacing: 9) {
                     ForEach(textPhrases) { phrase in
                         phraseCard(phrase)
                     }
                 }
-                .padding(.vertical, 2)
             }
-            .frame(height: keyPhrases.isEmpty ? 184 : 146)
+            .padding(.top, 2)
+            .padding(.bottom, 20)
         }
         .sheet(item: $editingPhrase) { phrase in
             PhraseEditorSheet(phrase: phrase, isNew: isCreating) { saved in
@@ -69,15 +69,15 @@ struct PhraseDeckView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: phrase.symbolName)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.orange)
                 Text(phrase.title)
-                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .foregroundColor(.primary)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .adGlassCapsule(.button, tint: .orange, shadow: false)
+            .padding(.horizontal, 13)
+            .frame(height: 36)
+            .adChipSurface(tint: .orange)
         }
         .buttonStyle(.adPressable(scale: 0.93))
         .contextMenu {
@@ -99,34 +99,35 @@ struct PhraseDeckView: View {
         Button {
             store.sendPhrase(phrase)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Image(systemName: phrase.symbolName)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(ADTheme.accent)
                     Spacer()
                     if phrase.sendEnter {
                         Text("↵")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 11.5, weight: .bold))
                             .foregroundColor(.secondary)
                     }
                 }
 
                 Text(phrase.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .lineLimit(1)
 
                 if phrase.content != phrase.title {
                     Text(phrase.content)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                 }
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
-            .adGlassCard(cornerRadius: ADTheme.Radius.standard, shadow: false)
+            .padding(11)
+            .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
+            .adKeySurface(cornerRadius: ADTheme.Radius.standard)
         }
         .buttonStyle(.adPressable(scale: 0.96))
         .contextMenu {

@@ -16,8 +16,8 @@ struct MainView: View {
                 isCancelArmed: store.recordingPhase == .cancelArmed
             )
 
-            VStack(spacing: 11) {
-                // Top Zone: optional telemetry + Kumone glass status header
+            VStack(spacing: 10) {
+                // Top Zone: optional telemetry + real glass #1 (StatusHeaderView)
                 VStack(spacing: 8) {
                     if store.settings.debugModeEnabled && store.settings.showTelemetryStrip {
                         TelemetryStripView()
@@ -25,33 +25,29 @@ struct MainView: View {
                     StatusHeaderView()
                 }
 
-                // Reading Zone: clean fixed 2-row recent history card (never clipped)
                 if !store.isDraftFocused {
+                    // Real glass #2: compact 2-row recent history card
                     HistoryCardView()
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
 
-                Spacer(minLength: 0)
+                    // Real glass #3: draggable pill tab bar (only intercepts touches inside its frame)
+                    ADGlassTabBar(items: tabItems, selection: $store.selectedTab)
 
-                // Thumb Zone: draggable glass pill tab bar + active panel
-                if !store.isDraftFocused {
-                    VStack(spacing: 10) {
-                        ADGlassTabBar(items: tabItems, selection: $store.selectedTab)
-
-                        Group {
-                            switch store.selectedTab {
-                            case .editing:
-                                EditingDeskView()
-                            case .symbols:
-                                SymbolBoardView()
-                            case .phrases:
-                                PhraseDeckView()
-                            }
+                    // Active panel fills ALL remaining vertical space — NO dead empty gap!
+                    Group {
+                        switch store.selectedTab {
+                        case .editing:
+                            EditingDeskView()
+                        case .symbols:
+                            SymbolBoardView()
+                        case .phrases:
+                            PhraseDeckView()
                         }
-                        .transition(.opacity)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else {
-                    // When keyboard is open, keep a slim horizontal symbol shelf directly above the capsule
+                    // Keyboard editing mode: collapse middle grid cleanly so keyboard never stalls reflow.
+                    Spacer(minLength: 0)
+
                     ADHorizontalShelf(spacing: 6, verticalPadding: 2) {
                         ForEach(ADSymbolCatalog.quickShelf(nextSeq: store.nextSequenceNumber)) { item in
                             Button {
@@ -61,28 +57,28 @@ struct MainView: View {
                                     .font(.system(size: 13.5, weight: .semibold, design: item.isSmartSequence ? .monospaced : .default))
                                     .foregroundColor(item.isSmartSequence ? ADTheme.accent : .primary)
                                     .padding(.horizontal, 12)
-                                    .frame(height: 32)
-                                    .adGlassCapsule(.button, tint: item.isSmartSequence ? ADTheme.accent : nil, shadow: false)
+                                    .frame(height: 34)
+                                    .adChipSurface(tint: item.isSmartSequence ? ADTheme.accent : nil)
                             }
                             .buttonStyle(.adPressable(scale: 0.92))
                         }
                     }
                 }
 
-                // Bottom Floating Voice + Text Capsule (PlayerBar-inspired)
+                // Real glass #4: Bottom floating Voice + Text capsule (overlay card causes zero layout jump!)
                 HoldToTalkBar()
-                    .padding(.top, 2)
+                    .zIndex(5)
             }
             .padding(.horizontal, 13)
             .padding(.top, 8)
             .padding(.bottom, 8)
-            .animation(ADSpring.pill, value: store.isDraftFocused)
 
             if let toast = store.toast {
                 toastBanner(toast)
                     .padding(.top, 92)
                     .padding(.horizontal, 24)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
                     .zIndex(10)
             }
 
@@ -98,7 +94,8 @@ struct MainView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
-                    .adGlassCapsule(.floatingCapsule, shadow: true)
+                    .adKeySurface(cornerRadius: 24)
+                    .shadow(color: Color.black.opacity(0.10), radius: 10, y: 3)
                     .padding(.bottom, 108)
                 }
                 .zIndex(9)
@@ -205,7 +202,8 @@ struct MainView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .adGlassCapsule(.floatingCapsule, tint: toastColor(for: toast.style), shadow: true)
+        .adKeySurface(cornerRadius: 22, tint: toastColor(for: toast.style))
+        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 2)
     }
 
     private func toastSymbol(for style: ToastMessage.Style) -> String {

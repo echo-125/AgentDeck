@@ -403,20 +403,36 @@ final class AppleSpeechEngine {
     }
 
     private func emitRMS(from buffer: AVAudioPCMBuffer) {
-        guard let floatData = buffer.floatChannelData else { return }
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return }
-        let samples = floatData[0]
+
         var sumSquares: Float = 0.0
-        var i = 0
-        while i < frameCount {
-            let s = samples[i]
-            sumSquares += s * s
-            i += 2
+        var sampled = 0
+        if let floatData = buffer.floatChannelData {
+            let samples = floatData[0]
+            var i = 0
+            while i < frameCount {
+                let s = samples[i]
+                sumSquares += s * s
+                sampled += 1
+                i += 2
+            }
+        } else if let int16Data = buffer.int16ChannelData {
+            let samples = int16Data[0]
+            var i = 0
+            while i < frameCount {
+                let s = Float(samples[i]) / 32768.0
+                sumSquares += s * s
+                sampled += 1
+                i += 2
+            }
+        } else {
+            return
         }
-        let sampled = max(1, (frameCount + 1) / 2)
-        let instantRMS = sqrt(sumSquares / Float(sampled))
-        let displayRMS = min(1.0, instantRMS * 4.2)
+
+        let instantRMS = sqrt(sumSquares / Float(max(1, sampled)))
+        // Nonlinear perceptual mapping so normal close/mid speech visibly animates bars.
+        let displayRMS = min(1.0, sqrt(max(0.0, instantRMS) * 14.0))
 
         var rmsToEmit: Float?
         stateLock.lock()
@@ -424,9 +440,9 @@ final class AppleSpeechEngine {
             stateLock.unlock()
             return
         }
-        smoothedRMS = smoothedRMS * 0.62 + displayRMS * 0.38
+        smoothedRMS = smoothedRMS * 0.45 + displayRMS * 0.55
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastRMSDispatchTime >= 0.04 {
+        if now - lastRMSDispatchTime >= 0.036 {
             lastRMSDispatchTime = now
             rmsToEmit = smoothedRMS
         }

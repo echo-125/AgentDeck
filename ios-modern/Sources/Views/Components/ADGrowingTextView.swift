@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 
 /// Cursor-aware, auto-growing multi-line text input backed by `UITextView`.
-/// Strictly iOS 15.0+ compatible (avoids iOS 16+ `TextField(..., axis: .vertical)`).
+/// Strictly avoids unconditional async binding writes inside `updateUIView` to prevent
+/// keyboard animation stalls and SwiftUI layout feedback loops.
 struct ADGrowingTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var selectedRange: NSRange
@@ -53,62 +54,95 @@ struct ADGrowingTextView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
-        context.coordinator.parent = self
+        let coord = context.coordinator
+        coord.parent = self
 
-        uiView.isEditable = isEditable
-        uiView.isSelectable = isEditable
+        if uiView.isEditable != isEditable {
+            uiView.isEditable = isEditable
+            uiView.isSelectable = isEditable
+        }
 
         if let label = uiView.viewWithTag(9901) as? UILabel {
             if label.text != placeholder {
                 label.text = placeholder
             }
-            label.isHidden = !text.isEmpty
+            let shouldHide = !text.isEmpty
+            if label.isHidden != shouldHide {
+                label.isHidden = shouldHide
+            }
         }
 
+        var textChangedExternally = false
         if uiView.text != text && uiView.markedTextRange == nil {
             uiView.text = text
+            textChangedExternally = true
         }
 
-        let safeLoc = min(max(0, selectedRange.location), (uiView.text as NSString).length)
-        let safeLen = min(max(0, selectedRange.length), (uiView.text as NSString).length - safeLoc)
+        let nsLen = (uiView.text as NSString).length
+        let safeLoc = min(max(0, selectedRange.location), nsLen)
+        let safeLen = min(max(0, selectedRange.length), nsLen - safeLoc)
         let safeRange = NSRange(location: safeLoc, length: safeLen)
         if uiView.selectedRange != safeRange && uiView.markedTextRange == nil {
             uiView.selectedRange = safeRange
         }
 
-        if isFocused && !uiView.isFirstResponder && isEditable {
-            DispatchQueue.main.async {
-                uiView.becomeFirstResponder()
-            }
-        } else if !isFocused && uiView.isFirstResponder {
-            DispatchQueue.main.async {
-                uiView.resignFirstResponder()
+        // Only trigger responder transitions when the desired focus state changed.
+        if coord.lastDesiredFocus != isFocused {
+            coord.lastDesiredFocus = isFocused
+            if isFocused && isEditable && !uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if coord.lastDesiredFocus == true && !uiView.isFirstResponder {
+                        uiView.becomeFirstResponder()
+                    }
+                }
+            } else if !isFocused && uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if coord.lastDesiredFocus == false && uiView.isFirstResponder {
+                        uiView.resignFirstResponder()
+                    }
+                }
             }
         }
 
-        context.coordinator.recalculateHeight(for: uiView)
+        // Only measure height when text or laid-out width genuinely changed.
+        let width = uiView.bounds.width
+        if textChangedExternally || coord.lastMeasuredText != uiView.text || (width > 0 && abs(width - coord.lastMeasuredWidth) > 1.0) {
+            coord.recalculateHeightIfNeeded(for: uiView)
+        }
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ADGrowingTextView
-        private var lastHeight: CGFloat = 0
+        var lastHeight: CGFloat = 0
+        var lastMeasuredText: String = ""
+        var lastMeasuredWidth: CGFloat = 0
+        var lastDesiredFocus: Bool?
+        private var heightUpdateScheduled = false
 
         init(_ parent: ADGrowingTextView) {
             self.parent = parent
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
-            DispatchQueue.main.async {
-                if !self.parent.isFocused {
-                    self.parent.isFocused = true
+            lastDesiredFocus = true
+            if !parent.isFocused {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if !self.parent.isFocused {
+                        self.parent.isFocused = true
+                    }
                 }
             }
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            DispatchQueue.main.async {
-                if self.parent.isFocused {
-                    self.parent.isFocused = false
+            lastDesiredFocus = false
+            if parent.isFocused {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if self.parent.isFocused {
+                        self.parent.isFocused = false
+                    }
                 }
             }
         }
@@ -118,26 +152,28 @@ struct ADGrowingTextView: UIViewRepresentable {
             if let label = textView.viewWithTag(9901) as? UILabel {
                 label.isHidden = !newText.isEmpty
             }
-            DispatchQueue.main.async {
-                self.parent.text = newText
-                self.parent.selectedRange = textView.selectedRange
-            }
-            recalculateHeight(for: textView)
+            parent.text = newText
+            parent.selectedRange = textView.selectedRange
+            recalculateHeightIfNeeded(for: textView)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard textView.markedTextRange == nil else { return }
             let range = textView.selectedRange
-            DispatchQueue.main.async {
-                if self.parent.selectedRange != range {
-                    self.parent.selectedRange = range
+            if parent.selectedRange != range {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if self.parent.selectedRange != range {
+                        self.parent.selectedRange = range
+                    }
                 }
             }
         }
 
-        func recalculateHeight(for textView: UITextView) {
+        func recalculateHeightIfNeeded(for textView: UITextView) {
             let width = textView.bounds.width
-            guard width > 0 else { return }
+            guard width > 10 else { return }
+            let currentText = textView.text ?? ""
             let lineHeight = (textView.font ?? parent.font).lineHeight
             let verticalInset = textView.textContainerInset.top + textView.textContainerInset.bottom
             let minH = ceil(lineHeight + verticalInset)
@@ -147,13 +183,22 @@ struct ADGrowingTextView: UIViewRepresentable {
             let clamped = min(max(ceil(fitting), minH), maxH)
             let needsScroll = fitting > maxH + 1
 
+            lastMeasuredText = currentText
+            lastMeasuredWidth = width
+
             if textView.isScrollEnabled != needsScroll {
                 textView.isScrollEnabled = needsScroll
             }
-            if abs(clamped - lastHeight) > 0.5 {
+            if abs(clamped - lastHeight) > 1.0 && abs(clamped - parent.measuredHeight) > 1.0 {
                 lastHeight = clamped
-                DispatchQueue.main.async {
-                    self.parent.measuredHeight = clamped
+                guard !heightUpdateScheduled else { return }
+                heightUpdateScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.heightUpdateScheduled = false
+                    if abs(self.parent.measuredHeight - clamped) > 1.0 {
+                        self.parent.measuredHeight = clamped
+                    }
                 }
             }
         }

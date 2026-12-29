@@ -42,8 +42,8 @@ struct ADGlassTabBar<Tab: Hashable>: View {
                     }
                 }
             }
-            .contentShape(Rectangle())
-            .gesture(dragGesture(cellW: cellW, count: count))
+            .contentShape(Capsule(style: .continuous))
+            .highPriorityGesture(dragGesture(cellW: cellW, count: count))
         }
         .frame(height: contentHeight)
         .padding(innerInset)

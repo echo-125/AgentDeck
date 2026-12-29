@@ -14,6 +14,7 @@ struct AgentDeckModernApp: App {
         WindowGroup {
             MainView()
                 .environmentObject(store)
+                .environmentObject(store.meter)
                 .onOpenURL { url in
                     store.handleURL(url)
                 }

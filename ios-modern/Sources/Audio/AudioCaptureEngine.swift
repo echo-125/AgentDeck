@@ -243,7 +243,8 @@ final class AudioCaptureEngine {
         }
 
         let instantRMS = sqrt(sumSquares / Float(max(1, frameCount)))
-        let displayRMS = min(1.0, instantRMS * 2.8)
+        // Nonlinear perceptual mapping aligned with AppleSpeechEngine.
+        let displayRMS = min(1.0, sqrt(max(0.0, instantRMS) * 14.0))
         let chunkBytes = Self.chunkSampleCount * MemoryLayout<Int16>.size
 
         var chunksToSend: [Data] = []
@@ -254,7 +255,7 @@ final class AudioCaptureEngine {
             stateLock.unlock()
             return
         }
-        smoothedRMS = smoothedRMS * 0.65 + displayRMS * 0.35
+        smoothedRMS = smoothedRMS * 0.45 + displayRMS * 0.55
         gainedSamples.withUnsafeBytes { rawBytes in
             guard let base = rawBytes.baseAddress else { return }
             pcmBuffer.append(base.assumingMemoryBound(to: UInt8.self), count: rawBytes.count)
@@ -264,7 +265,7 @@ final class AudioCaptureEngine {
             pcmBuffer.removeFirst(chunkBytes)
         }
         let now = CFAbsoluteTimeGetCurrent()
-        if now - lastRMSDispatchTime >= 0.04 {
+        if now - lastRMSDispatchTime >= 0.036 {
             lastRMSDispatchTime = now
             rmsToEmit = smoothedRMS
         }
