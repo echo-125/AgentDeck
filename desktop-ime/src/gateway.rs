@@ -1149,6 +1149,7 @@ fn handle_http_audio(
             channels: if info.channels == 2 { 2 } else { 1 },
             codec: AudioCodec::PcmS16Le,
             adpcm_frame_header: false,
+            inject: None,
         };
         (info.data(&body).to_vec(), start)
     } else {
@@ -1225,6 +1226,7 @@ fn handle_http_audio(
                 channels: ch,
                 codec: AudioCodec::PcmS16Le,
                 adpcm_frame_header: false,
+                inject: None,
             },
         )
     };
@@ -1266,6 +1268,7 @@ fn handle_http_audio(
         channels: audio_start.channels,
         source: "http".into(),
         origin,
+        inject: None,
     };
 
     if shared.jobs.try_push(job).is_err() {
@@ -1790,6 +1793,7 @@ fn handle_ws_message(
             channels: audio.channels,
             codec: AudioCodec::PcmS16Le,
             adpcm_frame_header: false,
+            inject: audio.inject,
         };
         let total = pcm.len().saturating_add(to_append.len());
         if let Some(limit) = pcm_limit_violation(total, decoded_audio, &shared.limits) {
@@ -2012,6 +2016,7 @@ fn handle_ws_message(
                 channels: utt_audio.channels,
                 source: "ws".into(),
                 origin,
+                inject: utt_audio.inject,
             };
             match shared.jobs.try_push(job) {
                 Ok(()) => {

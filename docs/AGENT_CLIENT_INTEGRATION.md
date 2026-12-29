@@ -136,7 +136,7 @@ AGENTDECK_DISCOVER_V1
 | `type` | 完整字段示例 | 行为与回包 |
 | --- | --- | --- |
 | `hello` | `{"type":"hello","device_id":"app-1","device_name":"Android","device_type":"android","platform":"android","trigger_mode":"hold","sample_rate":16000,"channels":1,"proto":2,"client_version":"1.0.0","capabilities":["state_sync"],"token":""}` | 回 `hello_ack`；若声明 `"state_sync"` 立即补发 `server_state` |
-| `audio_start` | `{"type":"audio_start","rate":16000,"ch":1,"codec":"pcm_s16le","adpcm_frame_header":false}` | 清空缓冲并进入录音态（重复发送会丢弃未提交旧缓冲） |
+| `audio_start` | `{"type":"audio_start","rate":16000,"ch":1,"codec":"pcm_s16le","adpcm_frame_header":false}` | 清空缓冲并进入录音态（重复发送会丢弃未提交旧缓冲）；可选 `"inject":false` 仅回传文本不自动上屏（草稿审改模式，不影响全局 `auto_inject`） |
 | `audio_stop` | `{"type":"audio_stop"}` | 提交 ASR，完成后回 `result` |
 | `audio_cancel` | `{"type":"audio_cancel"}`（≤ `256 B`） | 清空缓冲并复位桌面悬浮窗，**不回 `result`** |
 | `key_action` | `{"type":"key_action","key":"backspace","repeat":2}`（≤ `256 B`） | **成功无回包**；非法/拦截/关闭上屏时回 `error`（含 `"op":"key_action"`） |
@@ -169,7 +169,7 @@ AGENTDECK_DISCOVER_V1
 
 | `kind` | 名称 | 方向 | Payload 上限 | 格式与回包说明 |
 | --- | --- | --- | --- | --- |
-| `0x01` | `AUDIO_START` | C → S | `4 MiB` | JSON `{rate, ch, codec, adpcm_frame_header}`（空/损坏 JSON 回退 16 kHz 单声道 PCM） |
+| `0x01` | `AUDIO_START` | C → S | `4 MiB` | JSON `{rate, ch, codec, adpcm_frame_header, inject?}`（空/损坏 JSON 回退 16 kHz 单声道 PCM；`inject:false` 跳过本句自动上屏） |
 | `0x02` | `AUDIO_PCM` | C → S | `4 MiB` | 原始音频分片（`pcm_s16le` 或 `ima_adpcm`） |
 | `0x03` | `AUDIO_STOP` | C → S | `0` | 提交识别，回 `0x04 RESULT` |
 | `0x04` | `RESULT` | S → C | — | 语音/直输：`{ok, text, ms, err}`<br>图片：`{ok, action:"image", pasted, clipboard, width, height, text, ms, err}` |

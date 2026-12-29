@@ -1680,6 +1680,7 @@ fn serve_connection(
                         channels: audio.channels,
                         codec: AudioCodec::PcmS16Le,
                         adpcm_frame_header: false,
+                        inject: audio.inject,
                     };
                     let total = pcm.len().saturating_add(to_append.len());
                     if let Some(limit) = pcm_limit_violation(total, decoded_audio, limits) {
@@ -1756,6 +1757,7 @@ fn serve_connection(
                             channels: utterance_audio.channels,
                             source: "net".into(),
                             origin,
+                            inject: utterance_audio.inject,
                         };
                         match shared.jobs.try_push(job) {
                             Ok(()) => {
@@ -1949,6 +1951,7 @@ pub(crate) struct AsrJob {
     pub channels: u16,
     pub source: String,
     pub origin: String,
+    pub inject: Option<bool>,
 }
 
 struct JobQueueInner {
@@ -2021,7 +2024,14 @@ fn asr_worker(shared: Arc<ServerShared>) {
         // or leave the connection's in-flight flag stuck forever.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let pipeline = crate::pipeline::Pipeline::new(job.state.clone());
-            pipeline.run(&job.pcm, job.rate, job.channels, &job.source, &job.origin)
+            pipeline.run_with_inject(
+                &job.pcm,
+                job.rate,
+                job.channels,
+                &job.source,
+                &job.origin,
+                job.inject,
+            )
         }));
 
         let res = match outcome {
@@ -2483,6 +2493,7 @@ mod tests {
             channels: 2,
             codec: AudioCodec::PcmS16Le,
             adpcm_frame_header: false,
+            inject: None,
         };
         let long_only = ServerLimits {
             max_pcm_duration: Duration::from_secs(3600),

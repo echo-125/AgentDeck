@@ -57,6 +57,21 @@ impl Pipeline {
     /// Returns `skipped: true` for silence rather than an error: a device that
     /// pressed the button in a quiet room is normal, not a fault.
     pub fn run(&self, pcm: &[u8], rate: u32, channels: u16, source: &str, origin: &str) -> Outcome {
+        self.run_with_inject(pcm, rate, channels, source, origin, None)
+    }
+
+    /// Same as [`run`](Self::run), with an optional per-utterance override for
+    /// PC auto-injection (`Some(false)` skips injection without mutating the
+    /// global `auto_inject` toggle).
+    pub fn run_with_inject(
+        &self,
+        pcm: &[u8],
+        rate: u32,
+        channels: u16,
+        source: &str,
+        origin: &str,
+        inject_override: Option<bool>,
+    ) -> Outcome {
         let cfg = self.state.config();
         let gate = cfg.asr.gate();
         // Normalize any heterogeneous hardware stream (8..48 kHz, 1..2 ch) into
@@ -158,6 +173,7 @@ impl Pipeline {
 
         let mut injected = false;
         let summary;
+        let should_inject = inject_override.unwrap_or_else(|| self.state.toggles.auto_inject());
         if !err.is_empty() {
             crate::win::log::warn(&format!("识别失败: {err}"));
             self.state.set_level_if_not_recording(0.0, "出错");
@@ -168,7 +184,7 @@ impl Pipeline {
             self.state.set_idle_if_quiet();
             summary = "识别结果为空".to_string();
             self.state.set_last_inject(summary.clone());
-        } else if self.state.toggles.auto_inject() {
+        } else if should_inject {
             let policy = crate::win::inject::InjectPolicy {
                 auto_enter: self.state.toggles.auto_enter(),
                 restore_delay_ms: cfg.restore_delay_ms,
@@ -197,7 +213,11 @@ impl Pipeline {
                 .record_inject_event(report.delivered, !report.delivered, short, full, preview);
             self.state.set_idle_if_quiet();
         } else {
-            let full = format!("仅调试转写（未上屏）: {text}");
+            let full = if inject_override == Some(false) {
+                format!("草稿回传（未上屏）: {text}")
+            } else {
+                format!("仅调试转写（未上屏）: {text}")
+            };
             summary = full.clone();
             self.state.set_last_inject(full);
             self.state.set_idle_if_quiet();
@@ -429,6 +449,95 @@ mod tests {
         let err = pipe.run_wav_file(&p).unwrap_err();
         assert!(err.contains("上限"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inject_false_returns_text_and_skips_injection_without_mutating_global_toggle() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            // Drain the HTTP request headers + Content-Length body before responding
+            // so Windows does not send TCP RST (os error 10054) on close.
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut header_end = None;
+            let mut expected_total = None;
+            loop {
+                match sock.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req[..pos]);
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(end + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if req.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = r#"{"text":"草稿测试文本"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        });
+
+        let cfg = crate::config::Config {
+            auto_inject: true,
+            whisper_port: port,
+            ..Default::default()
+        };
+        let st = AppState::new(cfg, EngineManager::new(port), None);
+        assert!(st.toggles.auto_inject());
+
+        let pipe = Pipeline::new(st.clone());
+        let mut pcm = Vec::new();
+        for i in 0..12_800 {
+            let phase = i as f32 * 2.0 * std::f32::consts::PI * 220.0 / 16_000.0;
+            let v = (phase.sin() * 0.5 * 32767.0) as i16;
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let out = pipe.run_with_inject(&pcm, 16_000, 1, "ws", "ios-test", Some(false));
+        let _ = server.join();
+
+        assert!(!out.skipped);
+        assert!(out.reason.is_empty(), "unexpected error: {}", out.reason);
+        assert_eq!(out.text, "草稿测试文本");
+        assert!(!out.injected);
+        assert!(out.summary.contains("未上屏"), "unexpected summary: {}", out.summary);
+        // Global auto_inject toggle must remain untouched.
+        assert!(st.toggles.auto_inject());
+        assert_eq!(st.store.list().len(), 1);
     }
 
     #[test]

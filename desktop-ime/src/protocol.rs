@@ -396,6 +396,11 @@ pub struct AudioStart {
     /// When `codec == ImaAdpcm` and true, every audio chunk begins with a
     /// 4-byte `[predictor: i16 LE][step_index: u8][reserved: u8]` header.
     pub adpcm_frame_header: bool,
+    /// Optional per-utterance override for PC auto-injection.
+    /// `None` follows the server's global `auto_inject` toggle; `Some(false)`
+    /// runs full ASR + correction + history and returns `RESULT`, but skips
+    /// injecting into the active PC window for this utterance only.
+    pub inject: Option<bool>,
 }
 
 impl Default for AudioStart {
@@ -405,6 +410,7 @@ impl Default for AudioStart {
             channels: 1,
             codec: AudioCodec::PcmS16Le,
             adpcm_frame_header: false,
+            inject: None,
         }
     }
 }
@@ -426,6 +432,8 @@ impl AudioStart {
             codec: Option<String>,
             #[serde(default)]
             adpcm_frame_header: Option<bool>,
+            #[serde(default)]
+            inject: Option<bool>,
         }
         if payload.is_empty() {
             return AudioStart::default();
@@ -459,6 +467,7 @@ impl AudioStart {
             channels,
             codec,
             adpcm_frame_header,
+            inject: raw.inject,
         }
     }
 }
@@ -1007,6 +1016,19 @@ mod tests {
                 br#"{"rate":16000,"codec":"pcm_s16le","adpcm_frame_header":true}"#
             )
             .adpcm_frame_header
+        );
+    }
+
+    #[test]
+    fn audio_start_parses_optional_inject_override() {
+        assert_eq!(AudioStart::from_json(br#"{"rate":16000}"#).inject, None);
+        assert_eq!(
+            AudioStart::from_json(br#"{"rate":16000,"inject":false}"#).inject,
+            Some(false)
+        );
+        assert_eq!(
+            AudioStart::from_json(br#"{"rate":16000,"inject":true}"#).inject,
+            Some(true)
         );
     }
 

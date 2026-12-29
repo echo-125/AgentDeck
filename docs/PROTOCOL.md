@@ -82,7 +82,7 @@ AGENTDECK_DISCOVER_V1
 
 | type | 名称 | 方向 | 上限 | 说明 |
 | --- | --- | --- | --- | --- |
-| `0x01` | `AUDIO_START` | C → S | — | JSON `{rate, ch, codec, adpcm_frame_header}`，见 §4 |
+| `0x01` | `AUDIO_START` | C → S | — | JSON `{rate, ch, codec, adpcm_frame_header, inject?}`，见 §4 |
 | `0x02` | `AUDIO_PCM` | C → S | `4 MiB` | 原始音频分片（`pcm_s16le` 或 `ima_adpcm`） |
 | `0x03` | `AUDIO_STOP` | C → S | `0` | 提交本句识别，等待 `0x04 RESULT` |
 | `0x04` | `RESULT` | S → C | — | JSON `{ok, text, ms, err}`（`IMAGE_ACTION` 另含 `action:"image"`, `pasted`, `clipboard`, `width`, `height`） |
@@ -218,12 +218,14 @@ Payload 二进制布局：
   "rate": 16000,
   "ch": 1,
   "codec": "pcm_s16le",
-  "adpcm_frame_header": false
+  "adpcm_frame_header": false,
+  "inject": false
 }
 ```
 
 - **采样率**：支持 `8000..=48000 Hz`（越界回退 `16000`）。
 - **声道数**：支持 `1`（单声道）或 `2`（立体声，默认 `1`；`ima_adpcm` 强制按单声道处理）。
+- **单句注入覆盖（`inject`，可选）**：省略或为 `null` 时跟随服务端全局 `auto_inject` 开关（100% 向后兼容）；显式传入 `false` 时，该句仍正常执行 VAD、ASR、术语修正与历史记录并回传 `RESULT`（`injected: false`），但**跳过本句 PC 自动上屏**，不影响全局开关与其他设备（用于手机端草稿审改模式）。
 - **统一归一化**：服务端在进入 VAD 与 ASR 之前，会自动将立体声平均下混为单声道，并将非 `16 kHz` 音频重采样为 **`16 kHz / 16-bit LE / 单声道`**（上采样线性插值，下采样三角低通滤波防混叠）。
 
 ### `ima_adpcm`（4-bit Intel/DVI/IMA ADPCM，4:1 压缩）
@@ -284,7 +286,7 @@ Payload 二进制布局：
 | `type` | 示例 |
 | --- | --- |
 | `hello` | `{"type":"hello","device_id":"web-1","device_name":"Browser","device_type":"web","capabilities":["state_sync"],"token":""}` |
-| `audio_start` | `{"type":"audio_start","rate":16000,"ch":1,"codec":"pcm_s16le","adpcm_frame_header":false}` |
+| `audio_start` | `{"type":"audio_start","rate":16000,"ch":1,"codec":"pcm_s16le","adpcm_frame_header":false}`（可选 `"inject":false` 跳过单句自动上屏） |
 | `audio_stop` | `{"type":"audio_stop"}` |
 | `audio_cancel` | `{"type":"audio_cancel"}`（payload ≤ `256 B`，不回 `result`） |
 | `key_action` | `{"type":"key_action","key":"backspace","repeat":2}`（payload ≤ `256 B`，成功无回包，失败回 `error`） |
