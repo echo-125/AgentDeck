@@ -25,6 +25,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Compute auto-incrementing version
+        run: |
+          BASE_RAW=$(grep -E '^\s*MARKETING_VERSION:' ios-modern/project.yml | head -n1 | sed -E 's/.*MARKETING_VERSION:\s*"?([^" ]+)"?.*/\1/')
+          if [ -z "$BASE_RAW" ]; then
+            echo "ERROR: Could not read MARKETING_VERSION from ios-modern/project.yml"
+            exit 1
+          fi
+          BASE_MAJOR_MINOR=$(echo "$BASE_RAW" | awk -F. '{print $1 "." ($2==""?0:$2)}')
+          MARKETING_VERSION="${BASE_MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+          CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}"
+          echo "Base version: ${BASE_RAW} -> Major.Minor: ${BASE_MAJOR_MINOR}"
+          echo "Resolved MARKETING_VERSION=${MARKETING_VERSION}, CURRENT_PROJECT_VERSION=${CURRENT_PROJECT_VERSION}"
+          echo "MARKETING_VERSION=${MARKETING_VERSION}" >> "$GITHUB_ENV"
+          echo "CURRENT_PROJECT_VERSION=${CURRENT_PROJECT_VERSION}" >> "$GITHUB_ENV"
+
       - name: Select Xcode and inspect environment
         run: |
           xcodebuild -version
@@ -50,13 +65,15 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${MARKETING_VERSION}" \
+            CURRENT_PROJECT_VERSION="${CURRENT_PROJECT_VERSION}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             ENABLE_BITCODE=NO
 
-      - name: Package unsigned IPA
+      - name: Verify embedded version and package unsigned IPA
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/AgentDeckModern.app"
           if [ ! -d "$APP_PATH" ]; then
@@ -64,23 +81,52 @@ jobs:
             exit 1
           fi
 
+          PLIST_PATH="$APP_PATH/Info.plist"
+          ACTUAL_SHORT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST_PATH")
+          ACTUAL_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST_PATH")
+          echo "Embedded Info.plist version: CFBundleShortVersionString=${ACTUAL_SHORT}, CFBundleVersion=${ACTUAL_BUILD}"
+          if [ "$ACTUAL_SHORT" != "${MARKETING_VERSION}" ] || [ "$ACTUAL_BUILD" != "${CURRENT_PROJECT_VERSION}" ]; then
+            echo "ERROR: Embedded version mismatch! Expected ${MARKETING_VERSION} (${CURRENT_PROJECT_VERSION})"
+            exit 1
+          fi
+
           rm -rf build/ipa
           mkdir -p build/ipa/Payload
           cp -R "$APP_PATH" build/ipa/Payload/
 
-          IPA_NAME="AgentDeckModern-iOS15-unsigned.ipa"
+          IPA_NAME="AgentDeckModern-v${MARKETING_VERSION}-unsigned.ipa"
+          ARTIFACT_NAME="AgentDeckModern-v${MARKETING_VERSION}-unsigned-ipa"
           (cd build/ipa && zip -r -y "../$IPA_NAME" Payload)
+
+          IPA_SIZE=$(stat -f%z "build/$IPA_NAME")
+          IPA_SHA256=$(shasum -a 256 "build/$IPA_NAME" | awk '{print $1}')
 
           echo "=== Unsigned IPA Info ==="
           ls -lh "build/$IPA_NAME"
-          shasum -a 256 "build/$IPA_NAME"
+          echo "${IPA_SHA256}  build/$IPA_NAME"
 
           echo "IPA_PATH=build/$IPA_NAME" >> "$GITHUB_ENV"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
+          echo "IPA_SIZE=$IPA_SIZE" >> "$GITHUB_ENV"
+          echo "IPA_SHA256=$IPA_SHA256" >> "$GITHUB_ENV"
+
+          {
+            echo "### AgentDeck Modern iOS Unsigned IPA"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`v${ACTUAL_SHORT} (build ${ACTUAL_BUILD})\` |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| IPA | \`${IPA_NAME}\` |"
+            echo "| Size | \`${IPA_SIZE}\` bytes |"
+            echo "| SHA256 | \`${IPA_SHA256}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AgentDeckModern-iOS15-unsigned-ipa
+          name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.IPA_PATH }}
           retention-days: 30
           if-no-files-found: error
@@ -91,6 +137,6 @@ jobs:
         with:
           files: ${{ env.IPA_PATH }}
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'ios-modern-latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'AgentDeck Modern iOS (Unsigned IPA)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('AgentDeck Modern iOS v{0} (Unsigned IPA)', env.MARKETING_VERSION) }}
           generate_release_notes: true
           make_latest: "false"

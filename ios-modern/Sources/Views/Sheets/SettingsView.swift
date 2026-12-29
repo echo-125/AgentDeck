@@ -439,7 +439,8 @@ struct SettingsView: View {
             HStack {
                 Text("版本")
                 Spacer()
-                Text(AgentDeckConstants.clientVersion)
+                Text(AgentDeckConstants.formattedVersion)
+                    .font(.system(.caption, design: .monospaced))
                     .foregroundColor(.secondary)
             }
             HStack {

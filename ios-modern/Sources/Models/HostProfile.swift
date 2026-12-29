@@ -434,7 +434,15 @@ enum AgentDeckConstants {
     static let jpegCompressionQuality: CGFloat = 0.84
     static let maxHistoryItems = 50
     static let pingIntervalSeconds: TimeInterval = 10.0
-    static let clientVersion = "1.1.0"
+    static var clientVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.4.0"
+    }
+    static var buildNumber: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+    }
+    static var formattedVersion: String {
+        "v\(clientVersion) (build \(buildNumber))"
+    }
     static let defaultContextualTerms: [String] = [
         "AgentDeck",
         "SwiftUI",
