@@ -2,7 +2,8 @@ import SwiftUI
 
 struct StatusHeaderView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var pulseScale: CGFloat = 1.0
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isPulsing = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -22,7 +23,13 @@ struct StatusHeaderView: View {
                                 Circle()
                                     .fill(Color.green.opacity(0.28))
                                     .frame(width: 14, height: 14)
-                                    .scaleEffect(pulseScale)
+                                    .scaleEffect(isPulsing ? 1.45 : 1.0)
+                                    .animation(
+                                        isPulsing
+                                            ? .easeInOut(duration: 1.6).repeatForever(autoreverses: true)
+                                            : .linear(duration: 0.1),
+                                        value: isPulsing
+                                    )
                             }
                             Circle()
                                 .fill(dotColor)
@@ -156,9 +163,23 @@ struct StatusHeaderView: View {
         .padding(.vertical, 10)
         .adGlassCard(cornerRadius: ADTheme.Radius.card)
         .onAppear {
-            withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
-                pulseScale = 1.45
-            }
+            updatePulseState()
+        }
+        .onChange(of: store.connectionStatus.isConnected) { _ in
+            updatePulseState()
+        }
+        .onChange(of: scenePhase) { _ in
+            updatePulseState()
+        }
+        .onDisappear {
+            isPulsing = false
+        }
+    }
+
+    private func updatePulseState() {
+        let shouldPulse = store.connectionStatus.isConnected && scenePhase == .active
+        if isPulsing != shouldPulse {
+            isPulsing = shouldPulse
         }
     }
 

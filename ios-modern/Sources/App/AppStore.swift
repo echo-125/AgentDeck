@@ -38,6 +38,12 @@ enum PickerSourceType: Identifiable {
     }
 }
 
+enum ADAppPhase: Equatable {
+    case active
+    case inactive
+    case background
+}
+
 enum RecordingPhase: Equatable {
     case idle
     case holding
@@ -110,6 +116,7 @@ final class AppStore: ObservableObject {
     private var appleSpeechBaseDraft: String = ""
     private var appleSpeechDraftMode: Bool = true
     private var appleSpeechStartedAt: Date?
+    private var didBootstrap = false
 
     var activeHost: HostProfile? {
         if let id = activeHostId, let match = hosts.first(where: { $0.id == id }) {
@@ -120,19 +127,32 @@ final class AppStore: ObservableObject {
 
     init() {
         loadPersistedState()
-        lastCrashReport = CrashRecorder.loadLastCrashReport()
         ADHapticManager.shared.configure(
             enabled: settings.hapticsEnabled,
             style: settings.hapticStyle,
             intensity: settings.hapticIntensity
         )
         wireCallbacks()
+        CrashRecorder.recordBootStage("appstore_init_done")
+    }
+
+    /// Runs non-visual startup work after the first SwiftUI frame has been committed
+    /// so cold launch never stalls on a blank launch screen.
+    func bootstrapAfterFirstFrame() {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        if let prevBoot = CrashRecorder.loadLastBootTrace() {
+            logger.log("上次启动轨迹: \(prevBoot)", category: .ui)
+        }
+        CrashRecorder.recordBootStage("bootstrap_start")
+        lastCrashReport = CrashRecorder.loadLastCrashReport()
         startTelemetryTimerIfNeeded()
 
         if let host = activeHost, !host.trimmedHost.isEmpty {
             logger.log("初始化连接至 \(host.displayName) (\(host.trimmedHost):\(host.gatewayPort))", category: .net)
             client.connect(to: host)
         }
+        CrashRecorder.recordBootStage("bootstrap_done")
     }
 
     // MARK: - Callback wiring
@@ -341,16 +361,24 @@ final class AppStore: ObservableObject {
 
     // MARK: - App lifecycle
 
-    func handleScenePhaseChanged(to isActive: Bool) {
-        if isActive {
+    func handleScenePhaseChanged(to phase: ADAppPhase) {
+        switch phase {
+        case .active:
+            CrashRecorder.recordBootStage("scene_active")
+            guard didBootstrap else { return }
             client.resumeFromBackground()
             startTelemetryTimerIfNeeded()
-        } else {
+        case .background:
+            CrashRecorder.recordBootStage("scene_background")
             if isRecordingActive {
                 cancelRecording()
             }
             meter.stopTelemetry()
             client.disconnectForBackground()
+        case .inactive:
+            // Avoid tearing down the WebSocket on transient .inactive states
+            // (Control Center, Notification Center, permission dialogs, resume ramp).
+            break
         }
     }
 

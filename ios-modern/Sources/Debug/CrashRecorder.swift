@@ -39,11 +39,38 @@ private func handleCrashSignal(_ sig: Int32) {
 enum CrashRecorder {
     private static var installed = false
     private static let fileName = "agentdeck_last_crash.txt"
+    private static let bootTraceFileName = "agentdeck_last_boot.txt"
+    private static let traceQueue = DispatchQueue(label: "com.agentdeck.modern.boot_trace", qos: .utility)
 
     static var crashFileURL: URL? {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent(fileName)
+    }
+
+    static var bootTraceURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent(bootTraceFileName)
+    }
+
+    static func recordBootStage(_ stage: String) {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let line = "\(now) | \(stage)\n"
+        traceQueue.async {
+            guard let url = bootTraceURL else { return }
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    static func loadLastBootTrace() -> String? {
+        guard let url = bootTraceURL,
+              FileManager.default.fileExists(atPath: url.path),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func install() {

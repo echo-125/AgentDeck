@@ -45,17 +45,46 @@ final class ADHapticManager {
     var isEnabled: Bool = true
     var style: ADHapticStyle = .medium {
         didSet {
-            if oldValue != style {
-                impactGenerator = UIImpactFeedbackGenerator(style: style.feedbackStyle)
+            if oldValue != style && impactGeneratorInstance != nil {
+                impactGeneratorInstance = UIImpactFeedbackGenerator(style: style.feedbackStyle)
             }
         }
     }
     var intensity: Double = 0.75
 
-    private var impactGenerator = UIImpactFeedbackGenerator(style: .medium)
-    private let heavyLockGenerator = UIImpactFeedbackGenerator(style: .heavy)
-    private let notificationGenerator = UINotificationFeedbackGenerator()
-    private let selectionGenerator = UISelectionFeedbackGenerator()
+    // Lazily instantiated on first use to avoid blocking cold launch before frame 1.
+    private var impactGeneratorInstance: UIImpactFeedbackGenerator?
+    private var heavyLockGeneratorInstance: UIImpactFeedbackGenerator?
+    private var notificationGeneratorInstance: UINotificationFeedbackGenerator?
+    private var selectionGeneratorInstance: UISelectionFeedbackGenerator?
+
+    private var impactGenerator: UIImpactFeedbackGenerator {
+        if let existing = impactGeneratorInstance { return existing }
+        let created = UIImpactFeedbackGenerator(style: style.feedbackStyle)
+        impactGeneratorInstance = created
+        return created
+    }
+
+    private var heavyLockGenerator: UIImpactFeedbackGenerator {
+        if let existing = heavyLockGeneratorInstance { return existing }
+        let created = UIImpactFeedbackGenerator(style: .heavy)
+        heavyLockGeneratorInstance = created
+        return created
+    }
+
+    private var notificationGenerator: UINotificationFeedbackGenerator {
+        if let existing = notificationGeneratorInstance { return existing }
+        let created = UINotificationFeedbackGenerator()
+        notificationGeneratorInstance = created
+        return created
+    }
+
+    private var selectionGenerator: UISelectionFeedbackGenerator {
+        if let existing = selectionGeneratorInstance { return existing }
+        let created = UISelectionFeedbackGenerator()
+        selectionGeneratorInstance = created
+        return created
+    }
 
     private init() {}
 

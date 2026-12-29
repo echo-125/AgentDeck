@@ -134,6 +134,12 @@ struct MainView: View {
         }
         .accentColor(ADTheme.accent)
         .animation(ADSpring.snappy, value: store.toast?.id)
+        .onAppear {
+            CrashRecorder.recordBootStage("mainview_appear")
+            DispatchQueue.main.async {
+                store.bootstrapAfterFirstFrame()
+            }
+        }
         .sheet(isPresented: $store.showSettingsSheet) {
             SettingsView()
         }

@@ -14,8 +14,11 @@ final class AppleSpeechEngine {
     var onMaxDurationReached: (() -> Void)?
 
     private let stateLock = NSLock()
+    private let recognizerLock = NSLock()
     private let timerQueue = DispatchQueue(label: "com.agentdeck.modern.apple_speech.timer", qos: .utility)
-    private let recognizer: SFSpeechRecognizer? = SFSpeechRecognizer(locale: Locale(identifier: defaultLocaleIdentifier))
+    // Lazily created on demand so cold launch never blocks on Speech / assistantd IPC.
+    private var cachedRecognizer: SFSpeechRecognizer?
+    private var didAttemptRecognizerInit = false
     private var audioEngine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -44,12 +47,24 @@ final class AppleSpeechEngine {
         }
     }
 
+    private func getRecognizer() -> SFSpeechRecognizer? {
+        recognizerLock.lock()
+        defer { recognizerLock.unlock() }
+        if didAttemptRecognizerInit {
+            return cachedRecognizer
+        }
+        let created = SFSpeechRecognizer(locale: Locale(identifier: Self.defaultLocaleIdentifier))
+        cachedRecognizer = created
+        didAttemptRecognizerInit = true
+        return created
+    }
+
     var supportsOnDevice: Bool {
-        recognizer?.supportsOnDeviceRecognition ?? false
+        getRecognizer()?.supportsOnDeviceRecognition ?? false
     }
 
     var isAvailable: Bool {
-        recognizer?.isAvailable ?? false
+        getRecognizer()?.isAvailable ?? false
     }
 
     func requestPermissions(completion: @escaping (_ micGranted: Bool, _ speechGranted: Bool) -> Void) {
@@ -93,7 +108,7 @@ final class AppleSpeechEngine {
     func start(preferOnDevice: Bool, contextualTerms: [String]) -> Result<Void, Error> {
         cancel()
 
-        guard let recognizer = recognizer else {
+        guard let recognizer = getRecognizer() else {
             return .failure(makeError("当前系统不支持中文语音识别器"))
         }
         guard recognizer.isAvailable else {
@@ -115,7 +130,7 @@ final class AppleSpeechEngine {
     }
 
     private func beginSession(useOnDevice: Bool, contextualTerms: [String]) -> Result<Void, Error> {
-        guard let recognizer = recognizer else {
+        guard let recognizer = getRecognizer() else {
             return .failure(makeError("语音识别器未初始化"))
         }
 
