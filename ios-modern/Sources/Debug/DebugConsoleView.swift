@@ -69,7 +69,7 @@ struct DebugConsoleView: View {
                     ForEach(LogCategory.allCases) { cat in
                         Button {
                             selectedCategory = cat
-                            HapticsManager.shared.select()
+                            ADHapticManager.shared.selectionTick()
                         } label: {
                             Text(cat.rawValue)
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
@@ -188,7 +188,7 @@ struct DebugConsoleView: View {
 
                 Button(role: .destructive) {
                     store.logger.clear()
-                    HapticsManager.shared.keyTap()
+                    ADHapticManager.shared.keyTap()
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 13))

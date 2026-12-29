@@ -5,11 +5,11 @@ struct StatusHeaderView: View {
     @State private var pulseScale: CGFloat = 1.0
 
     var body: some View {
-        VStack(spacing: 9) {
+        VStack(spacing: 8) {
             // Row 1: Connection dot + Host name + RTT + DBG + Settings
             HStack(spacing: 8) {
                 Button {
-                    HapticsManager.shared.keyTap()
+                    ADHapticManager.shared.keyTap()
                     if store.hosts.count > 1 {
                         store.showHostSwitcherSheet = true
                     } else {
@@ -43,19 +43,19 @@ struct StatusHeaderView: View {
 
                         if store.connectionStatus.isConnected, let rtt = store.rttMs {
                             Text("\(rtt) ms")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.green)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.12))
+                                .background(Color.green.opacity(0.13))
                                 .clipShape(Capsule())
                         } else if !store.connectionStatus.isConnected {
                             Text(store.connectionStatus.label)
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(dotColor)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(dotColor.opacity(0.12))
+                                .background(dotColor.opacity(0.13))
                                 .clipShape(Capsule())
                         }
                     }
@@ -65,9 +65,31 @@ struct StatusHeaderView: View {
 
                 Spacer(minLength: 4)
 
+                // Quick engine switch chip (PC <-> iOS)
+                Button {
+                    store.toggleSpeechEngine()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: store.settings.speechEngine == .apple ? "iphone" : "desktopcomputer")
+                            .font(.system(size: 10, weight: .bold))
+                        Text(store.settings.speechEngine.shortBadge)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundColor(store.settings.speechEngine == .apple ? ADTheme.accent : .primary.opacity(0.78))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        store.settings.speechEngine == .apple
+                            ? ADTheme.accent.opacity(0.14)
+                            : Color.primary.opacity(0.07)
+                    )
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.adPressable)
+
                 if store.settings.debugModeEnabled {
                     Button {
-                        HapticsManager.shared.keyTap()
+                        ADHapticManager.shared.keyTap()
                         store.showDebugConsoleSheet = true
                     } label: {
                         Text("DBG")
@@ -78,37 +100,37 @@ struct StatusHeaderView: View {
                             .background(Color.orange)
                             .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.adPressable)
                 }
 
                 Button {
-                    HapticsManager.shared.keyTap()
+                    ADHapticManager.shared.keyTap()
                     store.showSettingsSheet = true
                 } label: {
                     Image(systemName: "gearshape.fill")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(Color(UIColor.tertiarySystemFill))
+                        .frame(width: 28, height: 28)
+                        .background(Color.primary.opacity(0.07))
                         .clipShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.adPressable)
             }
 
             Divider()
-                .opacity(0.6)
+                .opacity(0.45)
 
-            // Row 2: Full model/phase status + Auto-Enter & Auto-Inject switches
+            // Row 2: Model / phase + Auto-Enter & Auto-Inject capsules
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Image(systemName: store.serverState.phase == "空闲" || store.serverState.phase.isEmpty ? "cpu" : "waveform")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(store.serverState.phase == "录音中" || store.serverState.phase == "推理中" ? ADTheme.accent : .secondary)
                     Text(modelOrPhaseText)
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(0.82)
                 }
 
                 Spacer(minLength: 6)
@@ -116,7 +138,7 @@ struct StatusHeaderView: View {
                 toggleCapsule(
                     title: "自动回车",
                     active: store.serverState.autoEnter,
-                    activeColor: .blue
+                    activeColor: ADTheme.accent
                 ) {
                     store.toggleAutoEnter()
                 }
@@ -131,14 +153,8 @@ struct StatusHeaderView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-        )
-        .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
+        .padding(.vertical, 10)
+        .adGlassCard(cornerRadius: ADTheme.Radius.card)
         .onAppear {
             withAnimation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true)) {
                 pulseScale = 1.45
@@ -162,13 +178,13 @@ struct StatusHeaderView: View {
                     .foregroundColor(active ? activeColor : .secondary)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(active ? activeColor.opacity(0.12) : Color(UIColor.tertiarySystemFill))
+            .padding(.vertical, 4.5)
+            .background(active ? activeColor.opacity(0.14) : Color.primary.opacity(0.06))
             .clipShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.adPressable)
         .disabled(!store.connectionStatus.isConnected)
-        .opacity(store.connectionStatus.isConnected ? 1.0 : 0.5)
+        .opacity(store.connectionStatus.isConnected ? 1.0 : 0.52)
     }
 
     private var dotColor: Color {
@@ -182,7 +198,9 @@ struct StatusHeaderView: View {
 
     private var modelOrPhaseText: String {
         if !store.connectionStatus.isConnected {
-            return store.activeHost?.trimmedHost ?? "点击上方连接电脑"
+            return store.settings.speechEngine == .apple
+                ? "离线可用 · iOS 识别"
+                : (store.activeHost?.trimmedHost ?? "点击上方连接电脑")
         }
         let model = store.serverState.shortModelName
         if store.serverState.phase != "空闲" && !store.serverState.phase.isEmpty {

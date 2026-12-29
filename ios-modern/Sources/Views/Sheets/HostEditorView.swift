@@ -94,7 +94,7 @@ struct HostEditorView: View {
                             if let gw = item.gatewayPort {
                                 gatewayPortText = String(gw)
                             }
-                            HapticsManager.shared.select()
+                            ADHapticManager.shared.selectionTick()
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {

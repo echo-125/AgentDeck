@@ -2,15 +2,22 @@ import SwiftUI
 
 struct MainView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var selectedTab: Int = 0
+
+    private let tabItems: [ADGlassTabBar<ADMainTab>.Item] = [
+        .init(tab: .editing, title: "编辑台", icon: "slider.horizontal.3"),
+        .init(tab: .symbols, title: "符号板", icon: "number"),
+        .init(tab: .phrases, title: "短语板", icon: "square.grid.2x2"),
+    ]
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color(UIColor.systemGroupedBackground)
-                .ignoresSafeArea()
+            ADAmbientBackground(
+                isRecording: store.isRecordingActive,
+                isCancelArmed: store.recordingPhase == .cancelArmed
+            )
 
-            VStack(spacing: 12) {
-                // Top Zone: telemetry + clean 2-row status header
+            VStack(spacing: 11) {
+                // Top Zone: optional telemetry + Kumone glass status header
                 VStack(spacing: 8) {
                     if store.settings.debugModeEnabled && store.settings.showTelemetryStrip {
                         TelemetryStripView()
@@ -18,34 +25,58 @@ struct MainView: View {
                     StatusHeaderView()
                 }
 
-                // Reading Zone: expands naturally to fill upper screen above the thumb zone
-                HistoryCardView()
-                    .frame(minHeight: 120)
-
-                // Thumb Control Zone: anchored ergonomically near the bottom
-                VStack(spacing: 12) {
-                    Picker("模式", selection: $selectedTab) {
-                        Text("编辑台").tag(0)
-                        Text("短语板").tag(1)
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: selectedTab) { _ in
-                        HapticsManager.shared.select()
-                    }
-
-                    if selectedTab == 0 {
-                        EditingDeskView()
-                    } else {
-                        PhraseDeckView()
-                    }
-
-                    HoldToTalkBar()
-                        .padding(.top, 2)
+                // Reading Zone: clean fixed 2-row recent history card (never clipped)
+                if !store.isDraftFocused {
+                    HistoryCardView()
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
+
+                Spacer(minLength: 0)
+
+                // Thumb Zone: draggable glass pill tab bar + active panel
+                if !store.isDraftFocused {
+                    VStack(spacing: 10) {
+                        ADGlassTabBar(items: tabItems, selection: $store.selectedTab)
+
+                        Group {
+                            switch store.selectedTab {
+                            case .editing:
+                                EditingDeskView()
+                            case .symbols:
+                                SymbolBoardView()
+                            case .phrases:
+                                PhraseDeckView()
+                            }
+                        }
+                        .transition(.opacity)
+                    }
+                } else {
+                    // When keyboard is open, keep a slim horizontal symbol shelf directly above the capsule
+                    ADHorizontalShelf(spacing: 6, verticalPadding: 2) {
+                        ForEach(ADSymbolCatalog.quickShelf(nextSeq: store.nextSequenceNumber)) { item in
+                            Button {
+                                store.insertSymbol(item)
+                            } label: {
+                                Text(item.display)
+                                    .font(.system(size: 13.5, weight: .semibold, design: item.isSmartSequence ? .monospaced : .default))
+                                    .foregroundColor(item.isSmartSequence ? ADTheme.accent : .primary)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 32)
+                                    .adGlassCapsule(.button, tint: item.isSmartSequence ? ADTheme.accent : nil, shadow: false)
+                            }
+                            .buttonStyle(.adPressable(scale: 0.92))
+                        }
+                    }
+                }
+
+                // Bottom Floating Voice + Text Capsule (PlayerBar-inspired)
+                HoldToTalkBar()
+                    .padding(.top, 2)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 13)
             .padding(.top, 8)
-            .padding(.bottom, 10)
+            .padding(.bottom, 8)
+            .animation(ADSpring.pill, value: store.isDraftFocused)
 
             if let toast = store.toast {
                 toastBanner(toast)
@@ -60,21 +91,21 @@ struct MainView: View {
                     Spacer()
                     HStack(spacing: 10) {
                         ProgressView()
+                            .tint(ADTheme.accent)
                         Text(store.isRecognizingOCR ? "正在离线识字…" : "正在发送图片…")
                             .font(.subheadline)
                             .foregroundColor(.primary)
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
-                    .background(Color(UIColor.secondarySystemGroupedBackground))
-                    .clipShape(Capsule())
-                    .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
-                    .padding(.bottom, 118)
+                    .adGlassCapsule(.floatingCapsule, shadow: true)
+                    .padding(.bottom, 108)
                 }
                 .zIndex(9)
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: store.toast?.id)
+        .accentColor(ADTheme.accent)
+        .animation(ADSpring.quick, value: store.toast?.id)
         .sheet(isPresented: $store.showSettingsSheet) {
             SettingsView()
         }
@@ -103,6 +134,7 @@ struct MainView: View {
                     }
             }
             .navigationViewStyle(.stack)
+            .accentColor(ADTheme.accent)
         }
         .sheet(item: $store.activePickerSource) { source in
             switch source {
@@ -172,14 +204,8 @@ struct MainView: View {
                 .lineLimit(2)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(toastColor(for: toast.style).opacity(0.35), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.12), radius: 10, y: 4)
+        .padding(.vertical, 9)
+        .adGlassCapsule(.floatingCapsule, tint: toastColor(for: toast.style), shadow: true)
     }
 
     private func toastSymbol(for style: ToastMessage.Style) -> String {
@@ -193,7 +219,7 @@ struct MainView: View {
 
     private func toastColor(for style: ToastMessage.Style) -> Color {
         switch style {
-        case .info: return .blue
+        case .info: return ADTheme.accent
         case .success: return .green
         case .warning: return .orange
         case .error: return .red

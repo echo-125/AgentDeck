@@ -341,17 +341,21 @@ final class AgentDeckClient {
         sendJSONDict(payload, on: task, logTag: "hello")
     }
 
-    func sendAudioStart(rate: Int = 16000, channels: Int = 1) {
+    func sendAudioStart(rate: Int = 16000, channels: Int = 1, inject: Bool? = nil) {
         sendQueue.async { [weak self] in
             guard let self = self, let task = self.activeTask, self.status.isConnected else { return }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "type": "audio_start",
                 "rate": rate,
                 "ch": channels,
                 "codec": "pcm_s16le",
                 "adpcm_frame_header": false,
             ]
-            self.sendJSONDict(payload, on: task, logTag: "audio_start")
+            if let inject = inject {
+                payload["inject"] = inject
+            }
+            let tag = inject.map { "audio_start(inject=\($0))" } ?? "audio_start"
+            self.sendJSONDict(payload, on: task, logTag: tag)
         }
     }
 

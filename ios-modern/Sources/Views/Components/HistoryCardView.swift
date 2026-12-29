@@ -10,6 +10,8 @@ struct HistoryCardView: View {
     }()
 
     var body: some View {
+        let latestItems = Array(store.history.prefix(2))
+
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 HStack(spacing: 6) {
@@ -23,7 +25,7 @@ struct HistoryCardView: View {
                 Spacer()
                 if !store.history.isEmpty {
                     Button {
-                        HapticsManager.shared.keyTap()
+                        ADHapticManager.shared.keyTap()
                         store.showHistorySheet = true
                     } label: {
                         HStack(spacing: 3) {
@@ -31,109 +33,107 @@ struct HistoryCardView: View {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 10, weight: .semibold))
                         }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.accentColor)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(ADTheme.accent)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.adPressable)
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 12)
+            .padding(.top, 11)
             .padding(.bottom, 8)
 
             Divider()
                 .padding(.horizontal, 14)
-                .opacity(0.6)
+                .opacity(0.45)
 
-            if store.history.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer(minLength: 8)
+            if latestItems.isEmpty {
+                VStack(spacing: 6) {
                     Image(systemName: "waveform.circle")
-                        .font(.system(size: 32, weight: .light))
-                        .foregroundColor(.secondary.opacity(0.35))
-                    Text("按住底部按钮开始说话")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundColor(ADTheme.accent.opacity(0.45))
+                    Text("长按底部红色麦克风说话，或点输入框打字")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.secondary)
-                    Text("识别结果会实时显示在这里，轻点即可复制")
-                        .font(.system(size: 12))
+                    Text("最新 2 条记录会完整展示在这里，轻点即可复制")
+                        .font(.system(size: 11))
                         .foregroundColor(.secondary.opacity(0.75))
-                    Spacer(minLength: 8)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
                 .padding(.horizontal, 16)
             } else {
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(store.history.prefix(6).enumerated()), id: \.element.id) { index, item in
-                            Button {
-                                store.copyToClipboard(item.displayText, label: "已复制")
-                            } label: {
-                                HStack(alignment: .center, spacing: 10) {
-                                    Image(systemName: item.symbolName)
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundColor(item.ok ? (index == 0 ? .accentColor : .secondary) : .orange)
-                                        .frame(width: 24, height: 24)
-                                        .background(
-                                            (item.ok ? (index == 0 ? Color.accentColor : Color.secondary) : Color.orange)
-                                                .opacity(0.1)
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                // Non-scrolling fixed stack of the latest 2 items so the top row
+                // is never clipped half-line by a ScrollView boundary.
+                VStack(spacing: 0) {
+                    ForEach(Array(latestItems.enumerated()), id: \.element.id) { index, item in
+                        Button {
+                            store.copyToClipboard(item.displayText, label: "已复制")
+                        } label: {
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: item.symbolName)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(item.ok ? (index == 0 ? ADTheme.accent : .secondary) : .orange)
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        (item.ok ? (index == 0 ? ADTheme.accent : Color.secondary) : Color.orange)
+                                            .opacity(0.12)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.displayText)
-                                            .font(.system(size: index == 0 ? 15 : 14, weight: index == 0 ? .medium : .regular))
-                                            .foregroundColor(index == 0 ? .primary : .primary.opacity(0.82))
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.displayText)
+                                        .font(.system(size: index == 0 ? 14.5 : 13.5, weight: index == 0 ? .medium : .regular))
+                                        .foregroundColor(index == 0 ? .primary : .primary.opacity(0.84))
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .multilineTextAlignment(.leading)
 
-                                        HStack(spacing: 8) {
-                                            Text(Self.timeFormatter.string(from: item.timestamp))
+                                    HStack(spacing: 7) {
+                                        Text(Self.timeFormatter.string(from: item.timestamp))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                        if item.kind == .image {
+                                            Text(item.pasted ? "已贴到输入区" : "已存剪贴板")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundColor(.secondary)
+                                        } else if item.summary == "iOS 语音草稿" {
+                                            Text("iOS 草稿")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundColor(ADTheme.accent.opacity(0.9))
+                                        } else if item.ms > 0 {
+                                            Text("\(item.ms) ms")
                                                 .font(.system(size: 10, design: .monospaced))
                                                 .foregroundColor(.secondary)
-                                            if item.kind == .image {
-                                                Text(item.pasted ? "已贴到输入区" : "已存剪贴板")
-                                                    .font(.system(size: 10, weight: .medium))
-                                                    .foregroundColor(.secondary)
-                                            } else if item.ms > 0 {
-                                                Text("\(item.ms) ms")
-                                                    .font(.system(size: 10, design: .monospaced))
-                                                    .foregroundColor(.secondary)
-                                            }
                                         }
                                     }
-
-                                    Spacer(minLength: 4)
-
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(.secondary.opacity(0.45))
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
 
-                            if index < min(store.history.count, 6) - 1 {
-                                Divider()
-                                    .padding(.leading, 48)
-                                    .padding(.trailing, 14)
-                                    .opacity(0.5)
+                                Spacer(minLength: 4)
+
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary.opacity(0.5))
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if index < latestItems.count - 1 {
+                            Divider()
+                                .padding(.leading, 50)
+                                .padding(.trailing, 14)
+                                .opacity(0.45)
                         }
                     }
-                    .padding(.vertical, 4)
                 }
+                .padding(.vertical, 3)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(UIColor.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-        )
-        .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .adGlassCard(cornerRadius: ADTheme.Radius.card)
     }
 }
 
@@ -193,7 +193,7 @@ struct HistorySheetView: View {
                                 HStack {
                                     Label(item.kindLabel, systemImage: item.symbolName)
                                         .font(.system(size: 11, weight: .semibold))
-                                        .foregroundColor(item.ok ? .accentColor : .orange)
+                                        .foregroundColor(item.ok ? ADTheme.accent : .orange)
                                     Spacer()
                                     Text(Self.timeFormatter.string(from: item.timestamp))
                                         .font(.system(size: 11, design: .monospaced))
@@ -221,6 +221,16 @@ struct HistorySheetView: View {
 
                                     if item.kind != .image && !item.text.isEmpty {
                                         Button {
+                                            store.appendTextToDraft(item.text)
+                                            store.showToast("已填入草稿框", style: .success)
+                                            presentationMode.wrappedValue.dismiss()
+                                        } label: {
+                                            Label("填入草稿", systemImage: "square.and.pencil")
+                                                .font(.caption)
+                                        }
+                                        .buttonStyle(.borderless)
+
+                                        Button {
                                             store.sendText(item.text, enter: false)
                                             presentationMode.wrappedValue.dismiss()
                                         } label: {
@@ -230,6 +240,7 @@ struct HistorySheetView: View {
                                         .buttonStyle(.borderless)
                                     }
                                 }
+                                .foregroundColor(ADTheme.accent)
                                 .padding(.top, 2)
                             }
                             .padding(.vertical, 4)
@@ -257,5 +268,6 @@ struct HistorySheetView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .accentColor(ADTheme.accent)
     }
 }

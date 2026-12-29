@@ -48,6 +48,8 @@
 	<string>AgentDeck 需要访问局域网以自动发现并连接您的电脑端服务。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>AgentDeck 需要使用麦克风进行低延迟语音采集，并将音频流发送至电脑端进行识别。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>AgentDeck 需要使用系统语音识别权限，以在手机端实时转写语音并支持草稿审改。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>AgentDeck 需要访问相册以选择图片发送至电脑端，或进行本地离线文字识别（OCR）。</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>

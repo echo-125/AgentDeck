@@ -1,5 +1,10 @@
 import SwiftUI
 
+@MainActor
+private final class SpeechProbeHolder: ObservableObject {
+    let engine = AppleSpeechEngine()
+}
+
 struct ProtocolProbeView: View {
     @EnvironmentObject private var store: AppStore
 
@@ -8,6 +13,13 @@ struct ProtocolProbeView: View {
     @State private var customKeyRepeat: Int = 1
     @State private var responseLog: String = "等待触发探针…"
     @State private var isRunning: Bool = false
+    @State private var isTestingAppleSpeech: Bool = false
+
+    @StateObject private var speechProbe = SpeechProbeHolder()
+
+    private var probeSpeechEngine: AppleSpeechEngine {
+        speechProbe.engine
+    }
 
     private let knownKeys = [
         "space", "enter", "backspace", "tab", "esc",
@@ -53,22 +65,32 @@ struct ProtocolProbeView: View {
                 .disabled(isRunning)
             }
 
-            Section(header: Text("媒体与音频全链路探针")) {
+            Section(header: Text("媒体与语音全链路探针")) {
                 Button("6. 发送 1×1 测试图片 (POST /api/v1/image)") {
                     runOnePixelImageProbe()
                 }
                 .disabled(isRunning)
 
-                Button("7. 发送 1 秒 440Hz 合成音频 (WS 全链路)") {
-                    runToneAudioProbe()
+                Button("7. 发送 1 秒 440Hz 合成音频 (WS 自动上屏)") {
+                    runToneAudioProbe(inject: nil)
                 }
                 .disabled(isRunning || !store.connectionStatus.isConnected)
+
+                Button("8. 测试 PC 草稿模式 (inject: false)") {
+                    runToneAudioProbe(inject: false)
+                }
+                .disabled(isRunning || !store.connectionStatus.isConnected)
+
+                Button(isTestingAppleSpeech ? "停止并定稿 iOS 语音测试" : "9. 测试 iOS 语音识别 (SFSpeechRecognizer)") {
+                    toggleAppleSpeechProbe()
+                }
+                .foregroundColor(isTestingAppleSpeech ? .red : ADTheme.accent)
             }
 
             Section(header: HStack {
                 Text("原始响应输出")
                 Spacer()
-                if isRunning {
+                if isRunning || isTestingAppleSpeech {
                     ProgressView()
                 }
                 Button("复制") {
@@ -84,6 +106,12 @@ struct ProtocolProbeView: View {
         }
         .navigationTitle("手动协议探针")
         .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            if isTestingAppleSpeech {
+                probeSpeechEngine.cancel()
+                isTestingAppleSpeech = false
+            }
+        }
     }
 
     private func runUDPProbe() {
@@ -197,16 +225,17 @@ struct ProtocolProbeView: View {
         }
     }
 
-    private func runToneAudioProbe() {
+    private func runToneAudioProbe(inject: Bool?) {
         guard store.connectionStatus.isConnected else {
             responseLog = "错误：WebSocket 未连接，无法执行音频流探针。"
             return
         }
         isRunning = true
         let chunks = TestToneGenerator.make440HzChunks()
-        responseLog = "发送 audio_start -> \(chunks.count) 个 PCM 分片 (440Hz, 1s) -> audio_stop…\n请同时在日志控制台观察服务端 RX result。"
+        let modeDesc = inject == false ? "inject=false（草稿模式，不应上屏）" : "默认自动上屏"
+        responseLog = "发送 audio_start(\(modeDesc)) -> \(chunks.count) 个 PCM 分片 (440Hz, 1s) -> audio_stop…\n请同时在日志控制台观察 RX result 的 injected 字段。"
         store.client.resetSentChunkCounter()
-        store.client.sendAudioStart(rate: 16000, channels: 1)
+        store.client.sendAudioStart(rate: 16000, channels: 1, inject: inject)
 
         let client = store.client
         DispatchQueue.global(qos: .userInitiated).async {
@@ -217,7 +246,51 @@ struct ProtocolProbeView: View {
             client.sendAudioStop()
             DispatchQueue.main.async {
                 isRunning = false
-                responseLog += "\n\n已发完 \(chunks.count) 分片并发送 audio_stop，等待 PC 端返回 result。"
+                responseLog += "\n\n已发完 \(chunks.count) 分片并发送 audio_stop（\(modeDesc)），等待 PC 返回 result。"
+            }
+        }
+    }
+
+    private func toggleAppleSpeechProbe() {
+        if isTestingAppleSpeech {
+            probeSpeechEngine.stop()
+            responseLog += "\n\n已停止采集，等待定稿…"
+            return
+        }
+
+        probeSpeechEngine.requestPermissions { micOK, speechOK in
+            guard micOK else {
+                responseLog = "错误：麦克风权限未授予。"
+                return
+            }
+            guard speechOK else {
+                responseLog = "错误：语音识别权限（SFSpeechRecognizer）未授予。"
+                return
+            }
+
+            let preferOnDevice = store.settings.iosPreferOnDevice
+            let terms = store.settings.resolvedContextualTerms
+            let supportsLocal = probeSpeechEngine.supportsOnDevice
+            responseLog = "正在启动 iOS 语音识别…\nlocale=zh-CN  preferOnDevice=\(preferOnDevice)  supportsOnDevice=\(supportsLocal)\nterms=\(terms.count)\n\n请对着麦克风说话，再次点击按钮停止并定稿。"
+
+            probeSpeechEngine.onPartialText = { partial in
+                responseLog = "【实时识别中】\n\(partial)"
+            }
+            probeSpeechEngine.onFinalText = { finalText in
+                isTestingAppleSpeech = false
+                responseLog = "【定稿成功】\n\(finalText.isEmpty ? "（空）" : finalText)"
+            }
+            probeSpeechEngine.onError = { err in
+                isTestingAppleSpeech = false
+                responseLog = "【识别失败】\n\(err)"
+            }
+
+            switch probeSpeechEngine.start(preferOnDevice: preferOnDevice, contextualTerms: terms) {
+            case .success:
+                isTestingAppleSpeech = true
+            case .failure(let error):
+                isTestingAppleSpeech = false
+                responseLog = "启动失败：\(error.localizedDescription)"
             }
         }
     }

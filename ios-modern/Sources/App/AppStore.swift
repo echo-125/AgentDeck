@@ -2,6 +2,12 @@ import Combine
 import Foundation
 import UIKit
 
+enum ADMainTab: Int, CaseIterable, Hashable {
+    case editing = 0
+    case symbols = 1
+    case phrases = 2
+}
+
 enum ActivePickerPurpose: Identifiable {
     case sendImage
     case ocr
@@ -48,10 +54,12 @@ final class AppStore: ObservableObject {
     private static let historyKey = "agentdeck.modern.history.v1"
     private static let phrasesKey = "agentdeck.modern.phrases.v1"
     private static let settingsKey = "agentdeck.modern.settings.v1"
+    private static let nextSequenceKey = "agentdeck.modern.next_seq.v1"
 
     // Subsystems
     let client = AgentDeckClient()
     let audioEngine = AudioCaptureEngine()
+    let appleSpeech = AppleSpeechEngine()
     let logger = DebugLogger.shared
 
     // Published state
@@ -64,8 +72,17 @@ final class AppStore: ObservableObject {
     @Published var phrases: [PhraseItem] = []
     @Published var settings: AppSettings = AppSettings()
 
+    // Navigation & Draft Capsule state
+    @Published var selectedTab: ADMainTab = .editing
+    @Published var draftText: String = ""
+    @Published var draftSelection: NSRange = NSRange(location: 0, length: 0)
+    @Published var isDraftFocused: Bool = false
+    @Published var draftHeight: CGFloat = 36
+    @Published var nextSequenceNumber: Int = 1
+
     // Recording & live telemetry
     @Published var recordingPhase: RecordingPhase = .idle
+    @Published var activeRecordingEngine: SpeechEngineKind = .pc
     @Published var currentRMS: Float = 0.0
     @Published var waveformSamples: [Float] = Array(repeating: 0.04, count: 28)
     @Published var recordingElapsed: TimeInterval = 0.0
@@ -95,6 +112,10 @@ final class AppStore: ObservableObject {
     private var toastDismissTask: DispatchWorkItem?
     private var lastSubmittedKind: HistoryItemKind = .voice
     private var lastSubmittedText: String = ""
+    private var lastSubmittedExpectsDraft: Bool = false
+    private var appleSpeechBaseDraft: String = ""
+    private var appleSpeechDraftMode: Bool = true
+    private var appleSpeechStartedAt: Date?
 
     var activeHost: HostProfile? {
         if let id = activeHostId, let match = hosts.first(where: { $0.id == id }) {
@@ -106,7 +127,11 @@ final class AppStore: ObservableObject {
     init() {
         loadPersistedState()
         lastCrashReport = CrashRecorder.loadLastCrashReport()
-        HapticsManager.shared.isEnabled = settings.hapticsEnabled
+        ADHapticManager.shared.configure(
+            enabled: settings.hapticsEnabled,
+            style: settings.hapticStyle,
+            intensity: settings.hapticIntensity
+        )
         wireCallbacks()
         startTelemetryTimerIfNeeded()
 
@@ -124,7 +149,7 @@ final class AppStore: ObservableObject {
             self.connectionStatus = status
             if case .authFailed(let err) = status {
                 self.showToast("鉴权失败：\(err)", style: .error)
-                HapticsManager.shared.error()
+                ADHapticManager.shared.error()
             }
         }
 
@@ -144,6 +169,9 @@ final class AppStore: ObservableObject {
 
         client.onResult = { [weak self] event in
             guard let self = self else { return }
+            let expectedDraft = self.lastSubmittedExpectsDraft
+            self.lastSubmittedExpectsDraft = false
+
             if self.recordingPhase == .processing {
                 self.recordingPhase = .idle
             }
@@ -184,7 +212,12 @@ final class AppStore: ObservableObject {
             }
 
             if event.ok {
-                HapticsManager.shared.success()
+                ADHapticManager.shared.success()
+                if kind == .voice && expectedDraft && !event.injected && !displayText.isEmpty {
+                    self.appendTextToDraft(displayText)
+                    self.showToast("已回传草稿，可修改后发送", style: .success)
+                    return
+                }
                 let msg: String
                 if !event.summary.isEmpty {
                     msg = event.summary
@@ -210,32 +243,112 @@ final class AppStore: ObservableObject {
         }
 
         audioEngine.onRMSUpdate = { [weak self] rms in
-            guard let self = self else { return }
-            self.currentRMS = rms
-            if self.recordingPhase == .holding || self.recordingPhase == .locked || self.recordingPhase == .cancelArmed {
-                var samples = self.waveformSamples
-                samples.removeFirst()
-                samples.append(max(0.04, rms))
-                self.waveformSamples = samples
-            }
+            self?.handleRMSUpdate(rms)
         }
 
         audioEngine.onMaxDurationReached = { [weak self] in
             guard let self = self else { return }
             if self.isRecordingActive {
-                self.showToast("已达 60 秒上限，自动发送", style: .info)
+                self.showToast("已达 60 秒上限，自动结束", style: .info)
                 self.stopRecordingAndSend()
             }
         }
 
         audioEngine.onInterrupted = { [weak self] reason in
             guard let self = self else { return }
-            if self.isRecordingActive {
+            if self.isRecordingActive && self.activeRecordingEngine == .pc {
                 self.client.sendAudioCancel()
                 self.resetRecordingUI()
                 self.showToast(reason, style: .warning)
-                HapticsManager.shared.error()
+                ADHapticManager.shared.error()
             }
+        }
+
+        // Apple Speech callbacks
+        appleSpeech.onRMSUpdate = { [weak self] rms in
+            self?.handleRMSUpdate(rms)
+        }
+
+        appleSpeech.onPartialText = { [weak self] partial in
+            guard let self = self else { return }
+            guard self.activeRecordingEngine == .apple else { return }
+            let combined = Self.combineDraft(base: self.appleSpeechBaseDraft, addition: partial)
+            self.draftText = combined
+            let end = (combined as NSString).length
+            self.draftSelection = NSRange(location: end, length: 0)
+        }
+
+        appleSpeech.onFinalText = { [weak self] finalText in
+            guard let self = self else { return }
+            guard self.activeRecordingEngine == .apple else { return }
+            let elapsedMs = self.appleSpeechStartedAt.map { Int((Date().timeIntervalSince($0) * 1000).rounded()) } ?? 0
+            self.appleSpeechStartedAt = nil
+            let cleaned = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            self.resetRecordingUI()
+
+            guard !cleaned.isEmpty else {
+                self.draftText = self.appleSpeechBaseDraft
+                self.showToast("未检测到有效语音", style: .warning)
+                return
+            }
+
+            if self.appleSpeechDraftMode {
+                let combined = Self.combineDraft(base: self.appleSpeechBaseDraft, addition: cleaned)
+                self.draftText = combined
+                let end = (combined as NSString).length
+                self.draftSelection = NSRange(location: end, length: 0)
+                ADHapticManager.shared.success()
+                self.appendHistory(HistoryItem(
+                    kind: .voice,
+                    text: cleaned,
+                    summary: "iOS 语音草稿",
+                    ms: elapsedMs,
+                    ok: true,
+                    injected: false
+                ))
+                self.showToast("已填入输入框，可修改后发送", style: .success)
+            } else {
+                self.draftText = self.appleSpeechBaseDraft
+                let end = (self.draftText as NSString).length
+                self.draftSelection = NSRange(location: end, length: 0)
+                if self.connectionStatus.isConnected {
+                    self.sendText(cleaned, enter: self.settings.sendWithEnterInCapsule)
+                } else {
+                    self.draftText = Self.combineDraft(base: self.appleSpeechBaseDraft, addition: cleaned)
+                    self.showToast("未连接电脑，已保留在草稿框", style: .warning)
+                }
+            }
+        }
+
+        appleSpeech.onError = { [weak self] message in
+            guard let self = self else { return }
+            guard self.activeRecordingEngine == .apple else { return }
+            self.appleSpeechStartedAt = nil
+            self.resetRecordingUI()
+            if !self.appleSpeechBaseDraft.isEmpty || self.draftText.isEmpty {
+                self.draftText = self.appleSpeechBaseDraft
+            }
+            self.showToast("iOS 识别：\(message)", style: .warning)
+            ADHapticManager.shared.error()
+        }
+
+        appleSpeech.onMaxDurationReached = { [weak self] in
+            guard let self = self else { return }
+            if self.isRecordingActive && self.activeRecordingEngine == .apple {
+                self.showToast("已达 60 秒上限，自动定稿", style: .info)
+                self.stopRecordingAndSend()
+            }
+        }
+    }
+
+    private func handleRMSUpdate(_ rms: Float) {
+        currentRMS = rms
+        if recordingPhase == .holding || recordingPhase == .locked || recordingPhase == .cancelArmed {
+            var samples = waveformSamples
+            samples.removeFirst()
+            samples.append(max(0.04, rms))
+            waveformSamples = samples
         }
     }
 
@@ -301,7 +414,7 @@ final class AppStore: ObservableObject {
             showSettingsSheet = true
             return
         }
-        HapticsManager.shared.keyTap()
+        ADHapticManager.shared.keyTap()
         client.connect(to: host)
         showToast("正在重连 \(host.displayName)…", style: .info)
     }
@@ -310,21 +423,44 @@ final class AppStore: ObservableObject {
 
     func toggleAutoInject() {
         guard ensureConnected() else { return }
-        HapticsManager.shared.select()
+        ADHapticManager.shared.selectionTick()
         let next = !serverState.autoInject
         client.sendControl(op: "set_auto_inject", value: next)
     }
 
     func toggleAutoEnter() {
         guard ensureConnected() else { return }
-        HapticsManager.shared.select()
+        ADHapticManager.shared.selectionTick()
         let next = !serverState.autoEnter
         client.sendControl(op: "set_auto_enter", value: next)
     }
 
+    func toggleSpeechEngine() {
+        var updated = settings
+        updated.speechEngine = (settings.speechEngine == .pc) ? .apple : .pc
+        updateSettings(updated)
+        ADHapticManager.shared.selectionTick()
+        showToast("已切换至 \(updated.speechEngine.label)", style: .info, duration: 1.5)
+    }
+
+    func toggleDraftReviewMode() {
+        var updated = settings
+        updated.draftReviewMode.toggle()
+        updateSettings(updated)
+        ADHapticManager.shared.selectionTick()
+        showToast(updated.draftReviewMode ? "已开启：识别先入输入框" : "已开启：识别极速直发", style: .info, duration: 1.6)
+    }
+
+    func toggleCapsuleEnter() {
+        var updated = settings
+        updated.sendWithEnterInCapsule.toggle()
+        updateSettings(updated)
+        ADHapticManager.shared.selectionTick()
+    }
+
     func sendKey(_ key: String, repeatCount: Int = 1, haptic: Bool = true) {
         guard ensureConnected() else { return }
-        if haptic { HapticsManager.shared.keyTap() }
+        if haptic { ADHapticManager.shared.keyTap() }
         client.sendKeyAction(key: key, repeatCount: repeatCount)
     }
 
@@ -332,11 +468,97 @@ final class AppStore: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard ensureConnected() else { return }
-        HapticsManager.shared.keyTap()
+        ADHapticManager.shared.keyTap()
         lastSubmittedKind = .text
         lastSubmittedText = text
+        lastSubmittedExpectsDraft = false
         client.sendTextAction(text: text, enter: enter)
     }
+
+    func sendDraft(enter: Bool? = nil) {
+        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard ensureConnected() else { return }
+        let shouldEnter = enter ?? settings.sendWithEnterInCapsule
+        let payload = draftText
+        ADHapticManager.shared.recordStart()
+        lastSubmittedKind = .text
+        lastSubmittedText = payload
+        lastSubmittedExpectsDraft = false
+        client.sendTextAction(text: payload, enter: shouldEnter)
+        draftText = ""
+        draftSelection = NSRange(location: 0, length: 0)
+        draftHeight = 36
+    }
+
+    func clearDraft() {
+        ADHapticManager.shared.keyTap()
+        draftText = ""
+        draftSelection = NSRange(location: 0, length: 0)
+        draftHeight = 36
+    }
+
+    func dismissDraftKeyboard() {
+        isDraftFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    func appendTextToDraft(_ text: String) {
+        let combined = Self.combineDraft(base: draftText, addition: text)
+        draftText = combined
+        let end = (combined as NSString).length
+        draftSelection = NSRange(location: end, length: 0)
+    }
+
+    // MARK: - Smart symbol routing
+
+    func insertSymbol(_ item: ADSymbolItem) {
+        let actualText: String
+        if item.isSmartSequence {
+            actualText = "\(nextSequenceNumber). "
+            nextSequenceNumber += 1
+            UserDefaults.standard.set(nextSequenceNumber, forKey: Self.nextSequenceKey)
+        } else {
+            actualText = item.text
+        }
+
+        let shouldRouteToDraft = isDraftFocused || !draftText.isEmpty
+        if shouldRouteToDraft {
+            ADHapticManager.shared.keyTap()
+            let ns = draftText as NSString
+            let loc = min(max(0, draftSelection.location), ns.length)
+            let len = min(max(0, draftSelection.length), ns.length - loc)
+            let range = NSRange(location: loc, length: len)
+            draftText = ns.replacingCharacters(in: range, with: actualText)
+            let addedLen = (actualText as NSString).length
+            if item.isPaired && settings.pairedAutoCenterCursor && actualText.count == 2 {
+                draftSelection = NSRange(location: loc + 1, length: 0)
+            } else {
+                draftSelection = NSRange(location: loc + addedLen, length: 0)
+            }
+            return
+        }
+
+        // Otherwise send straight to PC cursor.
+        guard ensureConnected() else { return }
+        ADHapticManager.shared.keyTap()
+        client.sendTextAction(text: actualText, enter: false)
+        if item.isPaired && settings.pairedAutoCenterCursor && actualText.count == 2 {
+            let capturedClient = client
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                capturedClient.sendKeyAction(key: "left", repeatCount: 1)
+            }
+        }
+    }
+
+    func resetSmartSequence() {
+        nextSequenceNumber = 1
+        UserDefaults.standard.set(1, forKey: Self.nextSequenceKey)
+        ADHapticManager.shared.recordLock()
+        showToast("智能序号已重置为 1.", style: .info, duration: 1.5)
+    }
+
+    // MARK: - Phrases
 
     func sendPhrase(_ phrase: PhraseItem) {
         switch phrase.kind {
@@ -382,7 +604,7 @@ final class AppStore: ObservableObject {
             return
         }
         showToast("手机剪贴板为空", style: .warning)
-        HapticsManager.shared.error()
+        ADHapticManager.shared.error()
     }
 
     func uploadUIImage(_ image: UIImage, filename: String = "photo.jpg") {
@@ -422,14 +644,14 @@ final class AppStore: ObservableObject {
                             )
                             self.appendHistory(item)
                             if resp.ok {
-                                HapticsManager.shared.success()
+                                ADHapticManager.shared.success()
                                 self.showToast(resp.userMessage, style: .success)
                             } else {
-                                HapticsManager.shared.error()
+                                ADHapticManager.shared.error()
                                 self.showToast(resp.userMessage, style: .error)
                             }
                         case .failure(let error):
-                            HapticsManager.shared.error()
+                            ADHapticManager.shared.error()
                             self.showToast("图片发送失败：\(error.localizedDescription)", style: .error)
                         }
                     }
@@ -438,7 +660,7 @@ final class AppStore: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.isBusyUploading = false
-                    HapticsManager.shared.error()
+                    ADHapticManager.shared.error()
                     self.showToast(error.localizedDescription, style: .error)
                 }
             }
@@ -464,60 +686,117 @@ final class AppStore: ObservableObject {
             case .success(let text):
                 if text.isEmpty {
                     self.showToast("未识别到文字", style: .warning)
-                    HapticsManager.shared.error()
+                    ADHapticManager.shared.error()
                 } else {
-                    HapticsManager.shared.success()
+                    ADHapticManager.shared.success()
                     self.ocrPreviewText = text
                     self.showOCRPreview = true
                     self.logger.log("Vision OCR 识别成功 (\(text.count) chars)", category: .ui)
                 }
             case .failure(let err):
-                HapticsManager.shared.error()
+                ADHapticManager.shared.error()
                 self.showToast("OCR 失败：\(err.localizedDescription)", style: .error)
                 self.logger.log("Vision OCR 失败: \(err.localizedDescription)", category: .err)
             }
         }
     }
 
-    // MARK: - Recording state machine
+    // MARK: - Dual-mode recording state machine
 
     func beginHoldingRecording() {
-        guard !isRecordingActive else { return }
-        guard ensureConnected() else { return }
+        startRecording(locked: false)
+    }
 
-        audioEngine.requestPermission { [weak self] granted in
-            guard let self = self else { return }
-            guard granted else {
-                self.showToast("请在系统设置中开启麦克风权限", style: .error)
-                HapticsManager.shared.error()
+    func startLockedRecordingFromShortcut() {
+        startRecording(locked: true)
+    }
+
+    private func startRecording(locked: Bool) {
+        guard !isRecordingActive else { return }
+        let engine = settings.speechEngine
+
+        if engine == .pc {
+            guard ensureConnected() else { return }
+            activeRecordingEngine = .pc
+            audioEngine.requestPermission { [weak self] granted in
+                guard let self = self else { return }
+                guard granted else {
+                    self.showToast("请在系统设置中开启麦克风权限", style: .error)
+                    ADHapticManager.shared.error()
+                    return
+                }
+                if self.isRecordingActive { return }
+                self.client.resetSentChunkCounter()
+                self.sentChunksCount = 0
+                let injectOverride: Bool? = self.settings.draftReviewMode ? false : nil
+                self.lastSubmittedExpectsDraft = self.settings.draftReviewMode
+                self.client.sendAudioStart(rate: 16000, channels: 1, inject: injectOverride)
+
+                switch self.audioEngine.start(mode: self.settings.audioMode, gain: self.settings.softwareGain) {
+                case .success:
+                    self.enterActiveRecordingUI(locked: locked)
+                case .failure(let error):
+                    self.lastSubmittedExpectsDraft = false
+                    self.client.sendAudioCancel()
+                    self.showToast("录音启动失败：\(error.localizedDescription)", style: .error)
+                    ADHapticManager.shared.error()
+                }
+            }
+        } else {
+            if !settings.draftReviewMode && !connectionStatus.isConnected {
+                showToast("直发模式需连接电脑（或开启草稿模式）", style: .warning)
+                ADHapticManager.shared.error()
                 return
             }
-            // Start audio session & engine
-            self.client.resetSentChunkCounter()
-            self.sentChunksCount = 0
-            self.client.sendAudioStart(rate: 16000, channels: 1)
-
-            switch self.audioEngine.start(mode: self.settings.audioMode, gain: self.settings.softwareGain) {
-            case .success:
-                HapticsManager.shared.recordStart()
-                self.recordingPhase = .holding
-                self.recordStartedAt = Date()
-                self.recordingElapsed = 0.0
-                self.waveformSamples = Array(repeating: 0.06, count: 28)
-                self.startRecordingTimer()
-            case .failure(let error):
-                self.client.sendAudioCancel()
-                self.showToast("录音启动失败：\(error.localizedDescription)", style: .error)
-                HapticsManager.shared.error()
+            activeRecordingEngine = .apple
+            appleSpeech.requestPermissions { [weak self] micOK, speechOK in
+                guard let self = self else { return }
+                guard micOK else {
+                    self.showToast("请在系统设置中开启麦克风权限", style: .error)
+                    ADHapticManager.shared.error()
+                    return
+                }
+                guard speechOK else {
+                    self.showToast("请在系统设置中开启语音识别权限", style: .error)
+                    ADHapticManager.shared.error()
+                    return
+                }
+                if self.isRecordingActive { return }
+                self.appleSpeechBaseDraft = self.draftText
+                self.appleSpeechDraftMode = self.settings.draftReviewMode
+                self.appleSpeechStartedAt = Date()
+                let terms = self.settings.resolvedContextualTerms
+                switch self.appleSpeech.start(preferOnDevice: self.settings.iosPreferOnDevice, contextualTerms: terms) {
+                case .success:
+                    self.enterActiveRecordingUI(locked: locked)
+                case .failure(let error):
+                    self.appleSpeechStartedAt = nil
+                    self.showToast("iOS 语音启动失败：\(error.localizedDescription)", style: .error)
+                    ADHapticManager.shared.error()
+                }
             }
         }
+    }
+
+    private func enterActiveRecordingUI(locked: Bool) {
+        if locked {
+            ADHapticManager.shared.recordLock()
+            recordingPhase = .locked
+        } else {
+            ADHapticManager.shared.recordStart()
+            recordingPhase = .holding
+        }
+        recordStartedAt = Date()
+        recordingElapsed = 0.0
+        waveformSamples = Array(repeating: 0.06, count: 28)
+        startRecordingTimer()
     }
 
     func updateCancelArmed(_ armed: Bool) {
         guard recordingPhase == .holding || recordingPhase == .cancelArmed else { return }
         if armed && recordingPhase != .cancelArmed {
             recordingPhase = .cancelArmed
-            HapticsManager.shared.cancelThreshold()
+            ADHapticManager.shared.cancelThreshold()
         } else if !armed && recordingPhase != .holding {
             recordingPhase = .holding
         }
@@ -526,7 +805,7 @@ final class AppStore: ObservableObject {
     func lockRecording() {
         guard recordingPhase == .holding || recordingPhase == .cancelArmed else { return }
         recordingPhase = .locked
-        HapticsManager.shared.recordLock()
+        ADHapticManager.shared.recordLock()
         logger.log("录音已锁定（免手按长录）", category: .audio)
     }
 
@@ -534,8 +813,6 @@ final class AppStore: ObservableObject {
         guard isRecordingActive else { return }
         lastSubmittedKind = .voice
         lastSubmittedText = ""
-        audioEngine.stop(flushRemaining: true)
-        client.sendAudioStop()
         recordingTimer?.invalidate()
         recordingTimer = nil
         recordStartedAt = nil
@@ -543,43 +820,30 @@ final class AppStore: ObservableObject {
         currentRMS = 0.0
         waveformSamples = Array(repeating: 0.04, count: 28)
         recordingPhase = .processing
-        HapticsManager.shared.keyTap()
+        ADHapticManager.shared.keyTap()
+
+        if activeRecordingEngine == .apple {
+            appleSpeech.stop()
+        } else {
+            audioEngine.stop(flushRemaining: true)
+            client.sendAudioStop()
+        }
     }
 
     func cancelRecording() {
         guard isRecordingActive else { return }
-        audioEngine.stop(flushRemaining: false)
-        client.sendAudioCancel()
+        if activeRecordingEngine == .apple {
+            appleSpeech.cancel()
+            draftText = appleSpeechBaseDraft
+            appleSpeechStartedAt = nil
+        } else {
+            audioEngine.stop(flushRemaining: false)
+            lastSubmittedExpectsDraft = false
+            client.sendAudioCancel()
+        }
         resetRecordingUI()
         showToast("已取消本次录音", style: .info)
-        HapticsManager.shared.cancelThreshold()
-    }
-
-    func startLockedRecordingFromShortcut() {
-        guard ensureConnected() else { return }
-        audioEngine.requestPermission { [weak self] granted in
-            guard let self = self else { return }
-            guard granted else {
-                self.showToast("请先开启麦克风权限", style: .error)
-                return
-            }
-            if self.isRecordingActive { return }
-            self.client.resetSentChunkCounter()
-            self.sentChunksCount = 0
-            self.client.sendAudioStart(rate: 16000, channels: 1)
-            switch self.audioEngine.start(mode: self.settings.audioMode, gain: self.settings.softwareGain) {
-            case .success:
-                self.recordingPhase = .locked
-                self.recordStartedAt = Date()
-                self.recordingElapsed = 0.0
-                self.waveformSamples = Array(repeating: 0.06, count: 28)
-                self.startRecordingTimer()
-                HapticsManager.shared.recordLock()
-            case .failure(let error):
-                self.client.sendAudioCancel()
-                self.showToast("录音启动失败：\(error.localizedDescription)", style: .error)
-            }
-        }
+        ADHapticManager.shared.cancelThreshold()
     }
 
     private func resetRecordingUI() {
@@ -636,7 +900,11 @@ final class AppStore: ObservableObject {
 
     func updateSettings(_ updated: AppSettings) {
         settings = updated
-        HapticsManager.shared.isEnabled = updated.hapticsEnabled
+        ADHapticManager.shared.configure(
+            enabled: updated.hapticsEnabled,
+            style: updated.hapticStyle,
+            intensity: updated.hapticIntensity
+        )
         if !updated.debugModeEnabled {
             settings.showTelemetryStrip = false
         }
@@ -654,7 +922,6 @@ final class AppStore: ObservableObject {
             showToast("当前没有可发送的日志", style: .warning)
             return
         }
-        // Respect server 8 KiB TEXT_ACTION JSON body limit cleanly.
         let payloadText = truncateUTF8Tail(fullText, maxBytes: 6400)
         client.postTextHTTP(host: host, text: payloadText, enter: false) { [weak self] result in
             guard let self = self else { return }
@@ -662,7 +929,7 @@ final class AppStore: ObservableObject {
             case .success(let resp):
                 if resp.statusCode == 200 {
                     self.showToast("日志已发送到电脑输入区", style: .success)
-                    HapticsManager.shared.success()
+                    ADHapticManager.shared.success()
                 } else {
                     self.showToast("发送日志失败 (\(resp.statusCode))", style: .error)
                 }
@@ -707,7 +974,7 @@ final class AppStore: ObservableObject {
 
     func copyToClipboard(_ text: String, label: String = "已复制到剪贴板") {
         UIPasteboard.general.string = text
-        HapticsManager.shared.keyTap()
+        ADHapticManager.shared.keyTap()
         showToast(label, style: .success, duration: 1.4)
     }
 
@@ -728,8 +995,17 @@ final class AppStore: ObservableObject {
     private func ensureConnected() -> Bool {
         if connectionStatus.isConnected { return true }
         showToast("尚未连接到电脑端", style: .warning)
-        HapticsManager.shared.error()
+        ADHapticManager.shared.error()
         return false
+    }
+
+    private static func combineDraft(base: String, addition: String) -> String {
+        guard !base.isEmpty else { return addition }
+        guard !addition.isEmpty else { return base }
+        if base.hasSuffix(" ") || base.hasSuffix("\n") {
+            return base + addition
+        }
+        return base + addition
     }
 
     private func truncateUTF8Tail(_ text: String, maxBytes: Int) -> String {
@@ -782,6 +1058,9 @@ final class AppStore: ObservableObject {
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
             settings = decoded
         }
+
+        let storedSeq = defaults.integer(forKey: Self.nextSequenceKey)
+        nextSequenceNumber = storedSeq >= 1 ? storedSeq : 1
     }
 
     private func persistHosts() {

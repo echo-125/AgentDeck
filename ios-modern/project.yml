@@ -75,6 +75,7 @@ targets:
               - agentdeck-ios
         NSLocalNetworkUsageDescription: AgentDeck 需要访问局域网以自动发现并连接您的电脑端服务。
         NSMicrophoneUsageDescription: AgentDeck 需要使用麦克风进行低延迟语音采集，并将音频流发送至电脑端进行识别。
+        NSSpeechRecognitionUsageDescription: AgentDeck 需要使用系统语音识别权限，以在手机端实时转写语音并支持草稿审改。
         NSCameraUsageDescription: AgentDeck 需要使用相机拍摄照片发送至电脑端，或进行本地离线文字识别（OCR）。
         NSPhotoLibraryUsageDescription: AgentDeck 需要访问相册以选择图片发送至电脑端，或进行本地离线文字识别（OCR）。
         NSAppTransportSecurity:

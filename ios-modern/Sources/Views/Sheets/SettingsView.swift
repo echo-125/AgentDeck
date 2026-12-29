@@ -13,6 +13,7 @@ struct SettingsView: View {
         NavigationView {
             Form {
                 hostsSection
+                speechEngineSection
                 audioSection
                 interactionSection
                 debugSection
@@ -34,6 +35,7 @@ struct SettingsView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .accentColor(ADTheme.accent)
     }
 
     private var hostsSection: some View {
@@ -45,7 +47,7 @@ struct SettingsView: View {
                     } label: {
                         HStack {
                             Image(systemName: store.activeHostId == host.id ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(store.activeHostId == host.id ? .accentColor : .secondary)
+                                .foregroundColor(store.activeHostId == host.id ? ADTheme.accent : .secondary)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(host.displayName)
                                     .font(.body)
@@ -130,17 +132,87 @@ struct SettingsView: View {
                         Spacer()
                         Text("添加并连接")
                             .font(.caption)
-                            .foregroundColor(.accentColor)
+                            .foregroundColor(ADTheme.accent)
                     }
                 }
             }
         }
     }
 
+    private var speechEngineSection: some View {
+        Section(
+            header: Text("语音识别与草稿"),
+            footer: Text("开启「先入输入框」后，PC 引擎会自动携带 inject:false 回传文本不抢先上屏；iOS 引擎会边说边在输入框实时出字。")
+        ) {
+            Picker("识别引擎", selection: Binding(
+                get: { store.settings.speechEngine },
+                set: { engine in
+                    var updated = store.settings
+                    updated.speechEngine = engine
+                    store.updateSettings(updated)
+                }
+            )) {
+                ForEach(SpeechEngineKind.allCases) { engine in
+                    Text(engine.label).tag(engine)
+                }
+            }
+
+            Text(store.settings.speechEngine.detail)
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            Toggle("识别结果先入输入框（可手动修改）", isOn: Binding(
+                get: { store.settings.draftReviewMode },
+                set: { value in
+                    var updated = store.settings
+                    updated.draftReviewMode = value
+                    store.updateSettings(updated)
+                }
+            ))
+
+            Toggle("iOS 离线优先（不支持时自动回退）", isOn: Binding(
+                get: { store.settings.iosPreferOnDevice },
+                set: { value in
+                    var updated = store.settings
+                    updated.iosPreferOnDevice = value
+                    store.updateSettings(updated)
+                }
+            ))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("补充开发术语（逗号或换行分隔）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextField(
+                    "例如：SpringCloud, DockerCompose, Qwen",
+                    text: Binding(
+                        get: { store.settings.customContextualTerms },
+                        set: { value in
+                            var updated = store.settings
+                            updated.customContextualTerms = value
+                            store.updateSettings(updated)
+                        }
+                    )
+                )
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+            }
+
+            Toggle("输入胶囊点击发送时附带回车", isOn: Binding(
+                get: { store.settings.sendWithEnterInCapsule },
+                set: { value in
+                    var updated = store.settings
+                    updated.sendWithEnterInCapsule = value
+                    store.updateSettings(updated)
+                }
+            ))
+        }
+    }
+
     private var audioSection: some View {
         Section(
-            header: Text("音频采集"),
-            footer: Text("所有模式均会实时转为 16 kHz / 16-bit / 单声道 PCM 流式发送，单句上限 60 秒。")
+            header: Text("PC 音频采集"),
+            footer: Text("PC 引擎会实时转为 16 kHz / 16-bit / 单声道 PCM 流式发送，单句上限 60 秒。")
         ) {
             Picker("采集模式", selection: Binding(
                 get: { store.settings.audioMode },
@@ -179,6 +251,7 @@ struct SettingsView: View {
                     in: 0.5...3.0,
                     step: 0.1
                 )
+                .tint(ADTheme.accent)
             }
         }
     }
@@ -193,6 +266,79 @@ struct SettingsView: View {
                     store.updateSettings(updated)
                 }
             ))
+
+            if store.settings.hapticsEnabled {
+                Picker("触感风格", selection: Binding(
+                    get: { store.settings.hapticStyle },
+                    set: { style in
+                        var updated = store.settings
+                        updated.hapticStyle = style
+                        store.updateSettings(updated)
+                        ADHapticManager.shared.preview()
+                    }
+                )) {
+                    ForEach(ADHapticStyle.allCases) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(store.settings.hapticStyle.detail)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("震动强度")
+                        Spacer()
+                        Text("\(Int((store.settings.hapticIntensity * 100).rounded()))%")
+                            .font(.system(.subheadline, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { store.settings.hapticIntensity },
+                            set: { value in
+                                var updated = store.settings
+                                updated.hapticIntensity = value
+                                store.updateSettings(updated)
+                            }
+                        ),
+                        in: 0.20...1.00,
+                        step: 0.05,
+                        onEditingChanged: { editing in
+                            if !editing {
+                                ADHapticManager.shared.preview()
+                            }
+                        }
+                    )
+                    .tint(ADTheme.accent)
+                }
+
+                Button {
+                    ADHapticManager.shared.preview()
+                } label: {
+                    HStack {
+                        Image(systemName: "waveform.path")
+                            .foregroundColor(ADTheme.accent)
+                        Text("点击试震（\(store.settings.hapticStyle.label) · \(Int((store.settings.hapticIntensity * 100).rounded()))%）")
+                            .foregroundColor(.primary)
+                    }
+                }
+            }
+
+            Toggle("成对括号/引号输入后光标自动居中", isOn: Binding(
+                get: { store.settings.pairedAutoCenterCursor },
+                set: { value in
+                    var updated = store.settings
+                    updated.pairedAutoCenterCursor = value
+                    store.updateSettings(updated)
+                }
+            ))
+
+            Button("重置智能序号为 1.") {
+                store.resetSmartSequence()
+            }
 
             Button("恢复默认短语板") {
                 store.resetPhrasesToDefault()
@@ -243,7 +389,7 @@ struct SettingsView: View {
                 } label: {
                     HStack {
                         Image(systemName: "waveform.path.ecg")
-                            .foregroundColor(.blue)
+                            .foregroundColor(ADTheme.accent)
                         Text("手动协议探针")
                     }
                 }
@@ -299,8 +445,14 @@ struct SettingsView: View {
             HStack {
                 Text("协议")
                 Spacer()
-                Text("WS v2.1 + HTTP REST")
+                Text("WS v2.1 (inject?) + HTTP REST")
                     .foregroundColor(.secondary)
+            }
+            HStack {
+                Text("iOS 离线语音支持")
+                Spacer()
+                Text(store.appleSpeech.supportsOnDevice ? "设备支持" : "需在线回退")
+                    .foregroundColor(store.appleSpeech.supportsOnDevice ? .green : .orange)
             }
             HStack {
                 Text("Device ID")

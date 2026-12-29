@@ -348,12 +348,80 @@ struct ImageUploadResponse: Equatable {
     }
 }
 
+enum SpeechEngineKind: String, Codable, CaseIterable, Identifiable {
+    case pc
+    case apple
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .pc: return "PC 本地 ASR"
+        case .apple: return "iOS 语音识别"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .pc: return "PC"
+        case .apple: return "iOS"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .pc: return "通过局域网送往电脑端 Whisper / Qwen3 识别"
+        case .apple: return "调用苹果原生 SFSpeechRecognizer 实时流式出字"
+        }
+    }
+}
+
 struct AppSettings: Codable, Equatable {
     var audioMode: AudioCaptureMode = .standard
     var softwareGain: Double = 1.0
     var hapticsEnabled: Bool = true
+    var hapticStyle: ADHapticStyle = .medium
+    var hapticIntensity: Double = 0.75
+    var speechEngine: SpeechEngineKind = .pc
+    var draftReviewMode: Bool = true
+    var iosPreferOnDevice: Bool = true
+    var customContextualTerms: String = ""
+    var pairedAutoCenterCursor: Bool = true
+    var sendWithEnterInCapsule: Bool = false
     var debugModeEnabled: Bool = false
     var showTelemetryStrip: Bool = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        audioMode = try c.decodeIfPresent(AudioCaptureMode.self, forKey: .audioMode) ?? .standard
+        softwareGain = try c.decodeIfPresent(Double.self, forKey: .softwareGain) ?? 1.0
+        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
+        hapticStyle = try c.decodeIfPresent(ADHapticStyle.self, forKey: .hapticStyle) ?? .medium
+        hapticIntensity = try c.decodeIfPresent(Double.self, forKey: .hapticIntensity) ?? 0.75
+        speechEngine = try c.decodeIfPresent(SpeechEngineKind.self, forKey: .speechEngine) ?? .pc
+        draftReviewMode = try c.decodeIfPresent(Bool.self, forKey: .draftReviewMode) ?? true
+        iosPreferOnDevice = try c.decodeIfPresent(Bool.self, forKey: .iosPreferOnDevice) ?? true
+        customContextualTerms = try c.decodeIfPresent(String.self, forKey: .customContextualTerms) ?? ""
+        pairedAutoCenterCursor = try c.decodeIfPresent(Bool.self, forKey: .pairedAutoCenterCursor) ?? true
+        sendWithEnterInCapsule = try c.decodeIfPresent(Bool.self, forKey: .sendWithEnterInCapsule) ?? false
+        debugModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .debugModeEnabled) ?? false
+        showTelemetryStrip = try c.decodeIfPresent(Bool.self, forKey: .showTelemetryStrip) ?? false
+    }
+
+    var resolvedContextualTerms: [String] {
+        var terms = AgentDeckConstants.defaultContextualTerms
+        let separators = CharacterSet(charactersIn: ",，\n;；")
+        let extras = customContextualTerms
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for term in extras where !terms.contains(term) {
+            terms.append(term)
+        }
+        return terms
+    }
 }
 
 enum AgentDeckConstants {
@@ -366,7 +434,30 @@ enum AgentDeckConstants {
     static let jpegCompressionQuality: CGFloat = 0.84
     static let maxHistoryItems = 50
     static let pingIntervalSeconds: TimeInterval = 10.0
-    static let clientVersion = "1.0.0"
+    static let clientVersion = "1.1.0"
+    static let defaultContextualTerms: [String] = [
+        "AgentDeck",
+        "SwiftUI",
+        "UIKit",
+        "Spring Boot",
+        "FastAPI",
+        "Rust",
+        "Whisper",
+        "Qwen3",
+        "Claude Code",
+        "GitHub",
+        "GitHub Actions",
+        "TypeScript",
+        "Python",
+        "Docker",
+        "Kubernetes",
+        "PostgreSQL",
+        "Redis",
+        "WebSocket",
+        "REST API",
+        "TrollStore",
+        "Xcode",
+    ]
     static let capabilities: [String] = [
         "audio_pcm",
         "key_action",
