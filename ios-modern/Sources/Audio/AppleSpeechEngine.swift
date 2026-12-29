@@ -120,11 +120,22 @@ final class AppleSpeechEngine {
         }
 
         let session = AVAudioSession.sharedInstance()
+        let options: AVAudioSession.CategoryOptions = {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                return [.defaultToSpeaker, .allowBluetoothHFP]
+            } else {
+                return [.defaultToSpeaker, .allowBluetooth]
+            }
+            #else
+            return [.defaultToSpeaker, .allowBluetooth]
+            #endif
+        }()
         do {
             try session.setCategory(
                 .playAndRecord,
                 mode: .measurement,
-                options: [.defaultToSpeaker, .allowBluetooth]
+                options: options
             )
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -137,6 +148,7 @@ final class AppleSpeechEngine {
         let inputNode = newEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             return .failure(makeError("麦克风输入格式无效"))
         }
 
@@ -163,15 +175,19 @@ final class AppleSpeechEngine {
         let bufferSize = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.04)))
         inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) { [weak self] buffer, _ in
             guard let self = self else { return }
-            self.request?.append(buffer)
-            self.emitRMS(from: buffer)
+            autoreleasepool {
+                self.stateLock.lock()
+                let activeRequest = (self.isRunning && !self.isStopping) ? self.request : nil
+                self.stateLock.unlock()
+                activeRequest?.append(buffer)
+                self.emitRMS(from: buffer)
+            }
         }
 
         newEngine.prepare()
         do {
             try newEngine.start()
         } catch {
-            inputNode.removeTap(onBus: 0)
             tearDownAudioAndTask()
             DebugLogger.shared.log("iOS Speech AVAudioEngine 启动失败: \(error.localizedDescription)", category: .err)
             return .failure(error)
@@ -396,6 +412,7 @@ final class AppleSpeechEngine {
         if let activeEngine = activeEngine {
             activeEngine.inputNode.removeTap(onBus: 0)
             activeEngine.stop()
+            activeEngine.reset()
         }
         activeRequest?.endAudio()
         activeTask?.cancel()

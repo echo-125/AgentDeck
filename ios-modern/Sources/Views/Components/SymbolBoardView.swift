@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Dedicated scrollable `符号板` tab featuring sequence numbers (smart incrementing `1. → 2. → 3.`),
-/// paired brackets/quotes (optional auto-center cursor), Chinese punctuation, and coding symbols.
-/// Uses zero live backdrop blur on individual cells for smooth 120fps scrolling.
+/// Dedicated scrollable `符号板` tab featuring sequence numbers (smart incrementing `1. → 2. → 3.`
+/// with one-tap `↺ 重置` button and native `.contextMenu`), paired brackets/quotes, Chinese punctuation,
+/// and coding symbols. Zero live backdrop blur and zero competing `LongPressGesture` recognizers.
 struct SymbolBoardView: View {
     @EnvironmentObject private var store: AppStore
 
@@ -45,7 +45,35 @@ struct SymbolBoardView: View {
                 }
                 .padding(.horizontal, 2)
 
-                sectionHeader("序号符", trailing: "长按 \(store.nextSequenceNumber). 重置")
+                // Sequence section header with clickable one-tap Reset button
+                HStack(spacing: 8) {
+                    Text("序号符")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    let canReset = store.nextSequenceNumber > 1
+                    Button {
+                        store.resetSmartSequence()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(canReset ? "重置 (当前 \(store.nextSequenceNumber).)" : "已重置 1.")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundColor(canReset ? ADTheme.accent : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .adChipSurface(tint: canReset ? ADTheme.accent : nil)
+                    }
+                    .buttonStyle(.adPressable)
+                    .disabled(!canReset)
+                    .opacity(canReset ? 1.0 : 0.55)
+                }
+                .padding(.horizontal, 2)
+
                 LazyVGrid(columns: compactColumns, spacing: 7) {
                     ForEach(ADSymbolCatalog.sequenceItems(nextSeq: store.nextSequenceNumber)) { item in
                         symbolCell(item, highlighted: item.isSmartSequence)
@@ -74,31 +102,28 @@ struct SymbolBoardView: View {
                 }
             }
             .padding(.top, 2)
-            .padding(.bottom, 20)
+            .padding(.bottom, 22)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private var routeToDraft: Bool {
         store.isDraftFocused || !store.draftText.isEmpty
     }
 
-    private func sectionHeader(_ title: String, trailing: String? = nil) -> some View {
+    private func sectionHeader(_ title: String) -> some View {
         HStack {
             Text(title)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(.secondary)
             Spacer()
-            if let trailing = trailing {
-                Text(trailing)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary.opacity(0.8))
-            }
         }
         .padding(.horizontal, 2)
     }
 
+    @ViewBuilder
     private func symbolCell(_ item: ADSymbolItem, highlighted: Bool, compact: Bool = false) -> some View {
-        Button {
+        let cell = Button {
             store.insertSymbol(item)
         } label: {
             Text(item.display)
@@ -114,13 +139,17 @@ struct SymbolBoardView: View {
                 )
         }
         .buttonStyle(.adPressable(scale: 0.92))
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.65)
-                .onEnded { _ in
-                    if item.isSmartSequence {
-                        store.resetSmartSequence()
-                    }
+
+        if item.isSmartSequence {
+            cell.contextMenu {
+                Button {
+                    store.resetSmartSequence()
+                } label: {
+                    Label("重置序号为 1.", systemImage: "arrow.counterclockwise")
                 }
-        )
+            }
+        } else {
+            cell
+        }
     }
 }

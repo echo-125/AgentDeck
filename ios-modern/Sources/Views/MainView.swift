@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MainView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
 
     private let tabItems: [ADGlassTabBar<ADMainTab>.Item] = [
         .init(tab: .editing, title: "编辑台", icon: "slider.horizontal.3"),
@@ -32,16 +33,24 @@ struct MainView: View {
                     // Real glass #3: draggable pill tab bar (only intercepts touches inside its frame)
                     ADGlassTabBar(items: tabItems, selection: $store.selectedTab)
 
-                    // Active panel fills ALL remaining vertical space — NO dead empty gap!
-                    Group {
-                        switch store.selectedTab {
-                        case .editing:
-                            EditingDeskView()
-                        case .symbols:
-                            SymbolBoardView()
-                        case .phrases:
-                            PhraseDeckView()
-                        }
+                    // Keep all 3 lightweight panels mounted inside a persistent ZStack so
+                    // switching tabs NEVER destroys/recreates UIScrollView mid-gesture,
+                    // preserves scroll offset, and switches instantaneously.
+                    ZStack(alignment: .top) {
+                        EditingDeskView()
+                            .opacity(store.selectedTab == .editing ? 1 : 0)
+                            .allowsHitTesting(store.selectedTab == .editing)
+                            .accessibilityHidden(store.selectedTab != .editing)
+
+                        SymbolBoardView()
+                            .opacity(store.selectedTab == .symbols ? 1 : 0)
+                            .allowsHitTesting(store.selectedTab == .symbols)
+                            .accessibilityHidden(store.selectedTab != .symbols)
+
+                        PhraseDeckView()
+                            .opacity(store.selectedTab == .phrases ? 1 : 0)
+                            .allowsHitTesting(store.selectedTab == .phrases)
+                            .accessibilityHidden(store.selectedTab != .phrases)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else {
@@ -50,7 +59,7 @@ struct MainView: View {
 
                     ADHorizontalShelf(spacing: 6, verticalPadding: 2) {
                         ForEach(ADSymbolCatalog.quickShelf(nextSeq: store.nextSequenceNumber)) { item in
-                            Button {
+                            let chip = Button {
                                 store.insertSymbol(item)
                             } label: {
                                 Text(item.display)
@@ -61,11 +70,23 @@ struct MainView: View {
                                     .adChipSurface(tint: item.isSmartSequence ? ADTheme.accent : nil)
                             }
                             .buttonStyle(.adPressable(scale: 0.92))
+
+                            if item.isSmartSequence {
+                                chip.contextMenu {
+                                    Button {
+                                        store.resetSmartSequence()
+                                    } label: {
+                                        Label("重置序号为 1.", systemImage: "arrow.counterclockwise")
+                                    }
+                                }
+                            } else {
+                                chip
+                            }
                         }
                     }
                 }
 
-                // Real glass #4: Bottom floating Voice + Text capsule (overlay card causes zero layout jump!)
+                // Real glass #4: Bottom floating Voice + Text capsule (overlay card causes zero layout jump)
                 HoldToTalkBar()
                     .zIndex(5)
             }
@@ -73,13 +94,15 @@ struct MainView: View {
             .padding(.top, 8)
             .padding(.bottom, 8)
 
+            // High-contrast Dynamic-Island-style floating Toast anchored cleanly at top safe area.
+            // Never blocks taps/scrolls and never obscures host controls inside StatusHeaderView.
             if let toast = store.toast {
                 toastBanner(toast)
-                    .padding(.top, 92)
-                    .padding(.horizontal, 24)
-                    .transition(.opacity)
+                    .padding(.top, 2)
+                    .padding(.horizontal, 20)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                     .allowsHitTesting(false)
-                    .zIndex(10)
+                    .zIndex(20)
             }
 
             if store.isBusyUploading || store.isRecognizingOCR {
@@ -87,22 +110,30 @@ struct MainView: View {
                     Spacer()
                     HStack(spacing: 10) {
                         ProgressView()
-                            .tint(ADTheme.accent)
+                            .tint(.white)
                         Text(store.isRecognizingOCR ? "正在离线识字…" : "正在发送图片…")
                             .font(.subheadline)
-                            .foregroundColor(.primary)
+                            .foregroundColor(.white)
                     }
                     .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .adKeySurface(cornerRadius: 24)
-                    .shadow(color: Color.black.opacity(0.10), radius: 10, y: 3)
+                    .padding(.vertical, 11)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color(red: 0.12, green: 0.13, blue: 0.15).opacity(0.92))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
+                    )
+                    .shadow(color: Color.black.opacity(0.20), radius: 12, y: 4)
                     .padding(.bottom, 108)
                 }
-                .zIndex(9)
+                .allowsHitTesting(false)
+                .zIndex(15)
             }
         }
         .accentColor(ADTheme.accent)
-        .animation(ADSpring.quick, value: store.toast?.id)
+        .animation(ADSpring.snappy, value: store.toast?.id)
         .sheet(isPresented: $store.showSettingsSheet) {
             SettingsView()
         }
@@ -191,19 +222,32 @@ struct MainView: View {
     }
 
     private func toastBanner(_ toast: ToastMessage) -> some View {
-        HStack(spacing: 8) {
+        let isDark = (colorScheme == .dark)
+        let bgColor = isDark
+            ? Color(red: 0.19, green: 0.20, blue: 0.23).opacity(0.95)
+            : Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.93)
+
+        return HStack(spacing: 7) {
             Image(systemName: toastSymbol(for: toast.style))
                 .font(.system(size: 13, weight: .bold))
                 .foregroundColor(toastColor(for: toast.style))
             Text(toast.text)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.primary)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(.white)
                 .lineLimit(2)
+                .multilineTextAlignment(.leading)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .adKeySurface(cornerRadius: 22, tint: toastColor(for: toast.style))
-        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 2)
+        .padding(.vertical, 8.5)
+        .background(Capsule(style: .continuous).fill(bgColor))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(
+                    isDark ? Color.white.opacity(0.18) : Color.white.opacity(0.10),
+                    lineWidth: 0.6
+                )
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.42 : 0.20), radius: 14, y: 5)
     }
 
     private func toastSymbol(for style: ToastMessage.Style) -> String {
@@ -217,10 +261,10 @@ struct MainView: View {
 
     private func toastColor(for style: ToastMessage.Style) -> Color {
         switch style {
-        case .info: return ADTheme.accent
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
+        case .info: return Color(red: 0.98, green: 0.42, blue: 0.42)
+        case .success: return Color(red: 0.28, green: 0.85, blue: 0.46)
+        case .warning: return Color(red: 1.0, green: 0.72, blue: 0.22)
+        case .error: return Color(red: 1.0, green: 0.36, blue: 0.34)
         }
     }
 }

@@ -141,6 +141,10 @@ final class AppStore: ObservableObject {
         client.onStatusChange = { [weak self] status in
             guard let self = self else { return }
             self.connectionStatus = status
+            if !status.isConnected && self.recordingPhase == .processing && self.activeRecordingEngine == .pc {
+                self.recordingPhase = .idle
+                self.lastSubmittedExpectsDraft = false
+            }
             if case .authFailed(let err) = status {
                 self.showToast("鉴权失败：\(err)", style: .error)
                 ADHapticManager.shared.error()
@@ -184,7 +188,9 @@ final class AppStore: ObservableObject {
                 )
                 self.appendHistory(item)
                 self.showToast(
-                    event.ok ? (event.summary.isEmpty ? "图片已发送" : event.summary) : event.err,
+                    event.ok
+                        ? Self.compactToastSummary(event.summary, fallback: "图片已发送", injected: event.injected)
+                        : (event.err.isEmpty ? "图片发送失败" : event.err),
                     style: event.ok ? .success : .error
                 )
                 return
@@ -212,17 +218,13 @@ final class AppStore: ObservableObject {
                     self.showToast("已回传草稿，可修改后发送", style: .success)
                     return
                 }
-                let msg: String
-                if !event.summary.isEmpty {
-                    msg = event.summary
-                } else if !displayText.isEmpty {
-                    msg = String(displayText.prefix(28))
-                } else {
-                    msg = "已完成"
-                }
-                self.showToast(msg, style: .success)
+                let fallbackText = !displayText.isEmpty ? String(displayText.prefix(24)) : "已完成"
+                let shortMsg = Self.compactToastSummary(event.summary, fallback: fallbackText, injected: event.injected)
+                self.showToast(shortMsg, style: .success)
             } else {
-                let errText = event.err.isEmpty ? (event.summary.isEmpty ? "未注入" : event.summary) : event.err
+                let errText = event.err.isEmpty
+                    ? Self.compactToastSummary(event.summary, fallback: "未上屏", injected: false)
+                    : event.err
                 self.showToast(errText, style: .warning)
             }
         }
@@ -447,6 +449,11 @@ final class AppStore: ObservableObject {
     func sendText(_ text: String, enter: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if text.utf8.count > 7500 {
+            showToast("文本超过 8 KiB 单次发送上限", style: .warning)
+            ADHapticManager.shared.error()
+            return
+        }
         guard ensureConnected() else { return }
         ADHapticManager.shared.keyTap()
         lastSubmittedKind = .text
@@ -458,6 +465,11 @@ final class AppStore: ObservableObject {
     func sendDraft(enter: Bool? = nil) {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if draftText.utf8.count > 7500 {
+            showToast("草稿超过 8 KiB 单次发送上限", style: .warning)
+            ADHapticManager.shared.error()
+            return
+        }
         guard ensureConnected() else { return }
         let shouldEnter = enter ?? settings.sendWithEnterInCapsule
         let payload = draftText
@@ -923,14 +935,68 @@ final class AppStore: ObservableObject {
 
     // MARK: - Helpers
 
-    func showToast(_ text: String, style: ToastMessage.Style = .info, duration: TimeInterval = 2.2) {
+    func showToast(_ text: String, style: ToastMessage.Style = .info, duration: TimeInterval? = nil) {
+        let effectiveDuration: TimeInterval = {
+            if let explicit = duration { return explicit }
+            switch style {
+            case .success, .info:
+                return 1.6
+            case .warning, .error:
+                return 2.8
+            }
+        }()
         toastDismissTask?.cancel()
         toast = ToastMessage(text: text, style: style)
         let work = DispatchWorkItem { [weak self] in
             self?.toast = nil
         }
         toastDismissTask = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDuration, execute: work)
+    }
+
+    /// Condenses verbose PC diagnostic strings (e.g. clipboard restore details) into
+    /// crisp pill-sized notifications; full raw text remains in history and debug logs.
+    static func compactToastSummary(_ raw: String, fallback: String, injected: Bool) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return fallback }
+
+        if s.hasPrefix("草稿回传") {
+            return "已回传草稿，可修改后发送"
+        }
+        if s.hasPrefix("仅调试转写") {
+            return "仅转写（未上屏）"
+        }
+
+        // Parse "已上屏 → App.exe (Ctrl+V), 剪贴板未还原（...）"
+        if s.hasPrefix("已上屏") {
+            let clipboardKept = s.contains("剪贴板未还原") || s.contains("未被覆盖") || s.contains("已保留")
+            var appName = ""
+            if let arrowRange = s.range(of: "→") {
+                let tail = s[arrowRange.upperBound...].trimmingCharacters(in: .whitespaces)
+                if let parenIdx = tail.firstIndex(where: { $0 == "(" || $0 == "（" || $0 == "," || $0 == "，" }) {
+                    appName = tail[..<parenIdx].trimmingCharacters(in: .whitespaces)
+                } else {
+                    appName = String(tail.prefix(24))
+                }
+            }
+            var parts: [String] = ["已上屏"]
+            if !appName.isEmpty {
+                parts.append(appName)
+            }
+            if clipboardKept {
+                parts.append("剪贴板已保留")
+            }
+            return parts.joined(separator: " · ")
+        }
+
+        if s.contains("剪贴板") && !injected {
+            return "已存入电脑剪贴板"
+        }
+
+        if s.count > 34 {
+            return String(s.prefix(32)) + "…"
+        }
+        return s
     }
 
     func copyToClipboard(_ text: String, label: String = "已复制到剪贴板") {

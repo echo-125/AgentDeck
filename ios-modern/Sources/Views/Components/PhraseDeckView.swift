@@ -52,8 +52,9 @@ struct PhraseDeckView: View {
                 }
             }
             .padding(.top, 2)
-            .padding(.bottom, 20)
+            .padding(.bottom, 22)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .sheet(item: $editingPhrase) { phrase in
             PhraseEditorSheet(phrase: phrase, isNew: isCreating) { saved in
                 store.upsertPhrase(saved)

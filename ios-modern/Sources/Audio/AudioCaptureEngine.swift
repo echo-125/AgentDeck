@@ -69,11 +69,22 @@ final class AudioCaptureEngine {
             avMode = .measurement
         }
 
+        let options: AVAudioSession.CategoryOptions = {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                return [.defaultToSpeaker, .allowBluetoothHFP]
+            } else {
+                return [.defaultToSpeaker, .allowBluetooth]
+            }
+            #else
+            return [.defaultToSpeaker, .allowBluetooth]
+            #endif
+        }()
         do {
             try session.setCategory(
                 .playAndRecord,
                 mode: avMode,
-                options: [.defaultToSpeaker, .allowBluetooth]
+                options: options
             )
             try session.setPreferredSampleRate(Self.targetSampleRate)
             try session.setPreferredIOBufferDuration(0.02)
@@ -87,6 +98,7 @@ final class AudioCaptureEngine {
         let inputNode = newEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             let err = NSError(
                 domain: "AgentDeck.Audio",
                 code: -2,
@@ -102,6 +114,7 @@ final class AudioCaptureEngine {
             channels: Self.targetChannels,
             interleaved: true
         ) else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             let err = NSError(
                 domain: "AgentDeck.Audio",
                 code: -3,
@@ -111,6 +124,7 @@ final class AudioCaptureEngine {
         }
 
         guard let newConverter = AVAudioConverter(from: inputFormat, to: outFormat) else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             let err = NSError(
                 domain: "AgentDeck.Audio",
                 code: -4,
@@ -133,7 +147,9 @@ final class AudioCaptureEngine {
 
         let tapBufferSize = AVAudioFrameCount(max(512, Int(inputFormat.sampleRate * 0.04)))
         inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: inputFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer)
+            autoreleasepool {
+                self?.processInputBuffer(buffer)
+            }
         }
 
         newEngine.prepare()
@@ -141,6 +157,9 @@ final class AudioCaptureEngine {
             try newEngine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
+            newEngine.stop()
+            newEngine.reset()
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             stateLock.lock()
             engine = nil
             converter = nil
@@ -178,6 +197,7 @@ final class AudioCaptureEngine {
         if let activeEngine = activeEngine {
             activeEngine.inputNode.removeTap(onBus: 0)
             activeEngine.stop()
+            activeEngine.reset()
         }
 
         if let tailData = tailData {

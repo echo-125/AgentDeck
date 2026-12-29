@@ -76,17 +76,23 @@ final class AgentDeckClient {
     private let sendQueue = DispatchQueue(label: "com.agentdeck.modern.ws.send", qos: .userInitiated)
     private let delegateProxy = WebSocketDelegateProxy()
     private lazy var wsSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 300
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config, delegate: delegateProxy, delegateQueue: nil)
     }()
     private lazy var httpSession: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 60
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
 

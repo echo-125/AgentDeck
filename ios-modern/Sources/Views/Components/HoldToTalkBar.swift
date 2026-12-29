@@ -105,6 +105,8 @@ struct HoldToTalkBar: View {
             expandedWaveformCard(isLocked: true)
         } else if store.recordingPhase == .processing {
             processingPill
+        } else {
+            EmptyView()
         }
     }
 

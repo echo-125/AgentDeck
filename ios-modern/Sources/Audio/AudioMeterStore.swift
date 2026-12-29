@@ -19,6 +19,11 @@ final class AudioMeterStore: ObservableObject {
     private var telemetryTimer: Timer?
     private var recordStartedAt: Date?
 
+    deinit {
+        recordingTimer?.invalidate()
+        telemetryTimer?.invalidate()
+    }
+
     func beginRecording() {
         recordStartedAt = Date()
         recordingElapsed = 0.0
