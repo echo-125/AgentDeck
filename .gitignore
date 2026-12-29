@@ -2,6 +2,11 @@
 .theos/
 packages/
 dist/
+build/
+tmp/
+*.log
+*.ipa
+*.xcarchive/
 *.deb
 *.dSYM/
 verify.*/
@@ -32,3 +37,6 @@ desktop-ime/finetune/
 ios6-app/.theos/
 ios6-tweak/.theos/
 ios6-tweak/cli/.theos/
+
+# iOS modern generated Xcode project
+ios-modern/AgentDeckModern.xcodeproj/

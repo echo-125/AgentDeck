@@ -4,6 +4,29 @@
 
 ---
 
+## v1.4.1（2026-12-29）— 新增 iOS 15+ 现代客户端（`ios-modern/`）与单句 `inject: false` 草稿模式
+
+### Windows 桌面端（`desktop-ime/`）
+- **单句注入覆盖（`AUDIO_START.inject` / `audio_start.inject`）**：新增可选字段 `inject: Option<bool>`（默认 `None`，100% 向后兼容）；显式传入 `false` 时，该句正常执行 VAD、ASR、术语修正与历史记录并回传 `RESULT`（`injected: false`），跳过本次 PC 自动上屏且不改变全局 `auto_inject` 开关。
+- **验证**：`cargo clippy --offline --all-targets -- -D warnings` 零警告；`cargo test --offline -- --test-threads=1` 全绿（`232` lib + `7` `gateway_e2e` + `5` `inject_e2e` + `31` `protocol_e2e`，另 2 个交互剪贴板测试 ignored）。
+
+### iOS 15+ 现代客户端（`ios-modern/`，真机已验收）
+- **纯原生零依赖架构**：Swift 5.9 + SwiftUI + UIKit 桥接 + `AVAudioEngine` + `URLSessionWebSocketTask` + `Vision` + `PhotosUI` + `Speech`，最低支持 iOS 15.0，通过 `XcodeGen`（`project.yml`）在 GitHub Actions `macos-latest` 动态生成工程并产出无签名 `.ipa`（无受限 Entitlements，支持 TrollStore 直接安装）。
+- **Kumone 视觉系统与性能收敛**：移植强调红 `#EC4949`、自适应浅/深色多层环境渐变与录音底部呼吸红光、4 档玻璃材质（Swift 6.2+ / iOS 26 自动升级 `.glassEffect`，iOS 15–18 回退原生 `Material` + 细描边）；真毛玻璃严格收敛为顶层 4 处，内层小按键/符号格/短语卡全部改为零模糊 `adKeySurface` / `adChipSurface`；拆出独立 `AudioMeterStore` 隔离 25–30 Hz 声波/遥测刷新；常驻 `ZStack` 保留三个面板的 `UIScrollView` 实例与滚动位置。
+- **双模语音识别与二合一悬浮胶囊**：支持 `PC 本地 ASR` 与 `iOS SFSpeechRecognizer`（离线优先、不支持自动回退在线、iOS 16+ 自动标点、可扩展开发术语词表）一键切换；支持「识别结果先入输入框（草稿审改）」与「极速直发」双模式；底部仿 `PlayerBar` 悬浮胶囊采用 `UITextView` 光标感知多行输入（修复高度测量死循环），空且未聚焦态合并宽大按住说话热区并配备独立键盘按钮；录音浮动卡改用 `.overlay`（零布局跳变）+ `.global` 坐标系手势（`28pt` 死区、`1.2×` 主轴锁、`-95pt` 上滑取消与 `-65pt` 滞回、`+80pt` 右滑锁定）；统一非线性 RMS 映射驱动 `28` 柱动态声波。
+- **操控板、扩展工具与调试台**：
+  - 可拖拽毛玻璃药丸标签栏切换 **编辑台**（3×2 标点/方向连发、退格、渐变红回车、高频符号横向货架、拍照/相册、离线 Vision OCR、发剪贴板、撤销）、**符号板**（智能递增序号 `1.→2.→3.` 含一键 `↺ 重置` 按钮与原生 `.contextMenu`、成对括号/引号可选自动居中、中文标点、编程符号）与 **短语板**（快捷键横向货架 + 自定义 2 列网格）。
+  - 可调节震动系统 `ADHapticManager`（`轻柔 / 清脆 / 标准 / 强劲` 4 档风格 + `20%–100%` 强度滑块 + 点击试震）。
+  - 注册 `agentdeck-ios://` URL Scheme（`send-clipboard` / `ocr` / `record` / `text`）。
+  - 内置开发者调试模式：500 条日志控制台、9 项手动协议探针（含 `inject: false` 与 iOS 语音测试）、实时遥测条、崩溃日志落盘。
+  - 灵动岛风格高对比度悬浮 Toast，精简 PC 冗长诊断文案（完整原始诊断保留于历史与日志）。
+- **云端 CI 自动递增版本号与协作规范**：
+  - 升级 `.github/workflows/ios-modern-ipa.yml`：自动从 `project.yml`（基准 `1.4.0`）提取 `MAJOR.MINOR`，生成 `MARKETING_VERSION=${MAJOR}.${MINOR}.${GITHUB_RUN_NUMBER}` 与 `CURRENT_PROJECT_VERSION=${GITHUB_RUN_NUMBER}`，校验 `.app/Info.plist` 并输出 `AgentDeckModern-v${MARKETING_VERSION}-unsigned.ipa`；「设置 → 关于」与 `hello.client_version` 动态读取 Bundle 版本。
+  - 新增 `AGENTS.md` 固化版本自动递增、iOS 15 兼容与目录整洁规范；全面同步更新 `README.md`、`ios-modern/README.md`、`docs/DESKTOP_CLIENT_OVERVIEW.md` 与 `docs/CHANGELOG.md`。
+- **代码体检加固**：改用 `.ephemeral` 无缓存 `URLSessionConfiguration`、补齐 `AVAudioEngine.reset()` 与回调 `autoreleasepool`、锁保护 `AppleSpeechEngine` 音频线程请求读取、断线自动复位 `.processing`、发送前 `8 KiB` 长度保护、清除全部 `ScrollView` 内竞争性 `LongPressGesture`。
+
+---
+
 ## v1.4.0（2026-12-29）— 多设备 HTTP/WS 网关、系统设置与开机自启、智能传图与 iOS 6 经典增强
 
 ### Windows 桌面端（`desktop-ime/`）与安装器

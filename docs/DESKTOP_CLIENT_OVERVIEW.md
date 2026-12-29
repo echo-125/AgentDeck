@@ -63,7 +63,7 @@ desktop-ime/src/
 ### 3.1 局域网多设备接入与网关（`protocol.rs` / `net.rs` / `gateway.rs`）
 
 - **帧协议（`voice-device-v2.1`）**：`[type:1B][payload_len:4B 大端][payload]`，常规单帧上限 `4 MiB`（`0x0E IMAGE_ACTION` 专属上限 **`12 MiB`**），详见 [PROTOCOL.md](PROTOCOL.md)。
-  - `0x01 AUDIO_START`：JSON `{rate, ch, codec, adpcm_frame_header}`，支持 `8000..=48000 Hz` / `1..=2 ch`（服务端自动下混重采样为 `16 kHz / 16-bit / mono`），以及 `pcm_s16le` 与零依赖 `ima_adpcm`（连续流或 4B 分帧头模式）。
+  - `0x01 AUDIO_START`：JSON `{rate, ch, codec, adpcm_frame_header, inject?}`，支持 `8000..=48000 Hz` / `1..=2 ch`（服务端自动下混重采样为 `16 kHz / 16-bit / mono`），以及 `pcm_s16le` 与零依赖 `ima_adpcm`（连续流或 4B 分帧头模式）；可选 `inject: false` 跳过本句 PC 自动上屏（不影响全局 `auto_inject` 开关）。
   - `0x02 AUDIO_PCM` / `0x03 AUDIO_STOP` / `0x04 RESULT` / `0x05 PING` / `0x06 PONG`。
   - `0x07 HELLO` / `0x08 HELLO_ACK`：整帧上限 `4 KiB`，支持 `device_type`、`client_version`、`capabilities`、`token` 协商；返回 `proto: 2, proto_minor: 1, ws_port, auth_required, capabilities, state`。
   - `0x09 KEY_ACTION`（≤ `256 B`，`repeat` `1..=10`）：支持 `backspace` / `enter` / `comma`（`，`）/ `period`（`。`）/ `undo`（`Ctrl+Z`）/ `space` / `tab` / `esc` / `delete` / `up` / `down` / `left` / `right`。
@@ -296,4 +296,4 @@ cargo build --offline --release
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
-测试覆盖：`gateway_e2e.rs`（7 个端到端测试：v2.1 握手/状态同步/旧客户端隔离、取消/直输/扩展按键、重采样/IMA-ADPCM、HTTP REST 全接口/CORS、WebSocket 分片与二进制音频、`auth_token` 鉴权、TCP/HTTP 图片接收）、`protocol_e2e.rs`（31 个真实 TCP/UDP 端到端测试）、`inject_e2e.rs`（5 个剪贴板/焦点/全屏/Shell/Shift 集成测试）、230 个库单元测试（另 2 个需真实剪贴板交互的测试默认 ignored）。
+测试覆盖：`gateway_e2e.rs`（7 个端到端测试：v2.1 握手/状态同步/旧客户端隔离、取消/直输/扩展按键、重采样/IMA-ADPCM、HTTP REST 全接口/CORS、WebSocket 分片与二进制音频、`auth_token` 鉴权、TCP/HTTP 图片接收）、`protocol_e2e.rs`（31 个真实 TCP/UDP 端到端测试）、`inject_e2e.rs`（5 个剪贴板/焦点/全屏/Shell/Shift 集成测试）、232 个库单元测试（含 `inject: false` 单句跳过上屏校验；另 2 个需真实剪贴板交互的测试默认 ignored）。
