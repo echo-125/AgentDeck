@@ -459,6 +459,9 @@ impl AudioServer {
             }
         };
 
+        shared.state.set_net_listening(true);
+        shared.state.notify(Notify::Status);
+
         Ok(AudioServer {
             port: actual_port,
             gateway_port: actual_gw_port,
@@ -497,8 +500,10 @@ impl AudioServer {
             return;
         }
         if let Some(shared) = &self.shared {
+            shared.state.set_net_listening(false);
             shared.state.set_state_broadcaster(None);
             shared.running.store(false, Ordering::Release);
+            shared.state.notify(Notify::Status);
             {
                 let connections = shared.connections.lock().unwrap_or_else(|e| e.into_inner());
                 for entry in connections.values() {
@@ -1051,6 +1056,7 @@ pub(crate) fn execute_key_action(state: &AppState, key: KeyAction, repeat: u32) 
     match crate::win::inject::send_key_action(key, repeat) {
         Ok(msg) => {
             crate::win::log::info(&msg);
+            state.record_key_pulse();
             if let Some(ch) = key.unicode_text() {
                 let preview = ch.repeat(repeat as usize);
                 state.record_inject_event(true, false, msg.clone(), msg.clone(), preview);
@@ -1159,7 +1165,7 @@ pub(crate) fn execute_image_action(
 
     if report.ok {
         let preview = if report.pasted {
-            report.summary.clone()
+            "已贴图".to_string()
         } else {
             "图片已存入剪贴板".to_string()
         };

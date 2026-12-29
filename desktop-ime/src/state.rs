@@ -206,6 +206,12 @@ pub struct AppState {
     /// Optional hook installed by `AudioServer` to broadcast `SERVER_STATE`
     /// changes to `state_sync`-capable TCP/WS clients.
     state_broadcaster: Mutex<Option<StateBroadcaster>>,
+    /// True while `AudioServer` is bound and accepting TCP/WS/HTTP clients.
+    net_listening: AtomicBool,
+    /// Monotonic counter incremented on every successful remote `KEY_ACTION`.
+    key_pulse_seq: AtomicU64,
+    /// Timestamp of the most recent successful remote `KEY_ACTION`.
+    last_key_pulse_at: Mutex<Option<Instant>>,
     /// Set once the window exists so workers can post to it.
     pub hwnd: AtomicU64,
     pub started_at: Instant,
@@ -230,6 +236,9 @@ impl AppState {
             pending_asr: AtomicUsize::new(0),
             level_notify_pending: AtomicBool::new(false),
             state_broadcaster: Mutex::new(None),
+            net_listening: AtomicBool::new(false),
+            key_pulse_seq: AtomicU64::new(0),
+            last_key_pulse_at: Mutex::new(None),
             hwnd: AtomicU64::new(0),
             started_at: Instant::now(),
         })
@@ -240,6 +249,33 @@ impl AppState {
             .state_broadcaster
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    pub fn set_net_listening(&self, listening: bool) {
+        self.net_listening.store(listening, Ordering::Release);
+    }
+
+    pub fn is_net_listening(&self) -> bool {
+        self.net_listening.load(Ordering::Acquire)
+    }
+
+    /// Records a lightweight remote-key pulse event for the mini window
+    /// without bumping `last_inject_event.seq` or changing the main label.
+    pub fn record_key_pulse(&self) {
+        *self
+            .last_key_pulse_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.key_pulse_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn last_key_pulse(&self) -> (u64, Option<Instant>) {
+        let seq = self.key_pulse_seq.load(Ordering::Acquire);
+        let at = *self
+            .last_key_pulse_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (seq, at)
     }
 
     /// Invokes the registered `SERVER_STATE` broadcaster without holding any
@@ -961,5 +997,23 @@ mod tests {
         assert_eq!(ev.preview, "你好");
         assert_eq!(st.last_inject(), "已上屏 → Code.exe");
         assert_eq!(st.last_inject_detail(), "完整诊断信息");
+    }
+
+    #[test]
+    fn net_listening_and_key_pulse_track_independently() {
+        let st = state();
+        assert!(!st.is_net_listening());
+        st.set_net_listening(true);
+        assert!(st.is_net_listening());
+        st.set_net_listening(false);
+        assert!(!st.is_net_listening());
+
+        assert_eq!(st.last_key_pulse(), (0, None));
+        st.record_key_pulse();
+        let (seq, at) = st.last_key_pulse();
+        assert_eq!(seq, 1);
+        assert!(at.is_some());
+        // Does not disturb last_inject_event seq.
+        assert_eq!(st.last_inject_event().seq, 0);
     }
 }

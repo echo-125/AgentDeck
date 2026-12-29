@@ -910,6 +910,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         COLORREF(0x002020B8)
                     } else if ui.state.engine.status().running {
                         COLORREF(0x00327D1E)
+                    } else if ui.state.is_net_listening()
+                        && !ui.state.device_snapshot().sessions.is_empty()
+                    {
+                        // Rich cyan-blue (#0284C7 in BGR) matching ReadyRelay.
+                        COLORREF(0x00C78402)
                     } else {
                         COLORREF(0x00585858)
                     }
@@ -2719,20 +2724,11 @@ fn refresh_status(ui: &mut Ui) {
     let dev = st.device_snapshot();
     let lv = st.level();
 
-    let dot = if engine.running {
-        "●就绪"
-    } else {
-        "○停止"
-    };
+    let net_listening = st.is_net_listening();
     let model = if engine.model.is_empty() {
         "未选模型"
     } else {
         short_model_name(&engine.model)
-    };
-    let cfg_warn = if st.config_error().is_some() {
-        " · 配置有误"
-    } else {
-        ""
     };
     let phase = if !lv.phase.is_empty() {
         lv.phase.as_str()
@@ -2743,11 +2739,14 @@ fn refresh_status(ui: &mut Ui) {
     } else {
         ""
     };
-    let text = if phase.is_empty() {
-        format!("{dot} · {model}{cfg_warn}")
-    } else {
-        format!("{dot} · {phase} · {model}{cfg_warn}")
-    };
+    let text = format_top_status_text(
+        net_listening,
+        engine.running,
+        dev.sessions.len(),
+        model,
+        phase,
+        st.config_error().is_some(),
+    );
     let hwnd = ui.hwnd;
     set_cached_text(hwnd, id::STATUS, &mut ui.cached_status, &text);
     set_cached_text(
@@ -2881,40 +2880,22 @@ fn refresh_status(ui: &mut Ui) {
 
     // Persistent mini window vs legacy transient overlay (never stack both).
     let ev = st.last_inject_event();
+    let (key_pulse_seq, key_pulse_at) = st.last_key_pulse();
     if let Some(mini) = ui.mini.as_mut() {
-        let mini_phase = if lv.phase == "录音中" || dev.recording > 0 {
-            "录音中"
-        } else if lv.phase == "推理中" {
-            "推理中"
-        } else if !engine.running {
-            "已停止"
-        } else if dev.sessions.is_empty() {
-            "未连接"
-        } else {
-            "待命"
-        };
-        let mini_dev = if let Some(first) = dev.sessions.first() {
-            if dev.sessions.len() == 1 {
-                format!("{} ({})", first.display(), first.remote)
-            } else {
-                format!("{} 台已连接", dev.sessions.len())
-            }
-        } else {
-            "未连接".to_string()
-        };
-        let mini_tip = if last.is_empty() {
-            format!(
-                "AgentDeck · {mini_phase}\n设备: {mini_dev}\n监听: {listen_label}\n模型: {model}"
-            )
-        } else {
-            format!(
-                "AgentDeck · {mini_phase}\n设备: {mini_dev}\n监听: {listen_label}\n模型: {model}\n最近: {last}"
-            )
-        };
+        let mini_tip = format_mini_tooltip(
+            net_listening,
+            engine.running,
+            &dev,
+            &lv.phase,
+            &listen_label,
+            model,
+            &last,
+        );
         mini.update(super::mini_window::MiniUpdateInput {
             enabled: cfg.mini_window_enabled,
             mode: cfg.mini_window_mode,
             opacity: cfg.mini_window_opacity,
+            net_listening,
             engine_running: engine.running,
             device_count: dev.sessions.len(),
             recording: dev.recording > 0,
@@ -2926,6 +2907,8 @@ fn refresh_status(ui: &mut Ui) {
             event_short: &ev.short,
             event_preview: &ev.preview,
             event_flash_ms: ev.flash_ms,
+            key_pulse_seq,
+            key_pulse_at,
             auto_inject: st.toggles.auto_inject(),
             auto_enter: st.toggles.auto_enter(),
             tooltip: &mini_tip,
@@ -3900,6 +3883,81 @@ fn on_mini_command(ui: &mut Ui, cmd: i32) {
     }
 }
 
+fn format_top_status_text(
+    net_listening: bool,
+    engine_running: bool,
+    device_count: usize,
+    model: &str,
+    phase: &str,
+    config_error: bool,
+) -> String {
+    let cfg_warn = if config_error { " · 配置有误" } else { "" };
+    if net_listening && !engine_running && device_count > 0 {
+        return format!("●接收就绪 · 端侧直输（本地模型未启）{cfg_warn}");
+    }
+    let dot = if engine_running {
+        "●就绪"
+    } else {
+        "○停止"
+    };
+    if phase.is_empty() {
+        format!("{dot} · {model}{cfg_warn}")
+    } else {
+        format!("{dot} · {phase} · {model}{cfg_warn}")
+    }
+}
+
+fn format_mini_tooltip(
+    net_listening: bool,
+    engine_running: bool,
+    dev: &crate::state::DeviceSnapshot,
+    phase: &str,
+    listen_label: &str,
+    model: &str,
+    last: &str,
+) -> String {
+    let mut lines = Vec::with_capacity(4);
+    if phase == "录音中" || dev.recording > 0 {
+        lines.push("AgentDeck · 录音中".to_string());
+    } else if phase == "推理中" {
+        lines.push("AgentDeck · 推理中".to_string());
+    } else if !net_listening {
+        lines.push("AgentDeck · 已停止（网络服务未监听）".to_string());
+    } else if dev.sessions.is_empty() {
+        let model_note = if engine_running {
+            format!("本地模型运行中 ({model})")
+        } else {
+            "本地模型已停".to_string()
+        };
+        lines.push(format!("AgentDeck · 未连接 · {model_note}"));
+    } else if !engine_running {
+        let dev_name = if dev.sessions.len() == 1 {
+            dev.sessions[0].display()
+        } else {
+            format!("{} 台设备", dev.sessions.len())
+        };
+        lines.push(format!(
+            "已连接 {dev_name} · 本地模型已停，支持端侧语音/文本/按键/传图"
+        ));
+    } else {
+        let mini_dev = if dev.sessions.len() == 1 {
+            let first = &dev.sessions[0];
+            format!("{} ({})", first.display(), first.remote)
+        } else {
+            format!("{} 台已连接", dev.sessions.len())
+        };
+        lines.push(format!("AgentDeck · 待命 · {mini_dev}"));
+    }
+    lines.push(format!("监听: {listen_label}"));
+    if engine_running || !net_listening {
+        lines.push(format!("模型: {model}"));
+    }
+    if !last.is_empty() {
+        lines.push(format!("最近: {last}"));
+    }
+    lines.join("\n")
+}
+
 fn format_device_summary(dev: &crate::state::DeviceSnapshot, listen_label: &str) -> String {
     match dev.sessions.len() {
         0 => format!("未连接 · {listen_label}"),
@@ -4004,5 +4062,68 @@ mod tests {
             format_device_summary(&two, "192.168.1.100:7801"),
             "已连接 2 台 · iPad 录音中"
         );
+    }
+
+    #[test]
+    fn top_status_and_mini_tooltip_reflect_relay_mode() {
+        use crate::state::{ConnectionId, DeviceSession, DeviceSnapshot};
+        assert_eq!(
+            format_top_status_text(true, false, 1, "未选模型", "空闲", false),
+            "●接收就绪 · 端侧直输（本地模型未启）"
+        );
+        assert_eq!(
+            format_top_status_text(false, false, 0, "未选模型", "", false),
+            "○停止 · 未选模型"
+        );
+        assert_eq!(
+            format_top_status_text(true, true, 1, "large-v3", "空闲", false),
+            "●就绪 · 空闲 · large-v3"
+        );
+
+        let now = Instant::now();
+        let one = DeviceSnapshot {
+            sessions: vec![DeviceSession {
+                connection_id: ConnectionId(1),
+                device_id: "ios-1".into(),
+                device_name: "iPhone 15".into(),
+                device_type: "ios".into(),
+                platform: "ios17".into(),
+                trigger_mode: "hold".into(),
+                capabilities: Vec::new(),
+                transport: "tcp".into(),
+                remote: "192.168.1.102".into(),
+                connected_at: now,
+                last_seen: now,
+                handshaked: true,
+                recording: false,
+                detail: String::new(),
+                utterances: 0,
+            }],
+            active: 1,
+            recording: 0,
+        };
+        let tip = format_mini_tooltip(
+            true,
+            false,
+            &one,
+            "空闲",
+            "192.168.1.100:7801 / HTTP 7802",
+            "未选模型",
+            "",
+        );
+        assert!(tip.contains("已连接 iPhone 15 · 本地模型已停，支持端侧语音/文本/按键/传图"));
+
+        let empty = DeviceSnapshot::default();
+        let wait_tip = format_mini_tooltip(
+            true,
+            false,
+            &empty,
+            "空闲",
+            "192.168.1.100:7801 / HTTP 7802",
+            "未选模型",
+            "",
+        );
+        assert!(wait_tip.contains("未连接 · 本地模型已停"));
+        assert!(wait_tip.contains("7801 / HTTP 7802"));
     }
 }

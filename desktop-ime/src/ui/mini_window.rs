@@ -63,19 +63,47 @@ const DEFAULT_MARGIN: i32 = 24;
 const SNAP_THRESHOLD: i32 = 14;
 const SNAP_MARGIN: i32 = 8;
 const DELIVERED_DURATION: Duration = Duration::from_millis(1500);
+const DELIVERED_RING_DURATION: Duration = Duration::from_millis(600);
+const KEY_PULSE_DURATION: Duration = Duration::from_millis(220);
 const ERROR_DURATION: Duration = Duration::from_millis(2000);
-const ANIM_TICK_FAST_MS: u32 = 55;
-const ANIM_TICK_BREATH_MS: u32 = 90;
+const ANIM_TICK_FAST_MS: u32 = 33;
 const MENU_WATCH_MS: u32 = 75;
+
+/// Steady-state connection/engine presentation shown when no transient
+/// animation, recording, or recognition is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniSteady {
+    /// Network listener is not running / stopped.
+    Stopped,
+    /// Network listener is active, waiting for a device to connect.
+    Waiting,
+    /// Network listener is active with >= 1 device connected, local ASR stopped.
+    ReadyRelay,
+    /// Network listener is active with >= 1 device connected and local ASR ready.
+    ReadyFull,
+}
+
+impl From<MiniSteady> for MiniStatus {
+    fn from(value: MiniSteady) -> Self {
+        match value {
+            MiniSteady::Stopped => MiniStatus::Stopped,
+            MiniSteady::Waiting => MiniStatus::Waiting,
+            MiniSteady::ReadyRelay => MiniStatus::ReadyRelay,
+            MiniSteady::ReadyFull => MiniStatus::ReadyFull,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MiniStatus {
     Stopped,
-    Disconnected,
-    Idle,
-    Recording { level: f32 },
+    Waiting,
+    ReadyRelay,
+    ReadyFull,
+    KeyPulse { base: MiniSteady },
+    Delivered { preview: String, base: MiniSteady },
     Processing,
-    Delivered { preview: String },
+    Recording { level: f32 },
     Error { message: String },
 }
 
@@ -83,6 +111,7 @@ pub struct MiniUpdateInput<'a> {
     pub enabled: bool,
     pub mode: MiniWindowMode,
     pub opacity: u8,
+    pub net_listening: bool,
     pub engine_running: bool,
     pub device_count: usize,
     pub recording: bool,
@@ -94,9 +123,200 @@ pub struct MiniUpdateInput<'a> {
     pub event_short: &'a str,
     pub event_preview: &'a str,
     pub event_flash_ms: u64,
+    pub key_pulse_seq: u64,
+    pub key_pulse_at: Option<Instant>,
     pub auto_inject: bool,
     pub auto_enter: bool,
     pub tooltip: &'a str,
+}
+
+/// Pure, Win32-free state machine enforcing strict rendering priority:
+/// `Error` > `Recording` > `Processing` > `Delivered` > `KeyPulse` > steady.
+#[derive(Debug, Clone)]
+pub struct MiniStateMachine {
+    pub base_status: MiniSteady,
+    pub status: MiniStatus,
+    recording: Option<f32>,
+    processing: bool,
+    error_until: Option<(Instant, String)>,
+    delivered_start: Option<Instant>,
+    delivered_dur: Duration,
+    delivered_until: Option<(Instant, String)>,
+    key_pulse_start: Option<Instant>,
+    key_pulse_until: Option<Instant>,
+    last_event_seq: u64,
+    last_key_pulse_seq: u64,
+}
+
+impl Default for MiniStateMachine {
+    fn default() -> Self {
+        Self {
+            base_status: MiniSteady::Stopped,
+            status: MiniStatus::Stopped,
+            recording: None,
+            processing: false,
+            error_until: None,
+            delivered_start: None,
+            delivered_dur: DELIVERED_DURATION,
+            delivered_until: None,
+            key_pulse_start: None,
+            key_pulse_until: None,
+            last_event_seq: 0,
+            last_key_pulse_seq: 0,
+        }
+    }
+}
+
+impl MiniStateMachine {
+    pub fn update_at(&mut self, input: &MiniUpdateInput<'_>, now: Instant) {
+        self.base_status = if !input.net_listening {
+            MiniSteady::Stopped
+        } else if input.device_count == 0 {
+            MiniSteady::Waiting
+        } else if input.engine_running {
+            MiniSteady::ReadyFull
+        } else {
+            MiniSteady::ReadyRelay
+        };
+
+        self.recording = if input.recording || input.phase == "录音中" {
+            Some(input.level.clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        self.processing = input.phase == "推理中";
+
+        if input.event_seq > self.last_event_seq {
+            self.last_event_seq = input.event_seq;
+            if input.event_is_error {
+                self.error_until = Some((now + ERROR_DURATION, short_mini_error(input.event_short)));
+            } else if input.event_ok {
+                let preview = if input.event_preview.trim().is_empty() {
+                    "已上屏".to_string()
+                } else {
+                    format_delivered_preview(input.event_preview)
+                };
+                let dur = if input.event_flash_ms > 0 {
+                    Duration::from_millis(input.event_flash_ms)
+                } else {
+                    DELIVERED_DURATION
+                };
+                self.delivered_start = Some(now);
+                self.delivered_dur = dur;
+                self.delivered_until = Some((now + dur, preview));
+            }
+        }
+
+        if input.key_pulse_seq > self.last_key_pulse_seq {
+            self.last_key_pulse_seq = input.key_pulse_seq;
+            let start = input.key_pulse_at.filter(|&t| t <= now).unwrap_or(now);
+            let until = start + KEY_PULSE_DURATION;
+            if now < until {
+                self.key_pulse_start = Some(start);
+                self.key_pulse_until = Some(until);
+            }
+        }
+
+        self.refresh_at(now);
+    }
+
+    pub fn refresh_at(&mut self, now: Instant) {
+        if self.error_until.as_ref().is_some_and(|(until, _)| now >= *until) {
+            self.error_until = None;
+        }
+        if self
+            .delivered_until
+            .as_ref()
+            .is_some_and(|(until, _)| now >= *until)
+        {
+            self.delivered_until = None;
+            self.delivered_start = None;
+        }
+        if self.key_pulse_until.is_some_and(|until| now >= until) {
+            self.key_pulse_until = None;
+            self.key_pulse_start = None;
+        }
+
+        self.status = if let Some((_, msg)) = &self.error_until {
+            MiniStatus::Error {
+                message: msg.clone(),
+            }
+        } else if let Some(level) = self.recording {
+            MiniStatus::Recording { level }
+        } else if self.processing {
+            MiniStatus::Processing
+        } else if let Some((_, preview)) = &self.delivered_until {
+            MiniStatus::Delivered {
+                preview: preview.clone(),
+                base: self.base_status,
+            }
+        } else if self.key_pulse_until.is_some() {
+            MiniStatus::KeyPulse {
+                base: self.base_status,
+            }
+        } else {
+            self.base_status.into()
+        };
+    }
+
+    /// Returns the animation timer interval in ms, or `0` when the window is
+    /// hidden or resting in a steady state (zero idle animation CPU).
+    pub fn desired_timer_ms(&self, visible: bool) -> u32 {
+        if !visible {
+            return 0;
+        }
+        match self.status {
+            MiniStatus::Recording { .. }
+            | MiniStatus::Processing
+            | MiniStatus::Delivered { .. }
+            | MiniStatus::KeyPulse { .. }
+            | MiniStatus::Error { .. } => ANIM_TICK_FAST_MS,
+            MiniStatus::ReadyFull
+            | MiniStatus::ReadyRelay
+            | MiniStatus::Waiting
+            | MiniStatus::Stopped => 0,
+        }
+    }
+
+    fn anim_snapshot(&self, elapsed: f32, now: Instant) -> RenderAnim {
+        let delivered_ring_p = self
+            .delivered_start
+            .map(|start| {
+                (now.saturating_duration_since(start).as_secs_f32()
+                    / DELIVERED_RING_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0)
+            })
+            .unwrap_or(1.0);
+        let delivered_flash_p = self
+            .delivered_start
+            .map(|start| {
+                let total = self.delivered_dur.as_secs_f32().max(0.001);
+                (now.saturating_duration_since(start).as_secs_f32() / total).clamp(0.0, 1.0)
+            })
+            .unwrap_or(1.0);
+        let key_pulse_p = self
+            .key_pulse_start
+            .map(|start| {
+                (now.saturating_duration_since(start).as_secs_f32()
+                    / KEY_PULSE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0)
+            })
+            .unwrap_or(1.0);
+        RenderAnim {
+            elapsed,
+            delivered_ring_p,
+            delivered_flash_p,
+            key_pulse_p,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RenderAnim {
+    elapsed: f32,
+    delivered_ring_p: f32,
+    delivered_flash_p: f32,
+    key_pulse_p: f32,
 }
 
 /// Owned 32-bit top-down premultiplied ARGB DIB section. Guarantees reverse-order
@@ -198,11 +418,8 @@ struct MiniInner {
     visible: bool,
     auto_inject: bool,
     auto_enter: bool,
-    status: MiniStatus,
-    base_status: MiniStatus,
-    flash_until: Option<Instant>,
+    sm: MiniStateMachine,
     started_at: Instant,
-    last_event_seq: u64,
     anim_interval_ms: u32,
     menu_open: bool,
 
@@ -276,28 +493,11 @@ impl MiniInner {
     }
 
     fn refresh_effective_status(&mut self) {
-        let now = Instant::now();
-        if let Some(until) = self.flash_until {
-            if now >= until {
-                self.flash_until = None;
-                self.status = self.base_status.clone();
-            }
-        } else {
-            self.status = self.base_status.clone();
-        }
+        self.sm.refresh_at(Instant::now());
     }
 
     fn sync_anim_timer(&mut self) {
-        let wanted = if !self.visible {
-            0
-        } else {
-            match self.status {
-                MiniStatus::Recording { .. } | MiniStatus::Processing => ANIM_TICK_FAST_MS,
-                MiniStatus::Stopped | MiniStatus::Disconnected => ANIM_TICK_BREATH_MS,
-                MiniStatus::Delivered { .. } | MiniStatus::Error { .. } => ANIM_TICK_FAST_MS,
-                MiniStatus::Idle => 0,
-            }
-        };
+        let wanted = self.sm.desired_timer_ms(self.visible);
         if wanted == self.anim_interval_ms {
             return;
         }
@@ -320,8 +520,10 @@ impl MiniInner {
         if !self.ensure_surfaces(w, h) {
             return;
         }
+        let now = Instant::now();
         let elapsed = self.started_at.elapsed().as_secs_f32();
-        let status = self.status.clone();
+        let anim = self.sm.anim_snapshot(elapsed, now);
+        let status = self.sm.status.clone();
         let dpi = self.dpi;
         let mode = self.mode;
         let opacity = self.opacity;
@@ -336,10 +538,10 @@ impl MiniInner {
         surface.clear();
         match mode {
             MiniWindowMode::Pill => {
-                render_pill(surface, text_surface, font, dpi, &status, elapsed);
+                render_pill(surface, text_surface, font, dpi, &status, anim);
             }
             MiniWindowMode::Ball => {
-                render_ball(surface, dpi, &status, elapsed);
+                render_ball(surface, dpi, &status, anim);
             }
         }
 
@@ -594,11 +796,8 @@ impl MiniWindow {
             visible: false,
             auto_inject: true,
             auto_enter: false,
-            status: MiniStatus::Stopped,
-            base_status: MiniStatus::Stopped,
-            flash_until: None,
+            sm: MiniStateMachine::default(),
             started_at: Instant::now(),
-            last_event_seq: 0,
             anim_interval_ms: 0,
             menu_open: false,
             surface: None,
@@ -645,51 +844,7 @@ impl MiniWindow {
             st.post_pos(cx, cy);
         }
 
-        st.base_status = if input.recording || input.phase == "录音中" {
-            MiniStatus::Recording {
-                level: input.level.clamp(0.0, 1.0),
-            }
-        } else if input.phase == "推理中" {
-            MiniStatus::Processing
-        } else if !input.engine_running {
-            MiniStatus::Stopped
-        } else if input.device_count == 0 {
-            MiniStatus::Disconnected
-        } else {
-            MiniStatus::Idle
-        };
-
-        let active_audio = matches!(
-            st.base_status,
-            MiniStatus::Recording { .. } | MiniStatus::Processing
-        );
-        if active_audio {
-            st.flash_until = None;
-            st.last_event_seq = input.event_seq;
-        } else if input.event_seq > st.last_event_seq {
-            st.last_event_seq = input.event_seq;
-            if input.event_is_error {
-                st.status = MiniStatus::Error {
-                    message: short_mini_error(input.event_short),
-                };
-                st.flash_until = Some(Instant::now() + ERROR_DURATION);
-            } else if input.event_ok {
-                let preview = if input.event_preview.trim().is_empty() {
-                    "已上屏".to_string()
-                } else {
-                    format_delivered_preview(input.event_preview)
-                };
-                let dur = if input.event_flash_ms > 0 {
-                    Duration::from_millis(input.event_flash_ms)
-                } else {
-                    DELIVERED_DURATION
-                };
-                st.status = MiniStatus::Delivered { preview };
-                st.flash_until = Some(Instant::now() + dur);
-            }
-        }
-
-        st.refresh_effective_status();
+        st.sm.update_at(&input, Instant::now());
         st.update_tooltip(input.tooltip);
 
         if input.enabled {
@@ -1210,6 +1365,29 @@ impl PaintBuf<'_> {
         }
     }
 
+    fn draw_ring(&mut self, cx: f32, cy: f32, r: f32, half_w: f32, rgb: Rgb, alpha: f32) {
+        if alpha <= 0.004 || r <= 0.5 || half_w <= 0.05 {
+            return;
+        }
+        let min_x = (cx - r - half_w - 1.5).floor().max(0.0) as i32;
+        let max_x = (cx + r + half_w + 1.5).ceil().min(self.w as f32) as i32;
+        let min_y = (cy - r - half_w - 1.5).floor().max(0.0) as i32;
+        let max_y = (cy + r + half_w + 1.5).ceil().min(self.h as f32) as i32;
+        for y in min_y..max_y {
+            let dy = y as f32 + 0.5 - cy;
+            for x in min_x..max_x {
+                let dx = x as f32 + 0.5 - cx;
+                let d = ((dx * dx + dy * dy).sqrt() - r).abs() - half_w;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let idx = (y * self.w + x) as usize;
+                    self.pixels[idx] =
+                        blend_over(self.pixels[idx], rgb.0, rgb.1, rgb.2, alpha * cov);
+                }
+            }
+        }
+    }
+
     fn draw_stroke_seg(
         &mut self,
         p0: (f32, f32),
@@ -1378,16 +1556,29 @@ fn composite_text(
 
 fn palette(status: &MiniStatus) -> Palette {
     match status {
-        MiniStatus::Stopped | MiniStatus::Disconnected => Palette {
+        MiniStatus::Stopped => Palette {
             bg: (0.11, 0.12, 0.15),
             border: (0.32, 0.35, 0.41),
             accent: (0.56, 0.60, 0.67),
         },
-        MiniStatus::Idle => Palette {
-            bg: (0.10, 0.12, 0.14),
-            border: (0.24, 0.56, 0.36),
-            accent: (0.23, 0.80, 0.45),
+        MiniStatus::Waiting => Palette {
+            bg: (0.11, 0.13, 0.16),
+            border: (0.40, 0.45, 0.52),
+            accent: (0.64, 0.69, 0.76),
         },
+        MiniStatus::ReadyRelay => Palette {
+            // Cyan-blue #0EA5E9: network listening & device online (local ASR off).
+            bg: (0.08, 0.13, 0.17),
+            border: (0.14, 0.58, 0.80),
+            accent: (0.055, 0.647, 0.914),
+        },
+        MiniStatus::ReadyFull => Palette {
+            // Emerald #22C55E: full ready (local ASR + device online).
+            bg: (0.09, 0.13, 0.11),
+            border: (0.18, 0.62, 0.36),
+            accent: (0.133, 0.773, 0.369),
+        },
+        MiniStatus::KeyPulse { base } => palette(&MiniStatus::from(*base)),
         MiniStatus::Recording { .. } => Palette {
             bg: (0.17, 0.09, 0.10),
             border: (0.84, 0.28, 0.28),
@@ -1400,8 +1591,8 @@ fn palette(status: &MiniStatus) -> Palette {
         },
         MiniStatus::Delivered { .. } => Palette {
             bg: (0.08, 0.18, 0.12),
-            border: (0.28, 0.82, 0.48),
-            accent: (0.36, 0.90, 0.54),
+            border: (0.20, 0.85, 0.46),
+            accent: (0.133, 0.773, 0.369),
         },
         MiniStatus::Error { .. } => Palette {
             bg: (0.62, 0.14, 0.14),
@@ -1411,14 +1602,24 @@ fn palette(status: &MiniStatus) -> Palette {
     }
 }
 
+fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let k = t.clamp(0.0, 1.0);
+    (
+        a.0 + (b.0 - a.0) * k,
+        a.1 + (b.1 - a.1) * k,
+        a.2 + (b.2 - a.2) * k,
+    )
+}
+
 fn render_pill(
     surface: &mut DibSurface,
     text_surface: &mut DibSurface,
     font: HFONT,
     dpi: u32,
     status: &MiniStatus,
-    elapsed: f32,
+    anim: RenderAnim,
 ) {
+    let elapsed = anim.elapsed;
     let w = surface.width;
     let h = surface.height;
     let s = dpi as f32 / 96.0;
@@ -1428,7 +1629,25 @@ fn render_pill(
     let hw = (w as f32 * 0.5 - pad).max(4.0);
     let hh = (h as f32 * 0.5 - pad).max(4.0);
     let r = hh;
-    let border_w = (1.1 * s).max(1.0);
+    let is_key_pulse = matches!(status, MiniStatus::KeyPulse { .. });
+    let is_delivered = matches!(status, MiniStatus::Delivered { .. });
+    let pulse_ease = if is_key_pulse {
+        (1.0 - anim.key_pulse_p).powi(2)
+    } else {
+        0.0
+    };
+    let delivered_fade = if is_delivered {
+        (1.0 - anim.delivered_flash_p * 0.45).clamp(0.35, 1.0)
+    } else {
+        0.0
+    };
+    let border_w = if is_key_pulse {
+        (1.1 + 0.65 * pulse_ease) * s
+    } else if is_delivered {
+        (1.35 * s).max(1.1)
+    } else {
+        (1.1 * s).max(1.0)
+    };
 
     let pal = palette(status);
     let (bg, border, accent) = (pal.bg, pal.border, pal.accent);
@@ -1457,18 +1676,30 @@ fn render_pill(
                     0.92
                 };
                 out = blend_over(out, bg.0, bg.1, bg.2, bg_alpha * fill_cov);
-                // Crisp subtle border around the inner rim.
+                // Soft cyan/white flash wash inside pill on KeyPulse.
+                if is_key_pulse && pulse_ease > 0.01 {
+                    let wash = (0.14 * pulse_ease) * fill_cov;
+                    out = blend_over(out, 0.55, 0.88, 1.0, wash);
+                }
+                // Crisp border around the inner rim (bright green gradient on Delivered,
+                // cyan/white pulse on KeyPulse).
                 if d > -border_w - 0.8 {
                     let b_cov = fill_cov * ((d + border_w + 0.6).clamp(0.0, 1.0));
-                    let b_alpha = if matches!(
-                        status,
-                        MiniStatus::Recording { .. } | MiniStatus::Delivered { .. }
-                    ) {
-                        0.85
+                    let (b_rgb, b_alpha) = if is_delivered {
+                        let grad_t = (x as f32 / w.max(1) as f32).clamp(0.0, 1.0);
+                        let g_rgb = lerp_rgb((0.18, 0.90, 0.48), (0.58, 1.0, 0.72), grad_t);
+                        (g_rgb, 0.92 * delivered_fade)
+                    } else if is_key_pulse {
+                        let k_rgb = lerp_rgb(border, (0.72, 0.95, 1.0), 0.75 * pulse_ease);
+                        (k_rgb, (0.58 + 0.40 * pulse_ease).min(0.98))
+                    } else if matches!(status, MiniStatus::Recording { .. }) {
+                        (border, 0.85)
+                    } else if matches!(status, MiniStatus::ReadyRelay | MiniStatus::ReadyFull) {
+                        (border, 0.72)
                     } else {
-                        0.55
+                        (border, 0.55)
                     };
-                    out = blend_over(out, border.0, border.1, border.2, b_alpha * b_cov);
+                    out = blend_over(out, b_rgb.0, b_rgb.1, b_rgb.2, b_alpha * b_cov);
                 }
             }
             pixels[row + x as usize] = out;
@@ -1477,21 +1708,34 @@ fn render_pill(
 
     let mut pb = PaintBuf { pixels, w, h };
 
+    // Resolve visual steady state so KeyPulse preserves the exact dot & label.
+    let dot_status = match status {
+        MiniStatus::KeyPulse { base } => MiniStatus::from(*base),
+        other => other.clone(),
+    };
+
     // Status dot on the left.
     let dot_x = pad + 13.0 * s;
     let dot_r = 4.0 * s;
-    let show_dot = !matches!(status, MiniStatus::Error { .. });
+    let show_dot = !matches!(dot_status, MiniStatus::Error { .. });
     if show_dot {
-        match status {
-            MiniStatus::Stopped | MiniStatus::Disconnected => {
-                let pulse = 0.5 + 0.5 * (elapsed * 2.2).sin();
-                pb.fill_circle(
-                    dot_x,
-                    cy,
-                    dot_r * (0.9 + 0.1 * pulse),
-                    accent,
-                    0.55 + 0.35 * pulse,
-                );
+        match &dot_status {
+            MiniStatus::Stopped => {
+                pb.fill_circle(dot_x, cy, dot_r, accent, 0.70);
+            }
+            MiniStatus::Waiting => {
+                pb.fill_circle(dot_x, cy, dot_r + 1.5 * s, accent, 0.14);
+                pb.fill_circle(dot_x, cy, dot_r, accent, 0.88);
+            }
+            MiniStatus::ReadyRelay | MiniStatus::ReadyFull => {
+                let halo_a = if is_key_pulse {
+                    0.22 + 0.28 * pulse_ease
+                } else {
+                    0.22
+                };
+                let halo_r = dot_r + (2.0 + 1.8 * pulse_ease) * s;
+                pb.fill_circle(dot_x, cy, halo_r, accent, halo_a);
+                pb.fill_circle(dot_x, cy, dot_r, accent, 1.0);
             }
             MiniStatus::Recording { level } => {
                 let pulse = 0.5 + 0.5 * (elapsed * 8.0).sin();
@@ -1500,25 +1744,28 @@ fn render_pill(
                 pb.fill_circle(dot_x, cy, dot_r, accent, 1.0);
             }
             MiniStatus::Delivered { .. } => {
-                pb.fill_circle(dot_x, cy, dot_r + 2.5 * s, accent, 0.26);
-                pb.fill_circle(dot_x, cy, dot_r, accent, 1.0);
+                let pulse = 0.5 + 0.5 * (elapsed * 9.0).sin();
+                pb.fill_circle(
+                    dot_x,
+                    cy,
+                    dot_r + (2.2 + 2.0 * pulse) * s,
+                    (0.32, 0.96, 0.56),
+                    (0.24 + 0.26 * pulse) * delivered_fade,
+                );
+                pb.fill_circle(dot_x, cy, dot_r, (0.36, 0.96, 0.58), 1.0);
             }
             MiniStatus::Processing => {
                 let pulse = 0.5 + 0.5 * (elapsed * 6.0).sin();
                 pb.fill_circle(dot_x, cy, dot_r + 2.0 * s, accent, 0.22 + 0.18 * pulse);
                 pb.fill_circle(dot_x, cy, dot_r, accent, 0.95);
             }
-            MiniStatus::Idle => {
-                pb.fill_circle(dot_x, cy, dot_r + 2.0 * s, accent, 0.20);
-                pb.fill_circle(dot_x, cy, dot_r, accent, 1.0);
-            }
-            MiniStatus::Error { .. } => {}
+            MiniStatus::KeyPulse { .. } | MiniStatus::Error { .. } => {}
         }
     }
 
     // Right-side indicator (live waveform during recording, flowing dots during ASR).
     let mut text_right = w - scale(10, dpi);
-    match status {
+    match &dot_status {
         MiniStatus::Recording { level } => {
             let bars = 5;
             let bar_w = 2.6 * s;
@@ -1561,23 +1808,31 @@ fn render_pill(
         _ => {}
     }
 
-    let (label, text_rgb) = match status {
-        MiniStatus::Stopped => ("已停止", (0.80, 0.83, 0.87)),
-        MiniStatus::Disconnected => ("未连接", (0.80, 0.83, 0.87)),
-        MiniStatus::Idle => ("待命", (0.93, 0.96, 0.95)),
+    let (label, text_rgb) = match &dot_status {
+        MiniStatus::Stopped => ("已停止", (0.76, 0.79, 0.84)),
+        MiniStatus::Waiting => ("未连接", (0.86, 0.89, 0.93)),
+        MiniStatus::ReadyRelay => ("接收就绪", (0.88, 0.96, 1.0)),
+        MiniStatus::ReadyFull => ("待命", (0.93, 0.98, 0.95)),
         MiniStatus::Recording { .. } => ("接收中", (1.0, 0.92, 0.92)),
         MiniStatus::Processing => ("识别中…", (1.0, 0.91, 0.72)),
-        MiniStatus::Delivered { preview } => {
-            return {
-                let msg = format!("✓ {preview}");
-                let trc = RECT {
-                    left: (dot_x + 9.0 * s) as i32,
-                    top: 0,
-                    right: w - scale(9, dpi),
-                    bottom: h,
-                };
-                composite_text(surface, text_surface, font, &msg, trc, (0.86, 1.0, 0.90), 1.0);
+        MiniStatus::Delivered { preview, .. } => {
+            let msg = format!("✓ {preview}");
+            let trc = RECT {
+                left: (dot_x + 9.0 * s) as i32,
+                top: 0,
+                right: w - scale(9, dpi),
+                bottom: h,
             };
+            composite_text(
+                surface,
+                text_surface,
+                font,
+                &msg,
+                trc,
+                (0.86, 1.0, 0.90),
+                1.0,
+            );
+            return;
         }
         MiniStatus::Error { message } => {
             let trc = RECT {
@@ -1586,9 +1841,18 @@ fn render_pill(
                 right: w - scale(12, dpi),
                 bottom: h,
             };
-            composite_text(surface, text_surface, font, message, trc, (1.0, 0.96, 0.95), 1.0);
+            composite_text(
+                surface,
+                text_surface,
+                font,
+                message,
+                trc,
+                (1.0, 0.96, 0.95),
+                1.0,
+            );
             return;
         }
+        MiniStatus::KeyPulse { .. } => return,
     };
 
     let trc = RECT {
@@ -1600,7 +1864,8 @@ fn render_pill(
     composite_text(surface, text_surface, font, label, trc, text_rgb, 0.98);
 }
 
-fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, elapsed: f32) {
+fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, anim: RenderAnim) {
+    let elapsed = anim.elapsed;
     let w = surface.width;
     let h = surface.height;
     let s = dpi as f32 / 96.0;
@@ -1610,6 +1875,18 @@ fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, elapsed:
     let border_w = (2.0 * s).max(1.4);
     let pal = palette(status);
     let (bg, border, accent) = (pal.bg, pal.border, pal.accent);
+    let is_key_pulse = matches!(status, MiniStatus::KeyPulse { .. });
+    let is_delivered = matches!(status, MiniStatus::Delivered { .. });
+    let pulse_ease = if is_key_pulse {
+        (1.0 - anim.key_pulse_p).powi(2)
+    } else {
+        0.0
+    };
+    let delivered_fade = if is_delivered {
+        (1.0 - anim.delivered_flash_p * 0.40).clamp(0.45, 1.0)
+    } else {
+        0.0
+    };
 
     let pixels = surface.pixels_mut();
     for y in 0..h {
@@ -1646,14 +1923,24 @@ fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, elapsed:
                 }
                 if d > -border_w - 0.8 {
                     let b_cov = fill_cov * (d + border_w + 0.6).clamp(0.0, 1.0);
-                    let pulse = match status {
-                        MiniStatus::Recording { .. } => 0.78 + 0.22 * (elapsed * 8.0).sin().abs(),
-                        MiniStatus::Stopped | MiniStatus::Disconnected => {
-                            0.58 + 0.28 * (elapsed * 2.2).sin()
+                    let (b_rgb, b_alpha) = match status {
+                        MiniStatus::Recording { .. } => {
+                            (border, 0.78 + 0.22 * (elapsed * 8.0).sin().abs())
                         }
-                        _ => 0.94,
+                        MiniStatus::Stopped => (border, 0.62),
+                        MiniStatus::Waiting => (border, 0.74),
+                        MiniStatus::ReadyRelay => (border, 0.92),
+                        MiniStatus::ReadyFull => (border, 0.96),
+                        MiniStatus::Delivered { .. } => {
+                            ((0.28, 0.94, 0.54), 0.96 * delivered_fade)
+                        }
+                        MiniStatus::KeyPulse { .. } => (
+                            lerp_rgb(border, (0.76, 0.96, 1.0), 0.80 * pulse_ease),
+                            (0.84 + 0.16 * pulse_ease).min(1.0),
+                        ),
+                        _ => (border, 0.94),
                     };
-                    out = blend_over(out, border.0, border.1, border.2, pulse * b_cov);
+                    out = blend_over(out, b_rgb.0, b_rgb.1, b_rgb.2, b_alpha * b_cov);
                 }
                 // Subtle top inner specular crescent for spherical clarity.
                 if d < -border_w - 0.5 && dy < -r * 0.18 {
@@ -1667,20 +1954,31 @@ fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, elapsed:
 
     let mut pb = PaintBuf { pixels, w, h };
 
-    match status {
-        MiniStatus::Stopped | MiniStatus::Disconnected => {
-            let pulse = 0.5 + 0.5 * (elapsed * 2.2).sin();
-            pb.draw_mic_icon(cx, cy + 0.4 * s, s * 0.98, accent, 0.68 + 0.22 * pulse);
-            pb.fill_circle(
-                cx + 9.2 * s,
-                cy + 8.6 * s,
-                2.5 * s,
-                accent,
-                0.70 + 0.25 * pulse,
-            );
+    let icon_status = match status {
+        MiniStatus::KeyPulse { base } => MiniStatus::from(*base),
+        other => other.clone(),
+    };
+
+    match &icon_status {
+        MiniStatus::Stopped => {
+            pb.draw_mic_icon(cx, cy + 0.4 * s, s * 0.98, accent, 0.68);
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 3.2 * s, bg, 1.0);
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 2.4 * s, accent, 0.75);
         }
-        MiniStatus::Idle => {
-            pb.fill_circle(cx, cy, 11.8 * s, accent, 0.14);
+        MiniStatus::Waiting => {
+            pb.draw_mic_icon(cx, cy + 0.4 * s, s * 0.98, (0.82, 0.86, 0.91), 0.88);
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 3.2 * s, bg, 1.0);
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 2.4 * s, accent, 0.92);
+        }
+        MiniStatus::ReadyRelay => {
+            // Soft cyan halo + bright white/light-cyan mic + #0EA5E9 dot.
+            pb.fill_circle(cx, cy, 12.2 * s, accent, 0.16);
+            pb.draw_mic_icon(cx, cy + 0.2 * s, s * 1.02, (0.90, 0.97, 1.0), 0.98);
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 3.3 * s, bg, 1.0);
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 2.4 * s, accent, 1.0);
+        }
+        MiniStatus::ReadyFull => {
+            pb.fill_circle(cx, cy, 12.0 * s, accent, 0.15);
             pb.draw_mic_icon(cx, cy + 0.2 * s, s * 1.02, (0.92, 1.0, 0.95), 0.98);
             // Crisp emerald ready dot at bottom-right shoulder.
             pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 3.3 * s, bg, 1.0);
@@ -1717,6 +2015,15 @@ fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, elapsed:
             }
         }
         MiniStatus::Delivered { .. } => {
+            // Outward expanding bright-green pulse ring decaying over ~600ms.
+            let ring_p = anim.delivered_ring_p;
+            if ring_p < 1.0 {
+                let eased = 1.0 - (1.0 - ring_p).powi(3);
+                let ring_r = r * (0.34 + 0.64 * eased);
+                let ring_hw = (2.1 - 0.9 * ring_p) * s;
+                let ring_alpha = 0.88 * (1.0 - ring_p).powf(1.35);
+                pb.draw_ring(cx, cy, ring_r, ring_hw, (0.32, 0.98, 0.58), ring_alpha);
+            }
             // Crisp vector checkmark.
             let ax = cx - 7.5 * s;
             let ay = cy + 0.2 * s;
@@ -1735,15 +2042,35 @@ fn render_ball(surface: &mut DibSurface, dpi: u32, status: &MiniStatus, elapsed:
                     if cov > 0.0 {
                         let idx = (y * w + x) as usize;
                         pb.pixels[idx] =
-                            blend_over(pb.pixels[idx], accent.0, accent.1, accent.2, cov);
+                            blend_over(pb.pixels[idx], 0.36, 0.96, 0.58, cov);
                     }
                 }
             }
+            // Glowing green shoulder status dot during flash.
+            pb.fill_circle(cx + 9.2 * s, cy + 8.6 * s, 3.3 * s, bg, 1.0);
+            pb.fill_circle(
+                cx + 9.2 * s,
+                cy + 8.6 * s,
+                2.5 * s,
+                (0.32, 0.98, 0.58),
+                delivered_fade,
+            );
         }
         MiniStatus::Error { .. } => {
             pb.fill_round_bar(cx, cy - 3.2 * s, 3.0 * s, 10.5 * s, accent, 0.98);
             pb.fill_circle(cx, cy + 6.2 * s, 1.8 * s, accent, 0.98);
         }
+        MiniStatus::KeyPulse { .. } => {}
+    }
+
+    // Overlay lightweight 220ms outward ripple ring on remote KEY_ACTION.
+    if is_key_pulse && anim.key_pulse_p < 1.0 {
+        let p = anim.key_pulse_p;
+        let eased = 1.0 - (1.0 - p).powi(2);
+        let ring_r = r * (0.56 + 0.42 * eased);
+        let ring_hw = (1.7 - 0.6 * p) * s;
+        let ring_alpha = 0.85 * (1.0 - p).powf(1.5);
+        pb.draw_ring(cx, cy, ring_r, ring_hw, (0.62, 0.92, 1.0), ring_alpha);
     }
 }
 
@@ -1802,5 +2129,220 @@ mod tests {
         assert_eq!(window_size(MiniWindowMode::Ball, 96), (44, 44));
         assert_eq!(window_size(MiniWindowMode::Pill, 144), (246, 51));
         assert_eq!(window_size(MiniWindowMode::Ball, 144), (66, 66));
+    }
+
+    fn base_input() -> MiniUpdateInput<'static> {
+        MiniUpdateInput {
+            enabled: true,
+            mode: MiniWindowMode::Pill,
+            opacity: 235,
+            net_listening: true,
+            engine_running: false,
+            device_count: 1,
+            recording: false,
+            phase: "空闲",
+            level: 0.0,
+            event_seq: 0,
+            event_ok: false,
+            event_is_error: false,
+            event_short: "",
+            event_preview: "",
+            event_flash_ms: 0,
+            key_pulse_seq: 0,
+            key_pulse_at: None,
+            auto_inject: true,
+            auto_enter: false,
+            tooltip: "",
+        }
+    }
+
+    #[test]
+    fn steady_states_distinguish_stopped_waiting_relay_and_full() {
+        let now = Instant::now();
+        let mut sm = MiniStateMachine::default();
+
+        let mut input = base_input();
+        input.net_listening = false;
+        input.device_count = 0;
+        input.engine_running = false;
+        sm.update_at(&input, now);
+        assert_eq!(sm.status, MiniStatus::Stopped);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+
+        input.net_listening = true;
+        input.device_count = 0;
+        sm.update_at(&input, now);
+        assert_eq!(sm.status, MiniStatus::Waiting);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+
+        input.device_count = 1;
+        input.engine_running = false;
+        sm.update_at(&input, now);
+        assert_eq!(sm.status, MiniStatus::ReadyRelay);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+
+        input.engine_running = true;
+        sm.update_at(&input, now);
+        assert_eq!(sm.status, MiniStatus::ReadyFull);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+    }
+
+    #[test]
+    fn relay_mode_triggers_text_image_and_key_transients_and_returns() {
+        let t0 = Instant::now();
+        let mut sm = MiniStateMachine::default();
+
+        // 1) TEXT_ACTION in ReadyRelay (engine_running = false).
+        let mut input = base_input();
+        input.event_seq = 1;
+        input.event_ok = true;
+        input.event_preview = "你好世界一二三四五";
+        sm.update_at(&input, t0);
+        assert_eq!(
+            sm.status,
+            MiniStatus::Delivered {
+                preview: "你好世界一二三四…".into(),
+                base: MiniSteady::ReadyRelay,
+            }
+        );
+        assert!(sm.desired_timer_ms(true) > 0);
+        let anim_mid = sm.anim_snapshot(0.3, t0 + Duration::from_millis(300));
+        assert!(anim_mid.delivered_ring_p > 0.4 && anim_mid.delivered_ring_p < 0.6);
+
+        // Ring finishes at 600ms, Delivered flash persists until 1500ms.
+        sm.refresh_at(t0 + Duration::from_millis(700));
+        assert!(matches!(sm.status, MiniStatus::Delivered { .. }));
+        sm.refresh_at(t0 + DELIVERED_DURATION);
+        assert_eq!(sm.status, MiniStatus::ReadyRelay);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+
+        // 2) IMAGE_ACTION in ReadyRelay shows "已贴图" then falls back.
+        let t1 = t0 + Duration::from_secs(2);
+        input.event_seq = 2;
+        input.event_ok = true;
+        input.event_preview = "已贴图";
+        sm.update_at(&input, t1);
+        assert_eq!(
+            sm.status,
+            MiniStatus::Delivered {
+                preview: "已贴图".into(),
+                base: MiniSteady::ReadyRelay,
+            }
+        );
+        sm.refresh_at(t1 + DELIVERED_DURATION);
+        assert_eq!(sm.status, MiniStatus::ReadyRelay);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+
+        // 3) KEY_ACTION triggers 220ms KeyPulse preserving base ReadyRelay.
+        let t2 = t1 + Duration::from_secs(2);
+        input.key_pulse_seq = 1;
+        input.key_pulse_at = Some(t2);
+        sm.update_at(&input, t2);
+        assert_eq!(
+            sm.status,
+            MiniStatus::KeyPulse {
+                base: MiniSteady::ReadyRelay
+            }
+        );
+        assert!(sm.desired_timer_ms(true) > 0);
+        sm.refresh_at(t2 + Duration::from_millis(120));
+        assert!(matches!(sm.status, MiniStatus::KeyPulse { .. }));
+        sm.refresh_at(t2 + KEY_PULSE_DURATION);
+        assert_eq!(sm.status, MiniStatus::ReadyRelay);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+    }
+
+    #[test]
+    fn strict_priority_error_gt_recording_gt_processing_gt_delivered_gt_key_pulse() {
+        let t0 = Instant::now();
+        let mut sm = MiniStateMachine::default();
+
+        let mut input = base_input();
+        input.key_pulse_seq = 1;
+        input.key_pulse_at = Some(t0);
+        sm.update_at(&input, t0);
+        assert!(matches!(sm.status, MiniStatus::KeyPulse { .. }));
+
+        // Delivered beats KeyPulse.
+        input.event_seq = 1;
+        input.event_ok = true;
+        input.event_preview = "测试";
+        sm.update_at(&input, t0);
+        assert!(matches!(sm.status, MiniStatus::Delivered { .. }));
+
+        // Processing beats Delivered.
+        input.phase = "推理中";
+        sm.update_at(&input, t0);
+        assert_eq!(sm.status, MiniStatus::Processing);
+
+        // Recording beats Processing.
+        input.recording = true;
+        input.phase = "录音中";
+        input.level = 0.6;
+        sm.update_at(&input, t0);
+        assert!(matches!(sm.status, MiniStatus::Recording { .. }));
+
+        // Error beats Recording.
+        input.event_seq = 2;
+        input.event_ok = false;
+        input.event_is_error = true;
+        input.event_short = "识别超时";
+        sm.update_at(&input, t0);
+        assert_eq!(
+            sm.status,
+            MiniStatus::Error {
+                message: "识别超时".into()
+            }
+        );
+
+        // When Error expires and recording/processing have ended, steady state returns.
+        input.recording = false;
+        input.phase = "空闲";
+        sm.update_at(&input, t0 + ERROR_DURATION);
+        assert_eq!(sm.status, MiniStatus::ReadyRelay);
+        assert_eq!(sm.desired_timer_ms(true), 0);
+    }
+
+    #[test]
+    fn delivered_and_key_pulse_render_without_panic() {
+        let (pw, ph) = window_size(MiniWindowMode::Pill, 96);
+        let (bw, bh) = window_size(MiniWindowMode::Ball, 96);
+        if let (Some(mut pill), Some(mut text), Some(mut ball)) = (
+            DibSurface::create(pw, ph),
+            DibSurface::create(pw, ph),
+            DibSurface::create(bw, bh),
+        ) {
+            let font = make_font(96);
+            let anim = RenderAnim {
+                elapsed: 0.25,
+                delivered_ring_p: 0.4,
+                delivered_flash_p: 0.2,
+                key_pulse_p: 0.35,
+            };
+            for st in [
+                MiniStatus::Stopped,
+                MiniStatus::Waiting,
+                MiniStatus::ReadyRelay,
+                MiniStatus::ReadyFull,
+                MiniStatus::KeyPulse {
+                    base: MiniSteady::ReadyRelay,
+                },
+                MiniStatus::Delivered {
+                    preview: "已贴图".into(),
+                    base: MiniSteady::ReadyRelay,
+                },
+            ] {
+                pill.clear();
+                render_pill(&mut pill, &mut text, font, 96, &st, anim);
+                ball.clear();
+                render_ball(&mut ball, 96, &st, anim);
+                assert!(ball.pixels().iter().any(|&px| (px >> 24) > 0));
+            }
+            if !font.0.is_null() {
+                unsafe {
+                    let _ = DeleteObject(font);
+                }
+            }
+        }
     }
 }
